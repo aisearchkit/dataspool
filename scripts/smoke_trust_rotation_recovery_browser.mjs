@@ -62,7 +62,7 @@ try {
   await evaluate(`window.confirm = () => true; document.querySelector('#token').value = ${JSON.stringify(token)}; document.querySelector('#connect').click(); true`);
   await waitFor(`document.querySelector('#connection-label')?.textContent === ${JSON.stringify(`Connected · ${actor}`)} && !!document.querySelector('#rotation-rows [data-open]')`, 'authenticated rotation registry');
   await evaluate("document.querySelector('#rotation-rows [data-open]').click(); true");
-  await waitFor("document.querySelector('#recover-box').style.display !== 'none' && !!document.querySelector('#recover')", 'server-recommended forward recovery');
+  await waitFor("document.querySelector('#recover-box').style.display === 'block' && typeof document.querySelector('#confirm-rotation').oninput === 'function' && typeof document.querySelector('#recover').onclick === 'function'", 'server-recommended forward recovery controls');
   await evaluate(`document.querySelector('#confirm-rotation').value = ${JSON.stringify(rotationId)}; document.querySelector('#request-id').value = ${JSON.stringify(requestId)}; document.querySelector('#confirm-rotation').dispatchEvent(new Event('input')); document.querySelector('#request-id').dispatchEvent(new Event('input')); true`);
   if (!(await evaluate("!document.querySelector('#recover').disabled"))) throw new Error('full rotation-ID confirmation did not enable recovery');
   await evaluate("document.querySelector('#recover').click(); true");
