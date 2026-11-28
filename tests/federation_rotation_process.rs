@@ -637,6 +637,7 @@ fn coordinator_raft_child_process(
     grpc_addr: &str,
     peer_grpc_addr: &str,
     cert_dir: &Path,
+    peer_ca: PathBuf,
     ack_marker: &Path,
     ack_gate: &Path,
     drop_after: Option<usize>,
@@ -658,6 +659,8 @@ fn coordinator_raft_child_process(
         .env("DATASPOOL_TRUST_HA_GRPC_ADDR", grpc_addr)
         .env("DATASPOOL_TRUST_HA_PEER_GRPC_ADDR", peer_grpc_addr)
         .env("DATASPOOL_TRUST_HA_CERT_DIR", cert_dir)
+        .env("DATASPOOL_TRUST_HA_PEER_SERVER_CA", &peer_ca)
+        .env("DATASPOOL_TRUST_HA_INBOUND_CLIENT_CA", &peer_ca)
         .env("DATASPOOL_TRUST_HA_ACK_MARKER", ack_marker)
         .env("DATASPOOL_TRUST_HA_ACK_GATE", ack_gate)
         .env(
@@ -901,7 +904,8 @@ fn coordinator_process_child(
     phase: &str,
     source_endpoint: &str,
     target_endpoint: &str,
-    cert_dir: &Path,
+    source_cert_dir: &Path,
+    target_cert_dir: &Path,
     expiry_file: &Path,
     marker: &Path,
 ) -> Child {
@@ -914,7 +918,8 @@ fn coordinator_process_child(
         .env("DATASPOOL_COORDINATOR_PROCESS_PHASE", phase)
         .env("DATASPOOL_COORDINATOR_SOURCE_ENDPOINT", source_endpoint)
         .env("DATASPOOL_COORDINATOR_TARGET_ENDPOINT", target_endpoint)
-        .env("DATASPOOL_COORDINATOR_CERT_DIR", cert_dir)
+        .env("DATASPOOL_COORDINATOR_SOURCE_CERT_DIR", source_cert_dir)
+        .env("DATASPOOL_COORDINATOR_TARGET_CERT_DIR", target_cert_dir)
         .env("DATASPOOL_COORDINATOR_EXPIRY_FILE", expiry_file)
         .env("DATASPOOL_COORDINATOR_MARKER", marker)
         .stdout(Stdio::inherit())
@@ -2043,12 +2048,12 @@ async fn run_coordinator_process() {
     let phase = std::env::var("DATASPOOL_COORDINATOR_PROCESS_PHASE").unwrap();
     let source_endpoint = std::env::var("DATASPOOL_COORDINATOR_SOURCE_ENDPOINT").unwrap();
     let target_endpoint = std::env::var("DATASPOOL_COORDINATOR_TARGET_ENDPOINT").unwrap();
-    let cert_dir = PathBuf::from(std::env::var("DATASPOOL_COORDINATOR_CERT_DIR").unwrap());
+    let source_cert_dir =
+        PathBuf::from(std::env::var("DATASPOOL_COORDINATOR_SOURCE_CERT_DIR").unwrap());
+    let target_cert_dir =
+        PathBuf::from(std::env::var("DATASPOOL_COORDINATOR_TARGET_CERT_DIR").unwrap());
     let expiry_file = PathBuf::from(std::env::var("DATASPOOL_COORDINATOR_EXPIRY_FILE").unwrap());
     let marker = PathBuf::from(std::env::var("DATASPOOL_COORDINATOR_MARKER").unwrap());
-    let ca = cert_dir.join("ca.pem");
-    let client_cert = cert_dir.join("client.pem");
-    let client_key = cert_dir.join("client.key.pem");
     let mut coordinator = dataspool::FederatedTrustRotationProcessCoordinator::connect(
         "source",
         "target",
@@ -2056,12 +2061,12 @@ async fn run_coordinator_process() {
         "coordinator-process",
         &source_endpoint,
         &target_endpoint,
-        &ca,
-        &ca,
-        &client_cert,
-        &client_key,
-        &client_cert,
-        &client_key,
+        &source_cert_dir.join("ca.pem"),
+        &target_cert_dir.join("ca.pem"),
+        &source_cert_dir.join("client.pem"),
+        &source_cert_dir.join("client.key.pem"),
+        &target_cert_dir.join("client.pem"),
+        &target_cert_dir.join("client.key.pem"),
     )
     .await
     .unwrap();
@@ -2124,18 +2129,46 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
     let root = TempDir::new().unwrap();
     let ready = root.path().join("ready");
     let markers = root.path().join("markers");
-    let cert_dir = root.path().join("certs");
+    let source_cert_dir = root.path().join("source-certs");
+    let target_cert_dir = root.path().join("target-certs");
+    let source_root_fingerprint = dataspool::federation::validate_trust_bundle(
+        std::str::from_utf8(ASYMMETRIC_SOURCE_CA).unwrap(),
+    )
+    .unwrap();
+    let target_root_fingerprint = dataspool::federation::validate_trust_bundle(
+        std::str::from_utf8(ASYMMETRIC_TARGET_CA).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(source_root_fingerprint, target_root_fingerprint);
     std::fs::create_dir_all(&ready).unwrap();
     std::fs::create_dir_all(&markers).unwrap();
-    std::fs::create_dir_all(&cert_dir).unwrap();
-    for (name, bytes) in [
-        ("ca.pem", ROTATION_CA),
-        ("server.pem", ROTATION_SERVER_CERT),
-        ("server.key.pem", ROTATION_SERVER_KEY),
-        ("client.pem", ROTATION_OLD_CERT),
-        ("client.key.pem", ROTATION_OLD_KEY),
+    std::fs::create_dir_all(&source_cert_dir).unwrap();
+    std::fs::create_dir_all(&target_cert_dir).unwrap();
+    for (dir, files) in [
+        (
+            &source_cert_dir,
+            [
+                ("ca.pem", ASYMMETRIC_SOURCE_CA),
+                ("server.pem", ASYMMETRIC_SOURCE_CERT),
+                ("server.key.pem", ASYMMETRIC_SOURCE_KEY),
+                ("client.pem", ASYMMETRIC_SOURCE_CLIENT),
+                ("client.key.pem", ASYMMETRIC_SOURCE_CLIENT_KEY),
+            ],
+        ),
+        (
+            &target_cert_dir,
+            [
+                ("ca.pem", ASYMMETRIC_TARGET_CA),
+                ("server.pem", ASYMMETRIC_TARGET_CERT),
+                ("server.key.pem", ASYMMETRIC_TARGET_KEY),
+                ("client.pem", ASYMMETRIC_TARGET_CLIENT),
+                ("client.key.pem", ASYMMETRIC_TARGET_CLIENT_KEY),
+            ],
+        ),
     ] {
-        std::fs::write(cert_dir.join(name), bytes).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
     }
     let source_grpc = reserve_local_addr();
     let target_grpc = reserve_local_addr();
@@ -2172,7 +2205,16 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 &markers,
                 grpc,
                 peer_grpc,
-                &cert_dir,
+                if cluster == "source" {
+                    &source_cert_dir
+                } else {
+                    &target_cert_dir
+                },
+                if cluster == "source" {
+                    target_cert_dir.join("ca.pem")
+                } else {
+                    source_cert_dir.join("ca.pem")
+                },
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2203,11 +2245,37 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
         .await;
     }
 
+    // The valid directional identities must not make the two trust roots
+    // interchangeable: each client rejects the opposite server's CA.
+    let source_wrong_root = GrpcClient::connect_mtls(
+        &format!("https://{source_grpc}"),
+        &target_cert_dir.join("ca.pem"),
+        &target_cert_dir.join("client.pem"),
+        &target_cert_dir.join("client.key.pem"),
+    )
+    .await;
+    assert!(
+        source_wrong_root.is_err(),
+        "Source must reject Target CA as its server root"
+    );
+    let target_wrong_root = GrpcClient::connect_mtls(
+        &format!("https://{target_grpc}"),
+        &source_cert_dir.join("ca.pem"),
+        &source_cert_dir.join("client.pem"),
+        &source_cert_dir.join("client.key.pem"),
+    )
+    .await;
+    assert!(
+        target_wrong_root.is_err(),
+        "Target must reject Source CA as its server root"
+    );
+
     let mut coordinator = coordinator_process_child(
         "initial",
         &format!("https://{source_grpc}"),
         &format!("https://{target_grpc}"),
-        &cert_dir,
+        &source_cert_dir,
+        &target_cert_dir,
         &expiry_file,
         &initial_marker,
     );
@@ -2222,10 +2290,13 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
     );
     std::fs::write(&source_ack_gate, b"release").unwrap();
 
-    let read_snapshot = |endpoint: String, peer_id: &'static str| {
-        let ca = cert_dir.join("ca.pem");
-        let cert = cert_dir.join("client.pem");
-        let key = cert_dir.join("client.key.pem");
+    let read_snapshot = |endpoint: String,
+                         peer_id: &'static str,
+                         server_ca_dir: PathBuf,
+                         client_cert_dir: PathBuf| {
+        let ca = server_ca_dir.join("ca.pem");
+        let cert = client_cert_dir.join("client.pem");
+        let key = client_cert_dir.join("client.key.pem");
         async move {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
@@ -2251,10 +2322,20 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
 
     // First boundary: Source Activate is committed, but the remote cluster has
     // not even recorded the peer activation event. The expiry is already fixed.
-    let source_after_local_activate =
-        read_snapshot(format!("https://{source_grpc}"), "target").await;
-    let target_before_remote_activate =
-        read_snapshot(format!("https://{target_grpc}"), "source").await;
+    let source_after_local_activate = read_snapshot(
+        format!("https://{source_grpc}"),
+        "target",
+        source_cert_dir.clone(),
+        target_cert_dir.clone(),
+    )
+    .await;
+    let target_before_remote_activate = read_snapshot(
+        format!("https://{target_grpc}"),
+        "source",
+        target_cert_dir.clone(),
+        source_cert_dir.clone(),
+    )
+    .await;
     assert_eq!(
         source_after_local_activate.rotation.phase,
         FederatedTrustRotationPhase::Activating
@@ -2304,7 +2385,8 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
         "recover-first",
         &format!("https://{source_grpc}"),
         &format!("https://{target_grpc}"),
-        &cert_dir,
+        &source_cert_dir,
+        &target_cert_dir,
         &expiry_file,
         &first_recovery_marker,
     );
@@ -2321,8 +2403,20 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
 
     // Second boundary: Target has reached Overlap, while Source is still
     // Activating. Recovery must finish forward and preserve the original expiry.
-    let source_before_restart = read_snapshot(format!("https://{source_grpc}"), "target").await;
-    let target_before_restart = read_snapshot(format!("https://{target_grpc}"), "source").await;
+    let source_before_restart = read_snapshot(
+        format!("https://{source_grpc}"),
+        "target",
+        source_cert_dir.clone(),
+        target_cert_dir.clone(),
+    )
+    .await;
+    let target_before_restart = read_snapshot(
+        format!("https://{target_grpc}"),
+        "source",
+        target_cert_dir.clone(),
+        source_cert_dir.clone(),
+    )
+    .await;
     assert_eq!(
         source_before_restart.rotation.phase,
         FederatedTrustRotationPhase::Activating
@@ -2405,7 +2499,16 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 } else {
                     &source_grpc
                 },
-                &cert_dir,
+                if cluster == "source" {
+                    &source_cert_dir
+                } else {
+                    &target_cert_dir
+                },
+                if cluster == "source" {
+                    target_cert_dir.join("ca.pem")
+                } else {
+                    source_cert_dir.join("ca.pem")
+                },
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2449,7 +2552,8 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
         "recover",
         &format!("https://{source_grpc}"),
         &format!("https://{target_grpc}"),
-        &cert_dir,
+        &source_cert_dir,
+        &target_cert_dir,
         &expiry_file,
         &recovered_marker,
     );
@@ -2472,6 +2576,58 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
             .await;
         }
     }
+
+    // A second fresh coordinator process must replay the completed operation
+    // without changing either cluster's absolute overlap deadline.
+    let replayed_marker = root.path().join("coordinator-replayed.marker");
+    let mut replayed = coordinator_process_child(
+        "recover-replay",
+        &format!("https://{source_grpc}"),
+        &format!("https://{target_grpc}"),
+        &source_cert_dir,
+        &target_cert_dir,
+        &expiry_file,
+        &replayed_marker,
+    );
+    wait_for_file(&replayed_marker, std::slice::from_mut(&mut replayed)).await;
+    let replayed_status = replayed
+        .wait()
+        .expect("wait for idempotent coordinator replay");
+    assert!(
+        replayed_status.success(),
+        "idempotent replay failed: {replayed_status}"
+    );
+
+    let source_after_replay = read_snapshot(
+        format!("https://{source_grpc}"),
+        "target",
+        source_cert_dir.clone(),
+        target_cert_dir.clone(),
+    )
+    .await;
+    let target_after_replay = read_snapshot(
+        format!("https://{target_grpc}"),
+        "source",
+        target_cert_dir.clone(),
+        source_cert_dir.clone(),
+    )
+    .await;
+    for snapshot in [&source_after_replay, &target_after_replay] {
+        assert_eq!(
+            snapshot.rotation.phase,
+            FederatedTrustRotationPhase::Overlap
+        );
+        assert_eq!(
+            snapshot.rotation.local_activation_expires_at_ms,
+            Some(expiry)
+        );
+        assert_eq!(
+            snapshot.rotation.peer_activation_expires_at_ms,
+            Some(expiry)
+        );
+        assert_eq!(snapshot.peer_previous_ca_expires_at_ms, Some(expiry));
+    }
+
     // Exercise a genuinely uncommitted Raft entry on each cluster. Isolate the
     // current leader from both followers, append a probe that cannot reach a
     // quorum, then stop that leader before stopping the follower quorum.
@@ -2579,7 +2735,16 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 } else {
                     &source_grpc
                 },
-                &cert_dir,
+                if cluster == "source" {
+                    &source_cert_dir
+                } else {
+                    &target_cert_dir
+                },
+                if cluster == "source" {
+                    target_cert_dir.join("ca.pem")
+                } else {
+                    source_cert_dir.join("ca.pem")
+                },
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2660,7 +2825,16 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
             } else {
                 &source_grpc
             },
-            &cert_dir,
+            if cluster == "source" {
+                &source_cert_dir
+            } else {
+                &target_cert_dir
+            },
+            if cluster == "source" {
+                target_cert_dir.join("ca.pem")
+            } else {
+                source_cert_dir.join("ca.pem")
+            },
             if cluster == "source" {
                 &source_ack_marker
             } else {
@@ -2756,6 +2930,7 @@ async fn coordinator_rejects_activation_when_only_one_raft_cluster_committed_bar
                     &source_grpc
                 },
                 &cert_dir,
+                cert_dir.join("ca.pem"),
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2792,6 +2967,7 @@ async fn coordinator_rejects_activation_when_only_one_raft_cluster_committed_bar
         "authorize-one-sided",
         &format!("https://{source_grpc}"),
         &format!("https://{target_grpc}"),
+        &cert_dir,
         &cert_dir,
         &expiry_file,
         &rejection_marker,
