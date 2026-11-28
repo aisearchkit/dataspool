@@ -2800,6 +2800,11 @@ async fn operator_browser_recovers_bilateral_rotation_after_api_sigkill_and_read
         )
         .await;
     }
+    // Do not replay the one-time seed command when a Raft member is restarted
+    // after the browser-driven recovery. The persistent rotation is now live.
+    for (_, _, control, _) in &mut groups {
+        write_control(control, "hold");
+    }
 
     // Validate both independent CA roots and force authenticated RPCs in both
     // directions; constructing a lazy gRPC channel alone is not a TLS proof.
