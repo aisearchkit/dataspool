@@ -1853,7 +1853,9 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             .await?
             .map(|rotation| format!("{:?}", rotation.phase))
             .unwrap_or_else(|| "unknown".into());
-        let payload = format!("trust-rotation-audit:{rotation_id}:{action}:{outcome}:{details}");
+        let payload = format!(
+            "trust-rotation-audit:{rotation_id}:{request_id}:{actor}:{action}:{outcome}:{details}"
+        );
         if let Some(existing) = self.task_store.get_control_request(&audit_id).await? {
             return if existing == payload {
                 Ok(accepted(

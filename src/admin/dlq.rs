@@ -717,6 +717,76 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
     let Some(coordinator) = state.trust_rotation_coordinator else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let actor = request_actor(&headers);
+    let resource_id = format!("federated_trust_rotation:{rotation_id}");
+    let prior_events = match state
+        .tasks
+        .list_audit_events_for_resource(&resource_id, 1000)
+        .await
+    {
+        Ok(events) => events,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ApiError::new(format!(
+                    "cannot verify recovery request idempotency: {error}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+    if let Some(prior) = prior_events.iter().find(|event| {
+        event.request_id == request.request_id
+            && event.action == "federation.trust_rotation.recover"
+    }) {
+        let expected_details = format!("expected_action={:?}", request.expected_action);
+        if prior.actor != actor || prior.details.as_deref() != Some(expected_details.as_str()) {
+            return (
+                StatusCode::CONFLICT,
+                Json(ApiError::new(
+                    "request_id was already used by a different operator or recovery action",
+                )),
+            )
+                .into_response();
+        }
+        if prior.outcome == "committed" {
+            if let Err(error) = coordinator
+                .record_bilateral_operation_outcome(
+                    &rotation_id,
+                    &request.request_id,
+                    &actor,
+                    "recover",
+                    "committed",
+                    &expected_details,
+                )
+                .await
+            {
+                tracing::error!(rotation_id, %error, request_id = %request.request_id, "failed to reconcile bilateral committed recovery audit replay");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ApiError::new("recovery is committed locally but its peer audit record is not yet confirmed; inspect both Raft audit streams before retrying")),
+                )
+                    .into_response();
+            }
+            return match coordinator.inspect_bilateral(&rotation_id).await {
+                Ok(current) => Json(TrustRotationRecoveryResponse {
+                    expected_action: request.expected_action.clone(),
+                    before: current.clone(),
+                    after: current,
+                })
+                .into_response(),
+                Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            };
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError::new(format!(
+                "the original recovery request is already recorded as {}",
+                prior.outcome
+            ))),
+        )
+            .into_response();
+    }
     let before = match coordinator.inspect_bilateral(&rotation_id).await {
         Ok(diagnostics) => diagnostics,
         Err(error) => {
@@ -724,7 +794,7 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
                 &coordinator,
                 &rotation_id,
                 &request.request_id,
-                &request_actor(&headers),
+                &actor,
                 "recover_diagnostics",
                 "failed",
                 &error.to_string(),
@@ -747,7 +817,7 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
             &coordinator,
             &rotation_id,
             &request.request_id,
-            &request_actor(&headers),
+            &actor,
             "recover",
             "rejected",
             "expected action is stale or bilateral diagnostics report unsafe recovery",
@@ -772,16 +842,16 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
             &rotation_id,
             &request.expected_action,
             &request.request_id,
-            &request_actor(&headers),
+            &actor,
         )
         .await
     {
         Ok(_) => {
             if let Err(error) = coordinator
-                .record_operation_outcome(
+                .record_bilateral_operation_outcome(
                     &rotation_id,
                     &request.request_id,
-                    &request_actor(&headers),
+                    &actor,
                     "recover",
                     "committed",
                     &format!("expected_action={:?}", request.expected_action),
@@ -809,7 +879,7 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
                 &coordinator,
                 &rotation_id,
                 &request.request_id,
-                &request_actor(&headers),
+                &actor,
                 "recover",
                 "failed",
                 &error.to_string(),

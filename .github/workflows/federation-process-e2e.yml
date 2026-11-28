@@ -12,12 +12,14 @@ on:
       - '.github/workflows/federation-process-e2e.yml'
       - 'proto/**'
       - 'src/lib.rs'
+      - 'src/admin/**'
       - 'src/comms/**'
       - 'src/federation/**'
       - 'src/raft/**'
       - 'src/storage/**'
       - 'src/task/**'
       - 'tests/federation_rotation_process.rs'
+      - 'scripts/smoke_trust_rotation_recovery_browser.mjs'
   pull_request:
     branches: [ main, develop ]
     paths:
@@ -29,12 +31,14 @@ on:
       - '.github/workflows/federation-process-e2e.yml'
       - 'proto/**'
       - 'src/lib.rs'
+      - 'src/admin/**'
       - 'src/comms/**'
       - 'src/federation/**'
       - 'src/raft/**'
       - 'src/storage/**'
       - 'src/task/**'
       - 'tests/federation_rotation_process.rs'
+      - 'scripts/smoke_trust_rotation_recovery_browser.mjs'
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
@@ -53,7 +57,7 @@ env:
 
 jobs:
   federation-process-e2e:
-    name: Six-member Raft and coordinator process recovery
+    name: Six-member Raft, bilateral CA, and browser recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -61,6 +65,13 @@ jobs:
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang libclang-dev llvm-dev
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: browser-actions/setup-chrome@v1
+        id: setup-chrome
       - uses: Swatinem/rust-cache@v2
       - name: Run federated CA lifecycle process-crash integration
+        env:
+          CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: cargo test --test federation_rotation_process --all-features -- --nocapture --test-threads=1

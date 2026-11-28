@@ -242,6 +242,30 @@ impl GrpcClient {
             })
     }
 
+    /// Replicate the authenticated operator outcome into the peer Raft audit log.
+    pub async fn record_remote_trust_rotation_audit(
+        &mut self,
+        peer_cluster_id: &str,
+        audit: task::FederatedTrustRotationAuditRequest,
+    ) -> Result<task::FederatedTrustRotationAuditResponse> {
+        let mut request = Request::new(audit);
+        request.metadata_mut().insert(
+            "x-dataspool-peer-cluster",
+            MetadataValue::try_from(peer_cluster_id).map_err(|error| {
+                DatspoolError::Configuration(format!("Invalid peer cluster metadata: {error}"))
+            })?,
+        );
+        self.task_client
+            .record_federated_trust_rotation_audit(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| {
+                DatspoolError::Internal(format!(
+                    "Remote trust rotation audit replication failed: {status}"
+                ))
+            })
+    }
+
     /// Read the peer's durable half of the bilateral rotation state.
     pub async fn get_remote_trust_rotation(
         &mut self,

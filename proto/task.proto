@@ -184,6 +184,19 @@ message FederatedTrustRotationResponse {
   string state_json = 2;
   string message = 3;
 }
+message FederatedTrustRotationAuditRequest {
+  string rotation_id = 1;
+  string audit_id = 2;
+  string request_id = 3;
+  string actor = 4;
+  string action = 5;
+  string outcome = 6;
+  string details = 7;
+}
+message FederatedTrustRotationAuditResponse {
+  bool accepted = 1;
+  string message = 2;
+}
 
 message TaskControlRequest { string task_id = 1; string request_id = 2; }
 message TaskControlResponse { bool success = 1; string message = 2; }
@@ -220,4 +233,5 @@ service TaskService {
   rpc CreateFederatedTrustRotation(FederatedTrustRotationRequest) returns (FederatedTrustRotationResponse);
   rpc AdvanceFederatedTrustRotation(FederatedTrustRotationRequest) returns (FederatedTrustRotationResponse);
   rpc GetFederatedTrustRotation(FederatedTrustRotationRequest) returns (FederatedTrustRotationResponse);
+  rpc RecordFederatedTrustRotationAudit(FederatedTrustRotationAuditRequest) returns (FederatedTrustRotationAuditResponse);
 }

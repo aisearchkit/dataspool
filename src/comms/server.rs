@@ -1710,6 +1710,90 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
         }))
     }
 
+    async fn record_federated_trust_rotation_audit(
+        &self,
+        request: Request<task::FederatedTrustRotationAuditRequest>,
+    ) -> std::result::Result<Response<task::FederatedTrustRotationAuditResponse>, Status> {
+        let peer = verify_peer_identity(self, &request).await?.ok_or_else(|| {
+            Status::unauthenticated(
+                "Trust rotation audit replication requires an authenticated federation peer",
+            )
+        })?;
+        let req = request.into_inner();
+        if req.rotation_id.trim().is_empty()
+            || req.audit_id.trim().is_empty()
+            || req.request_id.trim().is_empty()
+            || req.request_id.len() > 64
+            || req.actor.trim().is_empty()
+            || req.actor.len() > 128
+            || req.action != "federation.trust_rotation.recover"
+            || req.outcome != "committed"
+            || req.details.len() > 512
+        {
+            return Err(Status::invalid_argument(
+                "invalid federated trust-rotation audit fields",
+            ));
+        }
+        let (store, raft) = {
+            let service = self.read().await;
+            (service.task_store.clone(), service.raft_node.clone())
+        };
+        let raft = raft
+            .ok_or_else(|| Status::unavailable("Trust rotation audit replication requires Raft"))?;
+        raft.ensure_linearizable().await.map_err(raft_status)?;
+        let rotation = store
+            .get_federated_trust_rotation(&req.rotation_id)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .filter(|rotation| rotation.peer_cluster_id == peer)
+            .ok_or_else(|| {
+                Status::not_found("trust rotation audit does not match the authenticated peer")
+            })?;
+        let expected_digest = Sha256::digest(
+            format!(
+                "{}:{}:{}:{}:{}",
+                req.rotation_id, req.request_id, req.actor, "recover", req.outcome
+            )
+            .as_bytes(),
+        );
+        let expected_audit_id = format!(
+            "trust-rotation-audit:{}",
+            expected_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        if req.audit_id != expected_audit_id {
+            return Err(Status::invalid_argument(
+                "audit_id does not match the deterministic operation identity",
+            ));
+        }
+        let response = raft
+            .propose(crate::raft::Command::RecordFederatedTrustRotationAudit {
+                rotation_id: req.rotation_id,
+                audit_id: req.audit_id,
+                request_id: req.request_id,
+                actor: req.actor,
+                action: req.action,
+                outcome: req.outcome,
+                details: req.details,
+                at_ms: chrono::Utc::now().timestamp_millis(),
+            })
+            .await
+            .map_err(raft_status)?;
+        if !response.success {
+            return Ok(Response::new(task::FederatedTrustRotationAuditResponse {
+                accepted: false,
+                message: response.message,
+            }));
+        }
+        let _ = rotation;
+        Ok(Response::new(task::FederatedTrustRotationAuditResponse {
+            accepted: true,
+            message: "operator outcome replicated to peer Raft audit log".into(),
+        }))
+    }
+
     async fn prepare_federated_commit(
         &self,
         request: Request<task::FederatedOperationRequest>,

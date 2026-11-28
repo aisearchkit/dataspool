@@ -2539,8 +2539,9 @@ impl FederatedTrustRotationCoordinator {
         outcome: &str,
         details: &str,
     ) -> crate::Result<()> {
-        let digest =
-            Sha256::digest(format!("{rotation_id}:{request_id}:{action}:{outcome}").as_bytes());
+        let digest = Sha256::digest(
+            format!("{rotation_id}:{request_id}:{actor}:{action}:{outcome}").as_bytes(),
+        );
         let audit_id = format!(
             "trust-rotation-audit:{}",
             digest
@@ -2566,6 +2567,59 @@ impl FederatedTrustRotationCoordinator {
             })
             .await?;
         self.ensure_success(response)
+    }
+
+    /// Persist one operator recovery outcome in both independent Raft audit logs.
+    /// The deterministic audit ID makes retries safe if only one side committed.
+    pub async fn record_bilateral_operation_outcome(
+        &self,
+        rotation_id: &str,
+        request_id: &str,
+        actor: &str,
+        action: &str,
+        outcome: &str,
+        details: &str,
+    ) -> crate::Result<()> {
+        let request_id = if request_id.trim().is_empty() {
+            "(missing)"
+        } else {
+            request_id
+        };
+        self.record_operation_outcome(rotation_id, request_id, actor, action, outcome, details)
+            .await?;
+        let digest = Sha256::digest(
+            format!("{rotation_id}:{request_id}:{actor}:{action}:{outcome}").as_bytes(),
+        );
+        let audit_id = format!(
+            "trust-rotation-audit:{}",
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        let peer = self
+            .peer_record(&self.get_rotation(rotation_id).await?.peer_cluster_id)
+            .await?;
+        let mut client = self.connect_peer(&peer).await?;
+        let response = client
+            .record_remote_trust_rotation_audit(
+                &self.local_cluster_id,
+                crate::comms::task::FederatedTrustRotationAuditRequest {
+                    rotation_id: rotation_id.to_string(),
+                    audit_id,
+                    request_id: request_id.to_string(),
+                    actor: actor.to_string(),
+                    action: format!("federation.trust_rotation.{action}"),
+                    outcome: outcome.to_string(),
+                    details: details.chars().take(512).collect(),
+                },
+            )
+            .await?;
+        if response.accepted {
+            Ok(())
+        } else {
+            Err(crate::DatspoolError::Internal(response.message))
+        }
     }
 
     fn ensure_success(&self, response: crate::raft::CommandResponse) -> crate::Result<()> {

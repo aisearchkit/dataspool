@@ -671,6 +671,77 @@ fn coordinator_raft_child_process(
         .expect("spawn three-member Raft node with federation gRPC endpoint")
 }
 
+#[allow(clippy::too_many_arguments)]
+fn operator_ui_raft_child_process(
+    cluster: &str,
+    member: usize,
+    root: &Path,
+    addresses: &str,
+    ready_dir: &Path,
+    control: &Path,
+    markers: &Path,
+    grpc_addr: &str,
+    peer_grpc_addr: &str,
+    cert_dir: &Path,
+    peer_ca: &Path,
+    local_candidate_ca: &Path,
+    peer_candidate_ca: &Path,
+    ack_marker: &Path,
+    ack_gate: &Path,
+    token: &str,
+    source_http: &str,
+    target_http: &str,
+    source_http_ready: &Path,
+    target_http_ready: &Path,
+    crash_marker: &Path,
+) -> Child {
+    let mut command =
+        ProcessCommand::new(std::env::current_exe().expect("integration test executable"));
+    command
+        .args([
+            "--exact",
+            "federated_trust_rotation_coordinator_process_recovers_after_local_and_remote_activate_ack_loss",
+            "--nocapture",
+        ])
+        .env("DATASPOOL_TRUST_HA_CHILD", "1")
+        .env("DATASPOOL_TRUST_HA_CLUSTER", cluster)
+        .env("DATASPOOL_TRUST_HA_MEMBER", member.to_string())
+        .env("DATASPOOL_TRUST_HA_ROOT", root)
+        .env("DATASPOOL_TRUST_HA_ADDRESSES", addresses)
+        .env("DATASPOOL_TRUST_HA_READY_DIR", ready_dir)
+        .env("DATASPOOL_TRUST_HA_CONTROL", control)
+        .env("DATASPOOL_TRUST_HA_MARKERS", markers)
+        .env("DATASPOOL_TRUST_HA_GRPC_ADDR", grpc_addr)
+        .env("DATASPOOL_TRUST_HA_PEER_GRPC_ADDR", peer_grpc_addr)
+        .env("DATASPOOL_TRUST_HA_CERT_DIR", cert_dir)
+        .env("DATASPOOL_TRUST_HA_PEER_SERVER_CA", peer_ca)
+        .env("DATASPOOL_TRUST_HA_INBOUND_CLIENT_CA", peer_ca)
+        .env("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA", peer_ca)
+        .env("DATASPOOL_TRUST_HA_SEED_LOCAL_CANDIDATE_CA", local_candidate_ca)
+        .env("DATASPOOL_TRUST_HA_SEED_PEER_CANDIDATE_CA", peer_candidate_ca)
+        .env("DATASPOOL_TRUST_HA_ACK_MARKER", ack_marker)
+        .env("DATASPOOL_TRUST_HA_ACK_GATE", ack_gate)
+        .env("DATASPOOL_TRUST_HA_ACK_DROP_AFTER", "999")
+        .env("DATASPOOL_TRUST_HA_COORDINATOR_MODE", "1")
+        .env("DATASPOOL_TRUST_HA_UI_TOKEN", token)
+        .env("DATASPOOL_TRUST_HA_UI_CRASH_MARKER", crash_marker);
+    if cluster == "source" && member == 0 {
+        command
+            .env("DATASPOOL_TRUST_HA_UI_HTTP_ADDR", source_http)
+            .env("DATASPOOL_TRUST_HA_UI_READY", source_http_ready);
+    }
+    if cluster == "target" && member == 0 {
+        command
+            .env("DATASPOOL_TRUST_HA_UI_PEER_HTTP_ADDR", target_http)
+            .env("DATASPOOL_TRUST_HA_UI_PEER_READY", target_http_ready);
+    }
+    command
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn independent-CA operator UI Raft process")
+}
+
 async fn run_rollback_coordinator_process() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let phase = std::env::var("DATASPOOL_ROLLBACK_COORDINATOR_PHASE").unwrap();
@@ -903,21 +974,55 @@ async fn seed_coordinator_rotation(
     authorize_activation: bool,
 ) {
     let now = chrono::Utc::now().timestamp_millis();
-    let old_ca_pem = String::from_utf8(ROTATION_CA.to_vec()).unwrap();
-    let new_ca_pem = String::from_utf8(ROTATION_NEW_CA.to_vec()).unwrap();
+    let read_pem = |name: &str, fallback: &[u8]| {
+        std::env::var(name)
+            .ok()
+            .map(std::fs::read_to_string)
+            .transpose()
+            .unwrap()
+            .unwrap_or_else(|| String::from_utf8(fallback.to_vec()).unwrap())
+    };
+    let old_ca_pem = read_pem("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA", ROTATION_CA);
+    let local_candidate_ca_pem = read_pem(
+        "DATASPOOL_TRUST_HA_SEED_LOCAL_CANDIDATE_CA",
+        ROTATION_NEW_CA,
+    );
+    let peer_candidate_ca_pem =
+        read_pem("DATASPOOL_TRUST_HA_SEED_PEER_CANDIDATE_CA", ROTATION_NEW_CA);
+    let old_ca_fingerprint = dataspool::federation::validate_trust_bundle(&old_ca_pem).unwrap();
+    let local_candidate_fingerprint =
+        dataspool::federation::validate_trust_bundle(&local_candidate_ca_pem).unwrap();
+    let peer_candidate_fingerprint =
+        dataspool::federation::validate_trust_bundle(&peer_candidate_ca_pem).unwrap();
+    let local_staged_fingerprint = local_candidate_fingerprint.clone();
+    let peer_staged_fingerprint = peer_candidate_fingerprint.clone();
+    let (local_leaf_candidate, peer_leaf_current, peer_leaf_candidate) =
+        if std::env::var_os("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA").is_some() {
+            if cluster_id == "source" {
+                (NEW_FINGERPRINT, NEW_FINGERPRINT, ASYMMETRIC_OLD_FINGERPRINT)
+            } else {
+                (
+                    ASYMMETRIC_OLD_FINGERPRINT,
+                    ASYMMETRIC_OLD_FINGERPRINT,
+                    NEW_FINGERPRINT,
+                )
+            }
+        } else {
+            (NEW_FINGERPRINT, OLD_FINGERPRINT, NEW_FINGERPRINT)
+        };
     let registered = node
         .propose(Command::UpsertFederatedCluster {
             cluster: FederatedCluster {
                 cluster_id: peer_id.into(),
                 endpoint: format!("https://{peer_endpoint}"),
-                identity_fingerprint: OLD_FINGERPRINT.into(),
+                identity_fingerprint: peer_leaf_current.into(),
                 previous_identity_fingerprint: None,
                 previous_identity_expires_at_ms: None,
                 pending_identity_fingerprint: None,
                 rotation_started_at_ms: None,
                 pending_rotation_grace_period_ms: None,
                 trust_bundle_pem: Some(old_ca_pem.clone()),
-                trust_bundle_fingerprint: Some(OLD_FINGERPRINT_CA.into()),
+                trust_bundle_fingerprint: Some(old_ca_fingerprint.clone()),
                 pending_trust_bundle_pem: None,
                 pending_trust_bundle_fingerprint: None,
                 trust_bundle_staged_at_ms: None,
@@ -940,13 +1045,13 @@ async fn seed_coordinator_rotation(
     let rotation = FederatedTrustRotation {
         rotation_id: rotation_id.into(),
         peer_cluster_id: peer_id.into(),
-        current_peer_ca_fingerprint: Some(OLD_FINGERPRINT_CA.into()),
-        local_ca_bundle_pem: new_ca_pem.clone(),
-        local_ca_bundle_fingerprint: NEW_CA_FINGERPRINT.into(),
-        peer_ca_bundle_pem: new_ca_pem.clone(),
-        peer_ca_bundle_fingerprint: NEW_CA_FINGERPRINT.into(),
-        local_leaf_fingerprint: NEW_FINGERPRINT.into(),
-        peer_leaf_fingerprint: NEW_FINGERPRINT.into(),
+        current_peer_ca_fingerprint: Some(old_ca_fingerprint.clone()),
+        local_ca_bundle_pem: local_candidate_ca_pem,
+        local_ca_bundle_fingerprint: local_candidate_fingerprint,
+        peer_ca_bundle_pem: peer_candidate_ca_pem.clone(),
+        peer_ca_bundle_fingerprint: peer_candidate_fingerprint.clone(),
+        local_leaf_fingerprint: local_leaf_candidate.into(),
+        peer_leaf_fingerprint: peer_leaf_candidate.into(),
         overlap_ms: 60_000,
         phase: FederatedTrustRotationPhase::Staging,
         local_staged: false,
@@ -979,8 +1084,8 @@ async fn seed_coordinator_rotation(
     let staged_leaf = node
         .propose(Command::StageFederatedCertificateRotation {
             cluster_id: peer_id.into(),
-            current_fingerprint: OLD_FINGERPRINT.into(),
-            new_fingerprint: NEW_FINGERPRINT.into(),
+            current_fingerprint: peer_leaf_current.into(),
+            new_fingerprint: peer_leaf_candidate.into(),
             at_ms: now,
             grace_period_ms: 60_000,
             request_id: format!("coordinator-process-stage-leaf-{cluster_id}"),
@@ -992,9 +1097,9 @@ async fn seed_coordinator_rotation(
     let staged_ca = node
         .propose(Command::StageFederatedTrustBundle {
             cluster_id: peer_id.into(),
-            current_fingerprint: OLD_FINGERPRINT_CA.into(),
-            bundle_pem: new_ca_pem,
-            bundle_fingerprint: NEW_CA_FINGERPRINT.into(),
+            current_fingerprint: old_ca_fingerprint,
+            bundle_pem: peer_candidate_ca_pem,
+            bundle_fingerprint: peer_candidate_fingerprint,
             at_ms: now,
             request_id: format!("coordinator-process-stage-ca-{cluster_id}"),
             actor: "coordinator-process-e2e".into(),
@@ -1005,16 +1110,16 @@ async fn seed_coordinator_rotation(
 
     let mut events = vec![
         FederatedTrustRotationEvent::LocalStaged {
-            fingerprint: NEW_CA_FINGERPRINT.into(),
+            fingerprint: local_staged_fingerprint,
         },
         FederatedTrustRotationEvent::PeerStaged {
-            fingerprint: NEW_CA_FINGERPRINT.into(),
+            fingerprint: peer_staged_fingerprint,
         },
         FederatedTrustRotationEvent::LocalDeploymentReady {
-            leaf_fingerprint: NEW_FINGERPRINT.into(),
+            leaf_fingerprint: local_leaf_candidate.into(),
         },
         FederatedTrustRotationEvent::PeerDeploymentReady {
-            leaf_fingerprint: NEW_FINGERPRINT.into(),
+            leaf_fingerprint: peer_leaf_candidate.into(),
         },
     ];
     if authorize_activation {
@@ -1056,6 +1161,34 @@ async fn seed_coordinator_rotation(
         final_rotation.activation_barrier_committed,
         authorize_activation
     );
+}
+
+async fn crash_api_after_recovery_handler(
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_recovery =
+        request.method() == axum::http::Method::POST && request.uri().path().ends_with("/recover");
+    let response = next.run(request).await;
+    if is_recovery
+        && response.status().is_success()
+        && let Ok(marker) = std::env::var("DATASPOOL_TRUST_HA_UI_CRASH_MARKER")
+        && !Path::new(&marker).exists()
+    {
+        // The handler returned only after bilateral lifecycle commits and the
+        // durable operator outcome audit. Kill this real API/Raft process
+        // before the response can be written to the browser socket.
+        std::fs::write(
+            &marker,
+            b"successful-handler-returned-after-bilateral-audit-before-http-response",
+        )
+        .unwrap();
+        let pid = std::process::id().to_string();
+        let _ = ProcessCommand::new("kill")
+            .args(["-KILL", pid.as_str()])
+            .status();
+    }
+    response
 }
 
 async fn run_six_member_child() {
@@ -1147,7 +1280,9 @@ async fn run_six_member_child() {
         let cert_dir = PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_CERT_DIR").unwrap());
         let server_cert = cert_dir.join("server.pem");
         let server_key = cert_dir.join("server.key.pem");
-        let client_ca = cert_dir.join("ca.pem");
+        let client_ca = std::env::var("DATASPOOL_TRUST_HA_INBOUND_CLIENT_CA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| cert_dir.join("ca.pem"));
         let mut grpc = GrpcServer::new(
             &grpc_addr,
             std::sync::Arc::new(store.clone()),
@@ -1178,6 +1313,54 @@ async fn run_six_member_child() {
                 .await
                 .expect("serve Raft-backed federation gRPC endpoint");
         });
+        let api_addr = if cluster == "source" {
+            std::env::var("DATASPOOL_TRUST_HA_UI_HTTP_ADDR").ok()
+        } else {
+            std::env::var("DATASPOOL_TRUST_HA_UI_PEER_HTTP_ADDR").ok()
+        };
+        if let Some(http_addr) = api_addr {
+            let peer_ca = std::env::var("DATASPOOL_TRUST_HA_PEER_SERVER_CA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| cert_dir.join("ca.pem"));
+            let coordinator =
+                std::sync::Arc::new(dataspool::FederatedTrustRotationCoordinator::new(
+                    std::sync::Arc::new(store.clone()),
+                    std::sync::Arc::new(node.clone()),
+                    cluster.clone(),
+                    peer_ca,
+                    cert_dir.join("client.pem"),
+                    cert_dir.join("client.key.pem"),
+                ));
+            let token = std::env::var("DATASPOOL_TRUST_HA_UI_TOKEN").unwrap();
+            let api = dataspool::DlqApi::new_with_operators(
+                std::sync::Arc::new(store.clone()),
+                vec![("browser-operator".into(), token)],
+            )
+            .unwrap()
+            .with_raft(std::sync::Arc::new(node.clone()))
+            .with_trust_rotation_coordinator(coordinator)
+            .router();
+            let api = if cluster == "source" {
+                api.layer(axum::middleware::from_fn(crash_api_after_recovery_handler))
+            } else {
+                api
+            };
+            let listener = tokio::net::TcpListener::bind(&http_addr)
+                .await
+                .expect("bind browser operator API listener");
+            let ready_name = if cluster == "source" {
+                "DATASPOOL_TRUST_HA_UI_READY"
+            } else {
+                "DATASPOOL_TRUST_HA_UI_PEER_READY"
+            };
+            let ready = PathBuf::from(std::env::var(ready_name).unwrap());
+            std::fs::write(&ready, b"ready").unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, api)
+                    .await
+                    .expect("serve browser operator recovery API");
+            });
+        }
     }
     let process_id = std::process::id();
     std::fs::write(
@@ -2440,6 +2623,317 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 "a Raft member process exited during uncommitted-entry recovery"
             );
             assert_sigkill(child, "cleanup coordinator recovery Raft member process");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_browser_recovers_bilateral_rotation_after_api_sigkill_and_reads_both_raft_audits()
+{
+    if std::env::var_os("DATASPOOL_TRUST_HA_CHILD").is_some() {
+        run_six_member_child().await;
+        return;
+    }
+
+    let root = TempDir::new().unwrap();
+    let ready = root.path().join("ready");
+    let markers = root.path().join("markers");
+    std::fs::create_dir_all(&ready).unwrap();
+    std::fs::create_dir_all(&markers).unwrap();
+    let source_certs = root.path().join("source-certs");
+    let target_certs = root.path().join("target-certs");
+    std::fs::create_dir_all(&source_certs).unwrap();
+    std::fs::create_dir_all(&target_certs).unwrap();
+    for (dir, files) in [
+        (
+            &source_certs,
+            [
+                ("ca.pem", ASYMMETRIC_SOURCE_CA),
+                ("server.pem", ASYMMETRIC_SOURCE_CERT),
+                ("server.key.pem", ASYMMETRIC_SOURCE_KEY),
+                ("client.pem", ASYMMETRIC_SOURCE_CLIENT),
+                ("client.key.pem", ASYMMETRIC_SOURCE_CLIENT_KEY),
+            ],
+        ),
+        (
+            &target_certs,
+            [
+                ("ca.pem", ASYMMETRIC_TARGET_CA),
+                ("server.pem", ASYMMETRIC_TARGET_CERT),
+                ("server.key.pem", ASYMMETRIC_TARGET_KEY),
+                ("client.pem", ASYMMETRIC_TARGET_CLIENT),
+                ("client.key.pem", ASYMMETRIC_TARGET_CLIENT_KEY),
+            ],
+        ),
+    ] {
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+    let source_local_candidate = root.path().join("source-local-candidate-ca.pem");
+    let source_peer_candidate = root.path().join("source-peer-candidate-ca.pem");
+    let target_local_candidate = root.path().join("target-local-candidate-ca.pem");
+    let target_peer_candidate = root.path().join("target-peer-candidate-ca.pem");
+    let source_ca_pem = std::fs::read(source_certs.join("ca.pem")).unwrap();
+    let target_ca_pem = std::fs::read(target_certs.join("ca.pem")).unwrap();
+    std::fs::write(
+        &source_local_candidate,
+        [&source_ca_pem[..], &target_ca_pem[..]].concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        &source_peer_candidate,
+        [&target_ca_pem[..], &source_ca_pem[..]].concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        &target_local_candidate,
+        [&target_ca_pem[..], &source_ca_pem[..]].concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        &target_peer_candidate,
+        [&source_ca_pem[..], &target_ca_pem[..]].concat(),
+    )
+    .unwrap();
+    let source_grpc = reserve_local_addr();
+    let target_grpc = reserve_local_addr();
+    let source_http = reserve_local_addr();
+    let target_http = reserve_local_addr();
+    let source_http = format!("127.0.0.1:{}", source_http.rsplit(':').next().unwrap());
+    let target_http = format!("127.0.0.1:{}", target_http.rsplit(':').next().unwrap());
+    let source_http_ready = root.path().join("source-http.ready");
+    let target_http_ready = root.path().join("target-http.ready");
+    let crash_marker = root.path().join("source-api-crashed-after-audit.marker");
+    let token = "browser-operator-token-for-bilateral-recovery-e2e-0123456789";
+    let mut groups = Vec::new();
+    for cluster in ["source", "target"] {
+        let cluster_root = root.path().join(cluster);
+        std::fs::create_dir_all(&cluster_root).unwrap();
+        let addresses = (0..3).map(|_| reserve_local_addr()).collect::<Vec<_>>();
+        let address_list = addresses.join(";");
+        let control = root.path().join(format!("{cluster}.control"));
+        let mut children = Vec::new();
+        for member in 0..3 {
+            let member_root = cluster_root.join(format!("member-{member}"));
+            std::fs::create_dir_all(&member_root).unwrap();
+            let (
+                grpc,
+                peer_grpc,
+                cert_dir,
+                peer_ca,
+                local_candidate,
+                peer_candidate,
+                ack_marker,
+                ack_gate,
+            ) = if cluster == "source" {
+                (
+                    &source_grpc,
+                    &target_grpc,
+                    &source_certs,
+                    target_certs.join("ca.pem"),
+                    &source_local_candidate,
+                    &source_peer_candidate,
+                    root.path().join("source-ack.marker"),
+                    root.path().join("source-ack.gate"),
+                )
+            } else {
+                (
+                    &target_grpc,
+                    &source_grpc,
+                    &target_certs,
+                    source_certs.join("ca.pem"),
+                    &target_local_candidate,
+                    &target_peer_candidate,
+                    root.path().join("target-ack.marker"),
+                    root.path().join("target-ack.gate"),
+                )
+            };
+            children.push(operator_ui_raft_child_process(
+                cluster,
+                member,
+                &member_root,
+                &address_list,
+                &ready,
+                &control,
+                &markers,
+                grpc,
+                peer_grpc,
+                cert_dir,
+                &peer_ca,
+                local_candidate,
+                peer_candidate,
+                &ack_marker,
+                &ack_gate,
+                token,
+                &source_http,
+                &target_http,
+                &source_http_ready,
+                &target_http_ready,
+                &crash_marker,
+            ));
+        }
+        groups.push((cluster.to_string(), addresses, control, children));
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(&ready.join(format!("{cluster}-{member}.ready")), children).await;
+        }
+        wait_for_file(&markers.join(format!("{cluster}.leader")), children).await;
+    }
+    wait_for_file(&source_http_ready, &mut groups[0].3).await;
+    wait_for_file(&target_http_ready, &mut groups[1].3).await;
+
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "seed:operator-browser-e2e");
+        wait_for_file(
+            &markers.join(format!("{cluster}.coordinator-seeded")),
+            children,
+        )
+        .await;
+    }
+
+    // Validate both independent CA roots and force authenticated RPCs in both
+    // directions; constructing a lazy gRPC channel alone is not a TLS proof.
+    assert_ne!(
+        dataspool::federation::validate_trust_bundle(
+            std::str::from_utf8(ASYMMETRIC_SOURCE_CA).unwrap()
+        )
+        .unwrap(),
+        dataspool::federation::validate_trust_bundle(
+            std::str::from_utf8(ASYMMETRIC_TARGET_CA).unwrap()
+        )
+        .unwrap(),
+        "Source and Target must use independent CA roots"
+    );
+    let mut source_to_target = connect_mtls_retry(
+        &format!("https://{target_grpc}"),
+        &target_certs.join("ca.pem"),
+        &source_certs.join("client.pem"),
+        &source_certs.join("client.key.pem"),
+    )
+    .await;
+    let source_probe = source_to_target
+        .get_remote_trust_rotation("target", "coordinator-process-rotation")
+        .await
+        .unwrap();
+    assert!(
+        source_probe.accepted,
+        "Source -> Target mTLS identity probe failed: {}",
+        source_probe.message
+    );
+    let mut target_to_source = connect_mtls_retry(
+        &format!("https://{source_grpc}"),
+        &source_certs.join("ca.pem"),
+        &target_certs.join("client.pem"),
+        &target_certs.join("client.key.pem"),
+    )
+    .await;
+    let target_probe = target_to_source
+        .get_remote_trust_rotation("source", "coordinator-process-rotation")
+        .await
+        .unwrap();
+    assert!(
+        target_probe.accepted,
+        "Target -> Source mTLS identity probe failed: {}",
+        target_probe.message
+    );
+    drop(source_to_target);
+    drop(target_to_source);
+
+    let browser_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts/smoke_trust_rotation_recovery_browser.mjs");
+    let browser_base = format!("http://{source_http}");
+    let peer_base = format!("http://{target_http}");
+    let mut browser = ProcessCommand::new("node")
+        .arg(browser_script)
+        .arg(&browser_base)
+        .arg(&peer_base)
+        .arg(token)
+        .arg("browser-operator")
+        .arg("coordinator-process-rotation")
+        .arg("browser-recovery-commit-crash-0001")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn headless Chrome operator recovery scenario");
+
+    wait_for_file(&crash_marker, std::slice::from_mut(&mut browser)).await;
+    let source_api_status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = groups[0].3[0]
+                .try_wait()
+                .expect("poll killed Source API process")
+            {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Source API/Raft process must exit at the post-audit/pre-response fault boundary");
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        source_api_status.signal(),
+        Some(9),
+        "Source API process must be SIGKILLed"
+    );
+    std::fs::remove_file(&source_http_ready).unwrap();
+    let source_group = &mut groups[0];
+    let source_member_root = root.path().join("source/member-0");
+    let source_addresses = source_group.1.join(";");
+    source_group.3[0] = operator_ui_raft_child_process(
+        "source",
+        0,
+        &source_member_root,
+        &source_addresses,
+        &ready,
+        &source_group.2,
+        &markers,
+        &source_grpc,
+        &target_grpc,
+        &source_certs,
+        &target_certs.join("ca.pem"),
+        &source_local_candidate,
+        &source_peer_candidate,
+        &root.path().join("source-ack.marker"),
+        &root.path().join("source-ack.gate"),
+        token,
+        &source_http,
+        &target_http,
+        &source_http_ready,
+        &target_http_ready,
+        &crash_marker,
+    );
+    let restarted_pid = source_group.3[0].id();
+    wait_for_file(
+        &ready.join(format!("source-0-{restarted_pid}.ready")),
+        &mut source_group.3,
+    )
+    .await;
+    wait_for_file(&source_http_ready, &mut source_group.3).await;
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            if let Some(status) = browser.try_wait().expect("poll Chrome browser E2E") {
+                assert!(
+                    status.success(),
+                    "headless browser E2E exited with {status}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("browser must refresh the operator UI and verify both Raft audit logs after restart");
+
+    for (_, _, control, children) in &mut groups {
+        write_control(control, "hold");
+        for child in children {
+            if child.try_wait().unwrap().is_none() {
+                assert_sigkill(child, "cleanup browser-driven bilateral Raft E2E process");
+            }
         }
     }
 }
