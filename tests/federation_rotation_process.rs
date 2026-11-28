@@ -994,8 +994,10 @@ async fn seed_coordinator_rotation(
         dataspool::federation::validate_trust_bundle(&local_candidate_ca_pem).unwrap();
     let peer_candidate_fingerprint =
         dataspool::federation::validate_trust_bundle(&peer_candidate_ca_pem).unwrap();
-    let local_staged_fingerprint = local_candidate_fingerprint.clone();
-    let peer_staged_fingerprint = peer_candidate_fingerprint.clone();
+    // LocalStaged acknowledges the peer CA installed in the local registry;
+    // PeerStaged acknowledges this cluster's CA installed by the peer.
+    let local_staged_fingerprint = peer_candidate_fingerprint.clone();
+    let peer_staged_fingerprint = local_candidate_fingerprint.clone();
     let (local_leaf_candidate, peer_leaf_current, peer_leaf_candidate) =
         if std::env::var_os("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA").is_some() {
             if cluster_id == "source" {
