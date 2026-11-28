@@ -1451,6 +1451,42 @@ async fn run_six_member_child() {
             .unwrap();
             last_command = command.clone();
         }
+        if command == "verify-one-sided-barrier" && command != last_command {
+            let peer = store.get_federated_cluster(peer_id).await.unwrap().unwrap();
+            let rotation = store
+                .get_federated_trust_rotation("coordinator-process-rotation")
+                .await
+                .unwrap()
+                .unwrap();
+            if cluster == "source" {
+                assert_eq!(rotation.phase, FederatedTrustRotationPhase::Activating);
+                assert!(rotation.activation_barrier_committed);
+            } else {
+                assert_eq!(
+                    rotation.phase,
+                    FederatedTrustRotationPhase::ActivationBarrier
+                );
+                assert!(!rotation.activation_barrier_committed);
+            }
+            assert!(rotation.local_activation_expires_at_ms.is_none());
+            assert!(rotation.peer_activation_expires_at_ms.is_none());
+            assert_eq!(
+                peer.trust_bundle_fingerprint.as_deref(),
+                Some(OLD_FINGERPRINT_CA)
+            );
+            assert_eq!(
+                peer.pending_trust_bundle_fingerprint.as_deref(),
+                Some(NEW_CA_FINGERPRINT)
+            );
+            assert!(peer.previous_trust_bundle_fingerprint.is_none());
+            assert!(peer.previous_trust_bundle_expires_at_ms.is_none());
+            std::fs::write(
+                markers.join(format!("{cluster}.one-sided-barrier-verified-{member}")),
+                b"one-sided-barrier-did-not-activate-ca",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
         if command != last_command
             && let Some(expected) = command.strip_prefix("verify-coordinator:")
         {
@@ -1647,6 +1683,24 @@ async fn run_six_member_child() {
                 std::fs::write(
                     markers.join(format!("{cluster}.coordinator-seeded")),
                     format!("peer_id={peer_id}").as_bytes(),
+                )
+                .unwrap();
+                last_command = command;
+            } else if command == "seed-one-sided-barrier" {
+                let peer_endpoint = std::env::var("DATASPOOL_TRUST_HA_PEER_GRPC_ADDR").unwrap();
+                seed_coordinator_rotation(
+                    &node,
+                    &store,
+                    &cluster,
+                    peer_id,
+                    &peer_endpoint,
+                    "coordinator-process-rotation",
+                    cluster == "source",
+                )
+                .await;
+                std::fs::write(
+                    markers.join(format!("{cluster}.one-sided-barrier-seeded")),
+                    b"seeded",
                 )
                 .unwrap();
                 last_command = command;
@@ -2011,6 +2065,17 @@ async fn run_coordinator_process() {
     )
     .await
     .unwrap();
+    if phase == "authorize-one-sided" {
+        let result = coordinator
+            .activate_both_at(chrono::Utc::now().timestamp_millis() + 60_000)
+            .await;
+        assert!(
+            result.is_err(),
+            "coordinator must reject activation when only Source committed the activation barrier"
+        );
+        std::fs::write(&marker, format!("rejected: {result:?}")).unwrap();
+        return;
+    }
     if matches!(phase.as_str(), "initial" | "recover-first") {
         let expiry = if phase == "initial" {
             let expiry = chrono::Utc::now().timestamp_millis() + 60_000;
@@ -2633,6 +2698,132 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
             assert_sigkill(child, "cleanup coordinator recovery Raft member process");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_rejects_activation_when_only_one_raft_cluster_committed_barrier() {
+    let root = TempDir::new().unwrap();
+    let ready = root.path().join("ready");
+    let markers = root.path().join("markers");
+    let cert_dir = root.path().join("certs");
+    std::fs::create_dir_all(&ready).unwrap();
+    std::fs::create_dir_all(&markers).unwrap();
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    for (name, bytes) in [
+        ("ca.pem", ROTATION_CA),
+        ("server.pem", ROTATION_SERVER_CERT),
+        ("server.key.pem", ROTATION_SERVER_KEY),
+        ("client.pem", ROTATION_OLD_CERT),
+        ("client.key.pem", ROTATION_OLD_KEY),
+    ] {
+        std::fs::write(cert_dir.join(name), bytes).unwrap();
+    }
+    let source_grpc = reserve_local_addr();
+    let target_grpc = reserve_local_addr();
+    let expiry_file = root.path().join("one-sided-expiry.txt");
+    let source_ack_marker = root.path().join("one-sided-source-ack.marker");
+    let source_ack_gate = root.path().join("one-sided-source-ack.release");
+    let target_ack_marker = root.path().join("one-sided-target-ack.marker");
+    let target_ack_gate = root.path().join("one-sided-target-ack.release");
+    let mut groups = Vec::new();
+
+    for cluster in ["source", "target"] {
+        let cluster_root = root.path().join(cluster);
+        std::fs::create_dir_all(&cluster_root).unwrap();
+        let addresses = (0..3).map(|_| reserve_local_addr()).collect::<Vec<_>>();
+        let address_list = addresses.join(";");
+        let control = root.path().join(format!("{cluster}.one-sided.control"));
+        let mut children = Vec::new();
+        for member in 0..3 {
+            let member_root = cluster_root.join(format!("member-{member}"));
+            std::fs::create_dir_all(&member_root).unwrap();
+            children.push(coordinator_raft_child_process(
+                cluster,
+                member,
+                &member_root,
+                &address_list,
+                &ready,
+                &control,
+                &markers,
+                if cluster == "source" {
+                    &source_grpc
+                } else {
+                    &target_grpc
+                },
+                if cluster == "source" {
+                    &target_grpc
+                } else {
+                    &source_grpc
+                },
+                &cert_dir,
+                if cluster == "source" {
+                    &source_ack_marker
+                } else {
+                    &target_ack_marker
+                },
+                if cluster == "source" {
+                    &source_ack_gate
+                } else {
+                    &target_ack_gate
+                },
+                None,
+            ));
+        }
+        groups.push((cluster.to_string(), addresses, control, children));
+    }
+
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(&ready.join(format!("{cluster}-{member}.ready")), children).await;
+        }
+        wait_for_file(&markers.join(format!("{cluster}.leader")), children).await;
+    }
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "seed-one-sided-barrier");
+        wait_for_file(
+            &markers.join(format!("{cluster}.one-sided-barrier-seeded")),
+            children,
+        )
+        .await;
+    }
+
+    let rejection_marker = root.path().join("one-sided-authorization-rejected.marker");
+    let mut coordinator = coordinator_process_child(
+        "authorize-one-sided",
+        &format!("https://{source_grpc}"),
+        &format!("https://{target_grpc}"),
+        &cert_dir,
+        &expiry_file,
+        &rejection_marker,
+    );
+    wait_for_file(&rejection_marker, std::slice::from_mut(&mut coordinator)).await;
+    let status = coordinator
+        .wait()
+        .expect("wait for one-sided authorization coordinator");
+    assert!(
+        status.success(),
+        "coordinator negative test failed: {status}"
+    );
+
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "verify-one-sided-barrier");
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.one-sided-barrier-verified-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    for (_, _, _, children) in &mut groups {
+        for child in children {
+            assert_sigkill(child, "cleanup one-sided activation-barrier Raft process");
+        }
+    }
+    eprintln!(
+        "PASS: six Raft members preserved the one-sided ActivationBarrier without activating either CA"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
