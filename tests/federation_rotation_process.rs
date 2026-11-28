@@ -1043,6 +1043,12 @@ async fn seed_coordinator_rotation(
         .await
         .unwrap();
     assert!(registered.success, "{}", registered.message);
+    let registered_peer = store.get_federated_cluster(peer_id).await.unwrap();
+    assert!(
+        registered_peer.is_some(),
+        "cluster {cluster_id} did not persist peer registry entry {peer_id}"
+    );
+    eprintln!("operator recovery E2E seed: local={cluster_id}, registered_peer={peer_id}");
 
     let rotation = FederatedTrustRotation {
         rotation_id: rotation_id.into(),
@@ -1640,7 +1646,7 @@ async fn run_six_member_child() {
                 .await;
                 std::fs::write(
                     markers.join(format!("{cluster}.coordinator-seeded")),
-                    b"seeded",
+                    format!("peer_id={peer_id}").as_bytes(),
                 )
                 .unwrap();
                 last_command = command;

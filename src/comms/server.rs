@@ -473,7 +473,9 @@ async fn verify_peer_identity<T>(
         .get_federated_cluster(peer_cluster)
         .await
         .map_err(|error| Status::internal(error.to_string()))?
-        .ok_or_else(|| Status::unauthenticated("Peer cluster is not registered"))?;
+        .ok_or_else(|| {
+            Status::unauthenticated(format!("Peer cluster '{peer_cluster}' is not registered"))
+        })?;
     if !registered.accepts_fingerprint(&fingerprint, chrono::Utc::now().timestamp_millis()) {
         return Err(Status::unauthenticated(
             "Peer certificate fingerprint does not match the pinned cluster identity",
