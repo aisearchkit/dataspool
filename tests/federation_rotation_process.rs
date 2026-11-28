@@ -2816,7 +2816,7 @@ async fn operator_browser_recovers_bilateral_rotation_after_api_sigkill_and_read
     )
     .await;
     let source_probe = source_to_target
-        .get_remote_trust_rotation("target", "coordinator-process-rotation")
+        .get_remote_trust_rotation("source", "coordinator-process-rotation")
         .await
         .unwrap();
     assert!(
@@ -2832,7 +2832,7 @@ async fn operator_browser_recovers_bilateral_rotation_after_api_sigkill_and_read
     )
     .await;
     let target_probe = target_to_source
-        .get_remote_trust_rotation("source", "coordinator-process-rotation")
+        .get_remote_trust_rotation("target", "coordinator-process-rotation")
         .await
         .unwrap();
     assert!(
