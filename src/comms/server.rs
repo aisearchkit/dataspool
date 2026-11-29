@@ -1559,7 +1559,9 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                     ));
                 }
             }
-            crate::federation::FederatedTrustRotationEvent::LocalRetired => {
+            crate::federation::FederatedTrustRotationEvent::LocalRetired
+                if !rotation.local_retired =>
+            {
                 let retired = raft
                     .propose(crate::raft::Command::RetireFederatedTrustBundle {
                         cluster_id: peer.clone(),
@@ -1576,6 +1578,11 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                         message: retired.message,
                     }));
                 }
+            }
+            crate::federation::FederatedTrustRotationEvent::LocalRetired => {
+                // The peer may resume from its side after this cluster already
+                // committed LocalRetired. Preserve the lifecycle acknowledgement
+                // without trying to delete an already-removed previous CA again.
             }
             crate::federation::FederatedTrustRotationEvent::LocalRolledBack => {
                 let registered = store
