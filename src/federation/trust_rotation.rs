@@ -2323,6 +2323,19 @@ impl FederatedTrustRotationCoordinator {
         }
         let rotation = self.get_rotation(rotation_id).await?;
         let diagnostics = self.inspect_bilateral(rotation_id).await?;
+        // A repeated recovery request after bilateral completion is a terminal
+        // no-op, not an unsafe automated action. Preserve the committed record
+        // without appending Raft transitions or recalculating either expiry.
+        if expected_action == &FederatedTrustRotationRecoveryAction::NoAction
+            && diagnostics.recommended_action == FederatedTrustRotationRecoveryAction::NoAction
+            && diagnostics.safety_violations.is_empty()
+            && rotation.phase == FederatedTrustRotationPhase::Completed
+            && rotation.local_retired
+            && rotation.peer_retired
+            && diagnostics.peer.phase == FederatedTrustRotationPhase::Completed
+        {
+            return Ok(rotation);
+        }
         if !diagnostics.safety_violations.is_empty()
             || !diagnostics.automated_recovery_safe
             || diagnostics.recommended_action != expected_action.clone()
