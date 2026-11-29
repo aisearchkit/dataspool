@@ -684,6 +684,7 @@ fn coordinator_raft_child_process(
             command
                 .env("DATASPOOL_TRUST_HA_SEED_SWITCHABLE_LEAF_IDENTITIES", "1")
                 .env("DATASPOOL_TRUST_HA_OVERLAP_MS", "120000")
+                .env("DATASPOOL_TRUST_HA_LEAF_GRACE_MS", "111000")
                 .env("DATASPOOL_TRUST_HA_GRPC_SERVER_ALL_MEMBERS", "1");
         }
     }
@@ -1161,13 +1162,17 @@ async fn seed_coordinator_rotation(
         .unwrap();
     assert!(created.success, "{}", created.message);
 
+    let leaf_grace_period_ms = std::env::var("DATASPOOL_TRUST_HA_LEAF_GRACE_MS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(60_000);
     let staged_leaf = node
         .propose(Command::StageFederatedCertificateRotation {
             cluster_id: peer_id.into(),
             current_fingerprint: peer_leaf_current.into(),
             new_fingerprint: peer_leaf_candidate.into(),
             at_ms: now,
-            grace_period_ms: 60_000,
+            grace_period_ms: leaf_grace_period_ms,
             request_id: format!("coordinator-process-stage-leaf-{cluster_id}"),
             actor: "coordinator-process-e2e".into(),
         })
@@ -3563,12 +3568,13 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     // Commit the new leaf identity in both Raft registries, then replace the
     // actual server/client certificates with the candidate-CA-signed identity.
     let leaf_switch_at = chrono::Utc::now().timestamp_millis();
-    // Put the old-identity expiry close to the persisted CA overlap deadline so
-    // authenticated traffic can race the final CA-retirement commit.
-    let identity_expiry = expiry - 3_000;
+    // The staged 111-second leaf grace puts expiry a few seconds before the
+    // persisted 120-second CA overlap deadline, so mTLS traffic can race retirement.
+    let identity_expiry = leaf_switch_at + 111_000;
+    let identity_to_ca_gap = expiry.saturating_sub(identity_expiry);
     assert!(
-        identity_expiry > leaf_switch_at && identity_expiry < expiry,
-        "leaf identity grace must expire shortly before the CA overlap deadline"
+        (1_000..=10_000).contains(&identity_to_ca_gap),
+        "leaf identity expiry must be shortly before the CA overlap deadline; gap={identity_to_ca_gap}ms"
     );
     for (cluster, _, control, children) in &mut groups {
         write_control(control, &format!("switch-leaf:{leaf_switch_at}"));
