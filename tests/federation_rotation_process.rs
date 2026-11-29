@@ -1460,19 +1460,24 @@ async fn run_six_member_child() {
     let mut last_command = String::new();
     let mut previous_leader = None;
     loop {
-        if let Some(leader) = node.current_leader().await
-            && leader != previous_leader.unwrap_or(0)
-        {
-            previous_leader = Some(leader);
+        if let Some(leader) = node.current_leader().await {
             let leader_index = leader.saturating_sub(base_id) as usize;
-            write_atomic_marker(
-                &markers.join(format!("{cluster}.leader")),
-                &leader_index.to_string(),
-            );
-            write_atomic_marker(
-                &markers.join(format!("{cluster}.member-{member}.leader")),
-                &leader_index.to_string(),
-            );
+            if previous_leader != Some(leader) {
+                previous_leader = Some(leader);
+                write_atomic_marker(
+                    &markers.join(format!("{cluster}.member-{member}.leader")),
+                    &leader_index.to_string(),
+                );
+            }
+            // Followers may briefly observe a stale current_leader value during
+            // an election. Only the elected process may publish the shared proxy
+            // target, otherwise a lagging follower can overwrite the new leader.
+            if node.is_current_leader().await {
+                write_atomic_marker(
+                    &markers.join(format!("{cluster}.leader")),
+                    &member.to_string(),
+                );
+            }
         }
         if !markers
             .join(format!("{cluster}.member-{member}-{process_id}.candidate"))
