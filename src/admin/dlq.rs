@@ -207,6 +207,10 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 post(recover_trust_rotation),
             )
             .route(
+                "/api/v1/federation/trust-rotations/{rotation_id}/manual-handoff",
+                post(record_trust_rotation_manual_handoff),
+            )
+            .route(
                 "/api/v1/federation/migrations",
                 get(list_federated_migrations).post(create_federated_migration),
             )
@@ -298,6 +302,18 @@ struct TrustRotationRollbackRequest {
 struct TrustRotationRecoveryRequest {
     request_id: String,
     expected_action: FederatedTrustRotationRecoveryAction,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrustRotationManualHandoffRequest {
+    request_id: String,
+    reason: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TrustRotationManualHandoffResponse {
+    accepted: bool,
+    diagnostics: FederatedTrustRotationDiagnostics,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -689,6 +705,98 @@ async fn diagnose_trust_rotation<S: KvStore + Clone>(
     match coordinator.inspect_bilateral(&rotation_id).await {
         Ok(diagnostics) => Json(diagnostics).into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+    }
+}
+
+async fn record_trust_rotation_manual_handoff<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(rotation_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<TrustRotationManualHandoffRequest>,
+) -> Response {
+    let Some(coordinator) = state.trust_rotation_coordinator else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if request.request_id.trim().is_empty()
+        || request.request_id.len() > 64
+        || request.reason.trim().is_empty()
+        || request.reason.len() > 470
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::new(
+                "request_id must contain 1-64 bytes and reason 1-470 bytes",
+            )),
+        )
+            .into_response();
+    }
+    let actor = request_actor(&headers);
+    let details = format!("reason={}", request.reason.trim());
+    let resource_id = format!("federated_trust_rotation:{rotation_id}");
+    let prior_events = match state
+        .tasks
+        .list_audit_events_for_resource(&resource_id, 1000)
+        .await
+    {
+        Ok(events) => events,
+        Err(error) => return internal_error(error),
+    };
+    if let Some(prior) = prior_events.iter().find(|event| {
+        event.request_id == request.request_id
+            && event.action == "federation.trust_rotation.manual_handoff"
+    }) {
+        if prior.actor != actor
+            || !prior
+                .details
+                .as_deref()
+                .is_some_and(|value| value.ends_with(&format!("; {details}")))
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(ApiError::new(
+                    "request_id was already used by a different operator or handoff reason",
+                )),
+            )
+                .into_response();
+        }
+        if prior.outcome == "accepted" {
+            return match coordinator.inspect_bilateral(&rotation_id).await {
+                Ok(diagnostics) => Json(TrustRotationManualHandoffResponse {
+                    accepted: true,
+                    diagnostics,
+                })
+                .into_response(),
+                Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            };
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError::new(format!(
+                "the original manual handoff request is already recorded as {}",
+                prior.outcome
+            ))),
+        )
+            .into_response();
+    }
+    match coordinator
+        .record_manual_handoff(&rotation_id, &request.request_id, &actor, &request.reason)
+        .await
+    {
+        Ok(diagnostics) => Json(TrustRotationManualHandoffResponse {
+            accepted: true,
+            diagnostics,
+        })
+        .into_response(),
+        Err(error) => {
+            let status = if matches!(error, crate::DatspoolError::Raft(_))
+                || error.to_string().contains("local Raft quorum")
+            {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            };
+            (status, Json(ApiError::new(error.to_string()))).into_response()
+        }
     }
 }
 
@@ -1468,8 +1576,9 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
         metrics.oldest_pending_seconds,
     );
     body.push_str(&format!("# HELP dataspool_scheduler_delay_seconds Age of the oldest pending shard waiting for scheduling\n# TYPE dataspool_scheduler_delay_seconds gauge\ndataspool_scheduler_delay_seconds {}\n# HELP dataspool_node_active_shards Number of active shard leases per node\n# TYPE dataspool_node_active_shards gauge\n# HELP dataspool_node_capacity_shards Configured concurrent shard capacity per node\n# TYPE dataspool_node_capacity_shards gauge\n# HELP dataspool_node_memory_capacity_mb Configured memory capacity per node in MiB\n# TYPE dataspool_node_memory_capacity_mb gauge\n# HELP dataspool_node_reserved_memory_mb Memory reserved by active shard leases per node in MiB\n# TYPE dataspool_node_reserved_memory_mb gauge\n", metrics.oldest_pending_seconds));
-    body.push_str("# HELP dataspool_federation_trust_rotations Number of federated trust rotations by lifecycle phase\n# TYPE dataspool_federation_trust_rotations gauge\n# HELP dataspool_federation_trust_rotation_stalled Locally persisted recoverable rotations beyond their phase-specific stall threshold\n# TYPE dataspool_federation_trust_rotation_stalled gauge\n# HELP dataspool_federation_trust_rotation_recovery_required Rotations requiring forward recovery\n# TYPE dataspool_federation_trust_rotation_recovery_required gauge\n# HELP dataspool_federation_trust_rotation_errors Rotations with a persisted last error\n# TYPE dataspool_federation_trust_rotation_errors gauge\n# HELP dataspool_federation_trust_rotation_bilateral_diagnostics_available Whether the bilateral Raft diagnostic probe succeeded for a rotation\n# TYPE dataspool_federation_trust_rotation_bilateral_diagnostics_available gauge\n# HELP dataspool_federation_trust_rotation_bilateral_state_aligned Whether the durable bilateral rotation records and trust state are aligned\n# TYPE dataspool_federation_trust_rotation_bilateral_state_aligned gauge\n");
-    let mut bilateral_status = std::collections::BTreeMap::<String, Option<bool>>::new();
+    body.push_str("# HELP dataspool_federation_trust_rotations Number of federated trust rotations by lifecycle phase\n# TYPE dataspool_federation_trust_rotations gauge\n# HELP dataspool_federation_trust_rotation_stalled Locally persisted recoverable rotations beyond their phase-specific stall threshold\n# TYPE dataspool_federation_trust_rotation_stalled gauge\n# HELP dataspool_federation_trust_rotation_recovery_required Rotations requiring forward recovery\n# TYPE dataspool_federation_trust_rotation_recovery_required gauge\n# HELP dataspool_federation_trust_rotation_errors Rotations with a persisted last error\n# TYPE dataspool_federation_trust_rotation_errors gauge\n# HELP dataspool_federation_trust_rotation_bilateral_diagnostics_available Whether both sides returned quorum-confirmed diagnostic state\n# TYPE dataspool_federation_trust_rotation_bilateral_diagnostics_available gauge\n# HELP dataspool_federation_trust_rotation_peer_reachable Whether the authenticated peer gRPC diagnostic endpoint is reachable\n# TYPE dataspool_federation_trust_rotation_peer_reachable gauge\n# HELP dataspool_federation_trust_rotation_bilateral_state_aligned Whether the durable bilateral rotation records and trust state are aligned\n# TYPE dataspool_federation_trust_rotation_bilateral_state_aligned gauge\n# HELP dataspool_federation_trust_rotation_local_quorum_available Whether the local Raft group can complete a quorum-confirmed read\n# TYPE dataspool_federation_trust_rotation_local_quorum_available gauge\n# HELP dataspool_federation_trust_rotation_peer_quorum_available Whether the peer Raft group can complete a quorum-confirmed read\n# TYPE dataspool_federation_trust_rotation_peer_quorum_available gauge\n# HELP dataspool_federation_trust_rotation_manual_intervention_required Whether prolonged unavailability or a safety conflict requires operator handoff\n# TYPE dataspool_federation_trust_rotation_manual_intervention_required gauge\n");
+    let mut bilateral_status =
+        std::collections::BTreeMap::<String, Option<FederatedTrustRotationDiagnostics>>::new();
     if let Some(coordinator) = state.trust_rotation_coordinator.as_ref() {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
         let mut checks = tokio::task::JoinSet::new();
@@ -1491,8 +1600,8 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
                 )
                 .await;
                 drop(permit);
-                let aligned = match result {
-                    Ok(Ok(diagnostics)) => Some(diagnostics.state_aligned),
+                let diagnostics = match result {
+                    Ok(Ok(diagnostics)) => Some(diagnostics),
                     Ok(Err(error)) => {
                         tracing::debug!(rotation_id = %rotation_id, %error, "bilateral trust-rotation metrics probe failed");
                         None
@@ -1502,12 +1611,12 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
                         None
                     }
                 };
-                Some((rotation_id, aligned))
+                Some((rotation_id, diagnostics))
             });
         }
         while let Some(result) = checks.join_next().await {
-            if let Ok(Some((rotation_id, aligned))) = result {
-                bilateral_status.insert(rotation_id, aligned);
+            if let Ok(Some((rotation_id, diagnostics))) = result {
+                bilateral_status.insert(rotation_id, diagnostics);
             }
         }
     } else {
@@ -1678,21 +1787,53 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
             rotation.phase,
             FederatedTrustRotationPhase::Completed | FederatedTrustRotationPhase::RolledBack
         ) {
-            let bilateral_available = i32::from(
-                bilateral_status
-                    .get(&rotation.rotation_id)
-                    .is_some_and(Option::is_some),
-            );
-            let bilateral_aligned = bilateral_status
+            let diagnostic = bilateral_status
                 .get(&rotation.rotation_id)
-                .and_then(|aligned| *aligned)
-                .map(i32::from);
+                .and_then(Option::as_ref);
+            let peer_reachable = diagnostic.map(|value| {
+                i32::from(value.peer_reachability != crate::federation::trust_rotation::FederatedTrustRotationReachability::Unavailable)
+            });
+            let bilateral_available = i32::from(diagnostic.is_some_and(|value| {
+                value.local_quorum == crate::federation::trust_rotation::FederatedTrustRotationReachability::Available
+                    && value.peer_reachability == crate::federation::trust_rotation::FederatedTrustRotationReachability::Available
+                    && value.peer_quorum == crate::federation::trust_rotation::FederatedTrustRotationReachability::Available
+            }));
+            let local_quorum_available = diagnostic.map(|value| {
+                i32::from(value.local_quorum == crate::federation::trust_rotation::FederatedTrustRotationReachability::Available)
+            });
+            let peer_quorum_available = diagnostic.map(|value| {
+                i32::from(value.peer_quorum == crate::federation::trust_rotation::FederatedTrustRotationReachability::Available)
+            });
+            let bilateral_aligned = diagnostic.map(|value| i32::from(value.state_aligned));
+            let manual_intervention_required = diagnostic.map(|value| {
+                i32::from(value.progress_status == crate::federation::trust_rotation::FederatedTrustRotationProgressStatus::ManualInterventionRequired)
+            });
             body.push_str(&format!(
                 "dataspool_federation_trust_rotation_bilateral_diagnostics_available{{rotation_id=\"{label}\"}} {bilateral_available}\n"
             ));
             if let Some(aligned) = bilateral_aligned {
                 body.push_str(&format!(
                     "dataspool_federation_trust_rotation_bilateral_state_aligned{{rotation_id=\"{label}\"}} {aligned}\n"
+                ));
+            }
+            if let Some(available) = peer_reachable {
+                body.push_str(&format!(
+                    "dataspool_federation_trust_rotation_peer_reachable{{rotation_id=\"{label}\"}} {available}\n"
+                ));
+            }
+            if let Some(available) = local_quorum_available {
+                body.push_str(&format!(
+                    "dataspool_federation_trust_rotation_local_quorum_available{{rotation_id=\"{label}\"}} {available}\n"
+                ));
+            }
+            if let Some(available) = peer_quorum_available {
+                body.push_str(&format!(
+                    "dataspool_federation_trust_rotation_peer_quorum_available{{rotation_id=\"{label}\"}} {available}\n"
+                ));
+            }
+            if let Some(required) = manual_intervention_required {
+                body.push_str(&format!(
+                    "dataspool_federation_trust_rotation_manual_intervention_required{{rotation_id=\"{label}\"}} {required}\n"
                 ));
             }
         }
@@ -2338,6 +2479,47 @@ mod tests {
             diagnostics_unavailable.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+        let manual_handoff_path = "/api/v1/federation/trust-rotations/rotation-1/manual-handoff";
+        let manual_handoff_unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(manual_handoff_path)
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"request_id":"handoff-1","reason":"peer unavailable"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manual_handoff_unauthorized.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let manual_handoff_unavailable = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(manual_handoff_path)
+                    .method("POST")
+                    .header(
+                        "authorization",
+                        "Bearer a-secure-test-token-with-at-least-32-bytes",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"request_id":"handoff-1","reason":"peer unavailable"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manual_handoff_unavailable.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         let rotation_status_list = app
             .clone()
             .oneshot(
@@ -2446,7 +2628,11 @@ mod tests {
             "dataspool_federation_trust_rotation_recovery_attempts",
             "dataspool_federation_trust_rotation_overlap_remaining_seconds",
             "dataspool_federation_trust_rotation_bilateral_diagnostics_available",
+            "dataspool_federation_trust_rotation_peer_reachable",
             "dataspool_federation_trust_rotation_bilateral_state_aligned",
+            "dataspool_federation_trust_rotation_local_quorum_available",
+            "dataspool_federation_trust_rotation_peer_quorum_available",
+            "dataspool_federation_trust_rotation_manual_intervention_required",
         ] {
             assert!(metrics_text.contains(metric), "missing metric {metric}");
         }

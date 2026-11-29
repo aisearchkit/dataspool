@@ -1829,8 +1829,8 @@ async fn run_six_member_child() {
                 FederatedTrustRotationPhase::Completed
             );
             assert_eq!(
-                terminal_diagnostics.peer.phase,
-                FederatedTrustRotationPhase::Completed
+                terminal_diagnostics.peer.as_ref().map(|peer| peer.phase),
+                Some(FederatedTrustRotationPhase::Completed)
             );
             let repeated_recovery = coordinator
                 .recover_rotation(
@@ -2111,6 +2111,51 @@ async fn run_six_member_child() {
             std::fs::write(
                 markers.join(format!("{cluster}.partitioned-{member}")),
                 b"all-local-raft-peers-isolated",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command
+            && command == "probe-peer-quorum"
+            && cluster == "source"
+            && node.is_current_leader().await
+        {
+            let peer_ca =
+                PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_PEER_SERVER_CA").unwrap());
+            let cert_dir = PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_CERT_DIR").unwrap());
+            let coordinator = dataspool::FederatedTrustRotationCoordinator::new(
+                std::sync::Arc::new(store.clone()),
+                std::sync::Arc::new(node.clone()),
+                cluster.clone(),
+                peer_ca,
+                cert_dir.join("client.pem"),
+                cert_dir.join("client.key.pem"),
+            );
+            let diagnostics = coordinator
+                .inspect_bilateral("coordinator-process-rotation")
+                .await
+                .unwrap();
+            assert_eq!(
+                diagnostics.local_quorum,
+                dataspool::federation::trust_rotation::FederatedTrustRotationReachability::Available
+            );
+            assert_eq!(
+                diagnostics.peer_reachability,
+                dataspool::federation::trust_rotation::FederatedTrustRotationReachability::Available
+            );
+            assert_eq!(
+                diagnostics.peer_quorum,
+                dataspool::federation::trust_rotation::FederatedTrustRotationReachability::Unavailable
+            );
+            assert!(diagnostics.peer.is_none());
+            assert_eq!(
+                diagnostics.recommended_action,
+                dataspool::FederatedTrustRotationRecoveryAction::WaitForPeerQuorum
+            );
+            assert!(!diagnostics.automated_recovery_safe);
+            std::fs::write(
+                markers.join("source.peer-quorum-unavailable-diagnosed"),
+                b"peer-grpc-reachable-peer-raft-quorum-unavailable",
             )
             .unwrap();
             last_command = command.clone();
@@ -3984,9 +4029,44 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     for (_, _, control, _) in &mut groups {
         write_control(control, "hold");
     }
-    // Partition every member of both Raft groups while the lifecycle is at the
-    // asymmetric Retiring/Overlap boundary. With no quorum on either side, no
-    // local or peer retirement transition may be inferred or committed.
+    // First isolate only Target's Raft group. Source remains quorum-capable and
+    // must distinguish a reachable peer gRPC endpoint from a peer group that
+    // cannot confirm a quorum-backed state read.
+    let target_index = groups.iter().position(|group| group.0 == "target").unwrap();
+    let source_index = groups.iter().position(|group| group.0 == "source").unwrap();
+    write_control(&groups[target_index].2, "partition-all");
+    for member in 0..3 {
+        wait_for_file(
+            &markers.join(format!("target.partitioned-{member}")),
+            &mut groups[target_index].3,
+        )
+        .await;
+    }
+    write_control(&groups[source_index].2, "probe-peer-quorum");
+    wait_for_file(
+        &markers.join("source.peer-quorum-unavailable-diagnosed"),
+        &mut groups[source_index].3,
+    )
+    .await;
+    write_control(&groups[target_index].2, "heal-all");
+    for member in 0..3 {
+        wait_for_file(
+            &markers.join(format!("target.partition-healed-{member}")),
+            &mut groups[target_index].3,
+        )
+        .await;
+    }
+
+    // Now partition both groups. Clear the first Target-only partition markers
+    // so the following waits prove that every member applied the second command.
+    for (cluster, _, _, _) in &mut groups {
+        for member in 0..3 {
+            std::fs::remove_file(markers.join(format!("{cluster}.partitioned-{member}"))).ok();
+            std::fs::remove_file(markers.join(format!("{cluster}.partition-healed-{member}"))).ok();
+        }
+    }
+    // Neither side may infer the other's retirement state or advance lifecycle
+    // state without a quorum.
     for (_, _, control, _) in &mut groups {
         write_control(control, "partition-all");
     }

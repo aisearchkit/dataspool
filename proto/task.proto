@@ -183,6 +183,7 @@ message FederatedTrustRotationResponse {
   bool accepted = 1;
   string state_json = 2;
   string message = 3;
+  optional bool quorum_available = 4;
 }
 message FederatedTrustRotationAuditRequest {
   string rotation_id = 1;

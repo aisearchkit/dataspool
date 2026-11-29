@@ -168,6 +168,82 @@ impl RaftNode {
         }
     }
 
+    /// Confirm that the local Raft group can complete a quorum-confirmed read.
+    /// Followers proxy the probe to the currently known leader so a healthy
+    /// follower is not misclassified as a quorum failure.
+    pub async fn ensure_quorum(&self) -> Result<()> {
+        let metrics = self.raft.metrics();
+        let (state, leader_id, leader_addr) = {
+            let current = metrics.borrow();
+            let leader_id = current.current_leader;
+            let leader_addr = leader_id.and_then(|id| {
+                current
+                    .membership_config
+                    .membership()
+                    .get_node(&id)
+                    .map(|node| node.addr.clone())
+            });
+            (current.state, leader_id, leader_addr)
+        };
+        if state == openraft::ServerState::Leader && leader_id == Some(self.node_id) {
+            return self.ensure_linearizable().await;
+        }
+        let leader_id = leader_id.ok_or(DatspoolError::Raft(
+            crate::error::RaftError::NotLeader(None),
+        ))?;
+        let address = leader_addr.ok_or_else(|| {
+            DatspoolError::Raft(crate::error::RaftError::NotLeader(Some(
+                leader_id.to_string(),
+            )))
+        })?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(400))
+            .connect_timeout(std::time::Duration::from_millis(200))
+            .build()
+            .map_err(|error| {
+                DatspoolError::Raft(crate::error::RaftError::Network(error.to_string()))
+            })?;
+        let response = client
+            .get(format!("http://{address}/raft/health/linearizable"))
+            .header("x-dataspool-raft-token", &self.raft_token)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| {
+                DatspoolError::Raft(crate::error::RaftError::Network(error.to_string()))
+            })?;
+        let required_index = response
+            .headers()
+            .get("x-dataspool-raft-applied-index")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| {
+                DatspoolError::Raft(crate::error::RaftError::Network(
+                    "leader quorum probe omitted its applied log index".into(),
+                ))
+            })?;
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            loop {
+                let applied_index = self
+                    .raft
+                    .metrics()
+                    .borrow()
+                    .last_applied
+                    .map_or(0, |log_id| log_id.index);
+                if applied_index >= required_index {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            DatspoolError::Raft(crate::error::RaftError::Network(
+                "local Raft member did not apply the leader's quorum-confirmed read index".into(),
+            ))
+        })?
+    }
+
     /// Confirm this node is the current leader and that its state machine is
     /// applied through a quorum-confirmed read index before serving a read.
     pub async fn ensure_linearizable(&self) -> Result<()> {
@@ -548,6 +624,12 @@ mod cluster_tests {
         leader.ensure_linearizable().await.unwrap();
         let follower_index = (leader_index + 1) % nodes.len();
         assert!(nodes[follower_index].ensure_linearizable().await.is_err());
+        // Quorum health is a cluster property: followers must proxy the
+        // linearizable probe to the elected leader rather than report a false
+        // quorum loss merely because they are not themselves leaders.
+        for node in &nodes {
+            node.ensure_quorum().await.unwrap();
+        }
 
         let task = TaskMeta::new("raft-fencing-integration".into(), "{}".into(), "{}".into());
         let task_id = task.task_id;
@@ -894,6 +976,58 @@ mod cluster_tests {
             .trigger_snapshot_and_purge()
             .await
             .unwrap();
+
+        // Remove every inter-member path and verify that the current leader
+        // cannot report a quorum-confirmed read. This is distinct from a
+        // follower-only partition, where the remaining two members retain quorum.
+        for node in &nodes {
+            for peer_id in ids
+                .iter()
+                .copied()
+                .filter(|peer_id| *peer_id != node.node_id())
+            {
+                node.set_peer_blocked(peer_id, true).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            nodes[leader_index].ensure_quorum().await.is_err(),
+            "a fully partitioned Raft group must not report quorum availability"
+        );
+        let isolated_follower_index = (leader_index + 1) % nodes.len();
+        assert!(
+            nodes[isolated_follower_index]
+                .ensure_quorum()
+                .await
+                .is_err(),
+            "a follower must not report quorum availability when its leader cannot complete a linearizable read"
+        );
+        for node in &nodes {
+            for peer_id in ids
+                .iter()
+                .copied()
+                .filter(|peer_id| *peer_id != node.node_id())
+            {
+                node.set_peer_blocked(peer_id, false).await;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut quorum_restored = false;
+                for node in &nodes {
+                    if node.is_leader().await && node.ensure_quorum().await.is_ok() {
+                        quorum_restored = true;
+                        break;
+                    }
+                }
+                if quorum_restored {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("Raft quorum must recover after the full partition is healed");
 
         // Heal both directions; the returning member must install the snapshot
         // after its compacted log prefix has been purged.

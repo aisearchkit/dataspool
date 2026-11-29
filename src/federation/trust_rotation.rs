@@ -20,6 +20,8 @@ use crate::storage::RocksDbStore;
 use crate::task::TaskStore;
 use tokio_util::sync::CancellationToken;
 
+const MANUAL_INTERVENTION_AFTER_MS: i64 = 15 * 60 * 1000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FederatedTrustRotationRecoveryAction {
@@ -28,6 +30,9 @@ pub enum FederatedTrustRotationRecoveryAction {
     ForwardRecovery,
     RetireBoth,
     WaitForOverlap,
+    WaitForQuorum,
+    WaitForPeer,
+    WaitForPeerQuorum,
     AwaitOperator,
     NoAction,
     ManualInterventionRequired,
@@ -67,6 +72,9 @@ pub struct FederatedTrustRotationSideDiagnostics {
 #[serde(rename_all = "snake_case")]
 pub enum FederatedTrustRotationProgressStatus {
     Waiting,
+    WaitingForQuorum,
+    WaitingForPeer,
+    WaitingForPeerQuorum,
     Progressing,
     AutomaticRecovery,
     Stalled,
@@ -74,11 +82,25 @@ pub enum FederatedTrustRotationProgressStatus {
     Terminal,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FederatedTrustRotationReachability {
+    Available,
+    Unavailable,
+    Inconsistent,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub struct FederatedTrustRotationDiagnostics {
     pub rotation_id: String,
     pub local: FederatedTrustRotationSideDiagnostics,
-    pub peer: FederatedTrustRotationSideDiagnostics,
+    pub peer: Option<FederatedTrustRotationSideDiagnostics>,
+    pub local_quorum: FederatedTrustRotationReachability,
+    pub peer_reachability: FederatedTrustRotationReachability,
+    pub peer_quorum: FederatedTrustRotationReachability,
+    pub peer_error: Option<String>,
     pub state_aligned: bool,
     pub differences: Vec<String>,
     pub safety_violations: Vec<String>,
@@ -416,7 +438,7 @@ fn build_rotation_diagnostics(
         .into_iter()
         .chain(phase_threshold_ms(right.phase))
         .max();
-    let automated_recovery_safe = matches!(
+    let mut automated_recovery_safe = matches!(
         recommended_action,
         FederatedTrustRotationRecoveryAction::ContinueStaging
             | FederatedTrustRotationRecoveryAction::ResumeRollback
@@ -425,7 +447,14 @@ fn build_rotation_diagnostics(
     );
     let stalled = automated_recovery_safe
         && stall_threshold_ms.is_some_and(|threshold| stalled_for_ms >= threshold);
-    let progress_status = if !safety_violations.is_empty() {
+    let prolonged_stall =
+        stalled && stalled_for_ms >= MANUAL_INTERVENTION_AFTER_MS && safety_violations.is_empty();
+    let mut recommended_action = recommended_action;
+    if prolonged_stall {
+        recommended_action = FederatedTrustRotationRecoveryAction::ManualInterventionRequired;
+        automated_recovery_safe = false;
+    }
+    let progress_status = if !safety_violations.is_empty() || prolonged_stall {
         FederatedTrustRotationProgressStatus::ManualInterventionRequired
     } else if matches!(
         left.phase,
@@ -448,6 +477,11 @@ fn build_rotation_diagnostics(
         FederatedTrustRotationProgressStatus::Progressing
     };
     let diagnosis_reason = match progress_status {
+        FederatedTrustRotationProgressStatus::ManualInterventionRequired
+            if prolonged_stall && safety_violations.is_empty() =>
+        {
+            "no durable bilateral progress for 15 minutes; operator handoff is required before the reconciler may resume".to_string()
+        }
         FederatedTrustRotationProgressStatus::ManualInterventionRequired => {
             "bilateral safety invariants are violated; automatic recovery is blocked".to_string()
         }
@@ -468,6 +502,16 @@ fn build_rotation_diagnostics(
         }
         FederatedTrustRotationProgressStatus::Waiting => {
             "waiting for explicit operator authorization or an external prerequisite".to_string()
+        }
+        FederatedTrustRotationProgressStatus::WaitingForQuorum => {
+            "local Raft quorum is unavailable; no lifecycle writes or recovery actions are safe"
+                .to_string()
+        }
+        FederatedTrustRotationProgressStatus::WaitingForPeer => {
+            "peer diagnostics are unavailable; bilateral state cannot be verified".to_string()
+        }
+        FederatedTrustRotationProgressStatus::WaitingForPeerQuorum => {
+            "peer gRPC is reachable but the peer Raft group cannot confirm quorum".to_string()
         }
         FederatedTrustRotationProgressStatus::Stalled => format!(
             "no bilateral durable progress for {stalled_for_ms}ms; phase threshold is {}ms",
@@ -492,17 +536,32 @@ fn build_rotation_diagnostics(
             "the persisted overlap deadline has elapsed; verify both expiry records and let the reconciler retire both previous CAs, or POST /recover with expected_action=retire_both".to_string(),
         FederatedTrustRotationRecoveryAction::WaitForOverlap =>
             "do not retire either CA; retain both trust roots until the later persisted bilateral expiry".to_string(),
+        FederatedTrustRotationRecoveryAction::WaitForQuorum =>
+            "restore a voting majority in the local Raft group; do not attempt lifecycle writes until a quorum-confirmed read succeeds".to_string(),
+        FederatedTrustRotationRecoveryAction::WaitForPeer =>
+            "restore authenticated peer gRPC connectivity and verify the peer Raft quorum before requesting bilateral recovery".to_string(),
+        FederatedTrustRotationRecoveryAction::WaitForPeerQuorum =>
+            "restore a voting majority in the peer Raft group; the gRPC endpoint is reachable but its durable state cannot be treated as quorum-confirmed".to_string(),
         FederatedTrustRotationRecoveryAction::AwaitOperator =>
             "complete external certificate deployment and readiness checks; then explicitly authorize activation, or resolve the outstanding operator decision".to_string(),
         FederatedTrustRotationRecoveryAction::NoAction =>
             "no action is required; both sides are terminal".to_string(),
+        FederatedTrustRotationRecoveryAction::ManualInterventionRequired
+            if prolonged_stall && safety_violations.is_empty() =>
+        {
+            "restore both Raft quorums and authenticated peer connectivity; compare both durable records and audit histories, then POST /manual-handoff with an operator reason and unique request ID to authorize the reconciler to resume safe recovery".to_string()
+        }
         FederatedTrustRotationRecoveryAction::ManualInterventionRequired =>
             "stop automated recovery; compare bilateral Raft records, CA/leaf fingerprints and expiry values, resolve the invariant violation under change control, then re-run diagnostics".to_string(),
     };
     FederatedTrustRotationDiagnostics {
         rotation_id: rotation_id.to_string(),
         local: local_status,
-        peer: peer_status,
+        peer: Some(peer_status),
+        local_quorum: FederatedTrustRotationReachability::Unknown,
+        peer_reachability: FederatedTrustRotationReachability::Available,
+        peer_quorum: FederatedTrustRotationReachability::Unknown,
+        peer_error: None,
         state_aligned: differences.is_empty() && safety_violations.is_empty(),
         differences,
         safety_violations,
@@ -513,6 +572,87 @@ fn build_rotation_diagnostics(
         progress_status,
         last_progress_at_ms,
         stall_threshold_ms,
+        last_audit_action: None,
+        last_audit_outcome: None,
+        last_audit_at_ms: None,
+        diagnosis_reason,
+        recovery_guidance,
+        observed_at_ms: now_ms,
+    }
+}
+
+enum PeerDiagnosticFailure {
+    Unavailable(String),
+    QuorumUnavailable,
+    QuorumUnknown,
+    Inconsistent(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_partial_rotation_diagnostics(
+    rotation_id: &str,
+    local_cluster_id: &str,
+    local_snapshot: FederatedTrustRotationSnapshot,
+    local_quorum: FederatedTrustRotationReachability,
+    peer_reachability: FederatedTrustRotationReachability,
+    peer_quorum: FederatedTrustRotationReachability,
+    peer_error: String,
+    now_ms: i64,
+) -> FederatedTrustRotationDiagnostics {
+    let rotation = &local_snapshot.rotation;
+    let stalled_for_ms = now_ms.saturating_sub(rotation.updated_at_ms).max(0);
+    let prolonged = stalled_for_ms >= MANUAL_INTERVENTION_AFTER_MS;
+    let (recommended_action, progress_status, diagnosis_reason, recovery_guidance) = if prolonged {
+        (
+                FederatedTrustRotationRecoveryAction::ManualInterventionRequired,
+                FederatedTrustRotationProgressStatus::ManualInterventionRequired,
+                "the rotation has made no durable progress for 15 minutes while peer or quorum availability is unconfirmed; automated bilateral decisions are suspended".to_string(),
+                "keep both CA trust roots and all persisted expiry values unchanged; engage the federation operator, restore a peer quorum and authenticated gRPC path, compare both durable Raft records and audit logs, then re-run diagnostics before any recovery request".to_string(),
+            )
+    } else if local_quorum == FederatedTrustRotationReachability::Unavailable {
+        (
+                FederatedTrustRotationRecoveryAction::WaitForQuorum,
+                FederatedTrustRotationProgressStatus::WaitingForQuorum,
+                "local Raft quorum is unavailable and peer state could not be verified".to_string(),
+                "restore a voting majority in the local Raft group first; do not submit lifecycle writes while quorum is unavailable".to_string(),
+            )
+    } else if peer_reachability == FederatedTrustRotationReachability::Available
+        && peer_quorum != FederatedTrustRotationReachability::Available
+    {
+        (
+                FederatedTrustRotationRecoveryAction::WaitForPeerQuorum,
+                FederatedTrustRotationProgressStatus::WaitingForPeerQuorum,
+                "peer gRPC is reachable but peer Raft quorum is unavailable or unconfirmed".to_string(),
+                "restore or verify a voting majority in the peer Raft group; do not trust a peer snapshot without a quorum-confirmed read".to_string(),
+            )
+    } else {
+        (
+                FederatedTrustRotationRecoveryAction::WaitForPeer,
+                FederatedTrustRotationProgressStatus::WaitingForPeer,
+                "local durable state is available but authenticated peer diagnostics failed".to_string(),
+                "restore the peer Raft quorum and authenticated mTLS gRPC connectivity; retain current and previous CA trust without changing expiry, then re-run bilateral diagnostics".to_string(),
+            )
+    };
+    FederatedTrustRotationDiagnostics {
+        rotation_id: rotation_id.to_string(),
+        local: side_diagnostics(local_cluster_id, &local_snapshot),
+        peer: None,
+        local_quorum,
+        peer_reachability,
+        peer_quorum,
+        peer_error: Some(peer_error.chars().take(512).collect()),
+        state_aligned: false,
+        differences: vec![
+            "peer state unavailable; bilateral alignment cannot be established".into(),
+        ],
+        safety_violations: Vec::new(),
+        recommended_action,
+        automated_recovery_safe: false,
+        stalled: prolonged,
+        stalled_for_ms,
+        progress_status,
+        last_progress_at_ms: rotation.updated_at_ms,
+        stall_threshold_ms: Some(MANUAL_INTERVENTION_AFTER_MS),
         last_audit_action: None,
         last_audit_outcome: None,
         last_audit_at_ms: None,
@@ -2027,12 +2167,89 @@ impl FederatedTrustRotationCoordinator {
         self.get_rotation(rotation_id).await
     }
 
+    async fn manual_handoff_authorized_for_revision(
+        &self,
+        rotation_id: &str,
+        revision: u64,
+    ) -> crate::Result<bool> {
+        let resource_id = format!("federated_trust_rotation:{rotation_id}");
+        let expected_prefix = format!("revision={revision}; reason=");
+        Ok(self
+            .store
+            .list_all_audit_events_for_resource(&resource_id)
+            .await?
+            .iter()
+            .any(|event| {
+                event.action == "federation.trust_rotation.manual_handoff"
+                    && event.outcome == "accepted"
+                    && event
+                        .details
+                        .as_deref()
+                        .is_some_and(|details| details.starts_with(&expected_prefix))
+            }))
+    }
+
     /// Reconcile durable workflow state after leader/process restart. Staging is
     /// replayed idempotently; activation only proceeds after the peer has committed
     /// the operator-authorized barrier; overlap retirement is deadline-gated.
     pub async fn reconcile_once(&self) -> crate::Result<()> {
         let rotations = self.store.list_federated_trust_rotations().await?;
         for rotation in rotations {
+            let recoverable_phase = matches!(
+                rotation.phase,
+                FederatedTrustRotationPhase::Staging
+                    | FederatedTrustRotationPhase::ActivationBarrier
+                    | FederatedTrustRotationPhase::Activating
+                    | FederatedTrustRotationPhase::RecoveryRequired
+                    | FederatedTrustRotationPhase::Overlap
+                    | FederatedTrustRotationPhase::Retiring
+                    | FederatedTrustRotationPhase::RollingBack
+            );
+            let stalled_for_ms = chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_sub(rotation.updated_at_ms)
+                .max(0);
+            if recoverable_phase && stalled_for_ms >= MANUAL_INTERVENTION_AFTER_MS {
+                let diagnostics = match self.inspect_bilateral(&rotation.rotation_id).await {
+                    Ok(diagnostics) => diagnostics,
+                    Err(error) => {
+                        tracing::warn!(rotation_id = %rotation.rotation_id, %error, "manual recovery gate could not obtain bilateral diagnostics");
+                        continue;
+                    }
+                };
+                if diagnostics.progress_status
+                    == FederatedTrustRotationProgressStatus::ManualInterventionRequired
+                {
+                    let handoff_authorized = self
+                        .manual_handoff_authorized_for_revision(
+                            &rotation.rotation_id,
+                            rotation.revision,
+                        )
+                        .await?;
+                    let both_quorums_available = diagnostics.local_quorum
+                        == FederatedTrustRotationReachability::Available
+                        && diagnostics.peer_quorum == FederatedTrustRotationReachability::Available;
+                    let peer_reachable = diagnostics.peer_reachability
+                        == FederatedTrustRotationReachability::Available
+                        && diagnostics.peer.is_some();
+                    if !diagnostics.safety_violations.is_empty()
+                        || !handoff_authorized
+                        || !both_quorums_available
+                        || !peer_reachable
+                    {
+                        tracing::warn!(
+                            rotation_id = %rotation.rotation_id,
+                            revision = rotation.revision,
+                            handoff_authorized,
+                            both_quorums_available,
+                            peer_reachable,
+                            safety_violations = diagnostics.safety_violations.len(),
+                            "reconciler paused pending a revision-matched operator handoff and bilateral quorum"
+                        );
+                        continue;
+                    }
+                }
+            }
             let digest = Sha256::digest(rotation.rotation_id.as_bytes());
             let request_id = format!(
                 "reconcile-{}",
@@ -2065,6 +2282,11 @@ impl FederatedTrustRotationCoordinator {
                                 &rotation.rotation_id,
                             )
                             .await?;
+                        if !remote.accepted || remote.quorum_available != Some(true) {
+                            return Err(crate::DatspoolError::Internal(
+                                "peer did not provide an accepted quorum-confirmed trust-rotation read".into(),
+                            ));
+                        }
                         let snapshot: FederatedTrustRotationSnapshot =
                             serde_json::from_str(&remote.state_json).map_err(|error| {
                                 crate::DatspoolError::Serialization(error.to_string())
@@ -2235,48 +2457,218 @@ impl FederatedTrustRotationCoordinator {
         include_audit: bool,
     ) -> crate::Result<FederatedTrustRotationDiagnostics> {
         let rotation = self.get_rotation(rotation_id).await?;
-        let peer_record = self.peer_record(&rotation.peer_cluster_id).await?;
-        let mut peer_client = self.connect_peer(&peer_record).await?;
-        let response = peer_client
-            .get_remote_trust_rotation(&self.local_cluster_id, rotation_id)
+        let observed_at_ms = chrono::Utc::now().timestamp_millis();
+        let local_quorum =
+            match tokio::time::timeout(Duration::from_secs(1), self.raft.ensure_quorum()).await {
+                Ok(Ok(())) => FederatedTrustRotationReachability::Available,
+                Ok(Err(_)) | Err(_) => FederatedTrustRotationReachability::Unavailable,
+            };
+        let peer_record = self
+            .store
+            .get_federated_cluster(&rotation.peer_cluster_id)
             .await?;
-        if !response.accepted {
-            return Err(crate::DatspoolError::Internal(
-                "peer rejected the bilateral trust-rotation diagnostic read".into(),
-            ));
-        }
-        let peer_snapshot: FederatedTrustRotationSnapshot =
-            serde_json::from_str(&response.state_json)
-                .map_err(|error| crate::DatspoolError::Serialization(error.to_string()))?;
-        if rotation.peer_cluster_id != peer_record.cluster_id
-            || peer_snapshot.rotation.rotation_id != rotation_id
-            || peer_snapshot.rotation.peer_cluster_id != self.local_cluster_id
-        {
-            return Err(crate::DatspoolError::Configuration(
-                "bilateral diagnostic read returned a mismatched rotation or cluster identity"
-                    .into(),
-            ));
-        }
         let local_snapshot = FederatedTrustRotationSnapshot {
-            rotation,
-            peer_active_ca_fingerprint: peer_record.trust_bundle_fingerprint,
-            peer_pending_ca_fingerprint: peer_record.pending_trust_bundle_fingerprint,
-            peer_previous_ca_fingerprint: peer_record.previous_trust_bundle_fingerprint,
-            peer_previous_ca_expires_at_ms: peer_record.previous_trust_bundle_expires_at_ms,
-            peer_active_identity_fingerprint: peer_record.identity_fingerprint,
-            peer_pending_identity_fingerprint: peer_record.pending_identity_fingerprint,
+            rotation: rotation.clone(),
+            peer_active_ca_fingerprint: peer_record
+                .as_ref()
+                .and_then(|peer| peer.trust_bundle_fingerprint.clone()),
+            peer_pending_ca_fingerprint: peer_record
+                .as_ref()
+                .and_then(|peer| peer.pending_trust_bundle_fingerprint.clone()),
+            peer_previous_ca_fingerprint: peer_record
+                .as_ref()
+                .and_then(|peer| peer.previous_trust_bundle_fingerprint.clone()),
+            peer_previous_ca_expires_at_ms: peer_record
+                .as_ref()
+                .and_then(|peer| peer.previous_trust_bundle_expires_at_ms),
+            peer_active_identity_fingerprint: peer_record
+                .as_ref()
+                .map_or_else(String::new, |peer| peer.identity_fingerprint.clone()),
+            peer_pending_identity_fingerprint: peer_record
+                .as_ref()
+                .and_then(|peer| peer.pending_identity_fingerprint.clone()),
         };
-        let mut diagnostics = build_rotation_diagnostics(
-            rotation_id,
-            &self.local_cluster_id,
-            &peer_record.cluster_id,
-            local_snapshot,
-            peer_snapshot,
-            chrono::Utc::now().timestamp_millis(),
-        );
-        // Audit is a durable explanation of progress, not the clock source: the
-        // bilateral Raft timestamps remain authoritative and avoid treating a
-        // failed/rejected request as progress.
+
+        let peer_result = async {
+            let peer = peer_record.as_ref().ok_or_else(|| {
+                PeerDiagnosticFailure::Unavailable(format!(
+                    "peer '{}' has no local federation registry record",
+                    rotation.peer_cluster_id
+                ))
+            })?;
+            let mut client = tokio::time::timeout(Duration::from_secs(3), self.connect_peer(peer))
+                .await
+                .map_err(|_| {
+                    PeerDiagnosticFailure::Unavailable("peer mTLS connection timed out".into())
+                })?
+                .map_err(|error| PeerDiagnosticFailure::Unavailable(error.to_string()))?;
+            let response = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.get_remote_trust_rotation(&self.local_cluster_id, rotation_id),
+            )
+            .await
+            .map_err(|_| {
+                PeerDiagnosticFailure::Unavailable("peer Raft diagnostic read timed out".into())
+            })?
+            .map_err(|error| PeerDiagnosticFailure::Unavailable(error.to_string()))?;
+            if !response.accepted {
+                return Err(PeerDiagnosticFailure::Inconsistent(
+                    "peer rejected the bilateral trust-rotation diagnostic read".into(),
+                ));
+            }
+            match response.quorum_available {
+                Some(true) => {}
+                Some(false) => return Err(PeerDiagnosticFailure::QuorumUnavailable),
+                None => return Err(PeerDiagnosticFailure::QuorumUnknown),
+            }
+            let snapshot: FederatedTrustRotationSnapshot =
+                serde_json::from_str(&response.state_json).map_err(|error| {
+                    PeerDiagnosticFailure::Inconsistent(format!(
+                        "peer returned an invalid diagnostic payload: {error}"
+                    ))
+                })?;
+            if rotation.peer_cluster_id != peer.cluster_id
+                || snapshot.rotation.rotation_id != rotation_id
+                || snapshot.rotation.peer_cluster_id != self.local_cluster_id
+            {
+                return Err(PeerDiagnosticFailure::Inconsistent(
+                    "bilateral diagnostic read returned a mismatched rotation or cluster identity"
+                        .into(),
+                ));
+            }
+            Ok::<_, PeerDiagnosticFailure>((peer.cluster_id.clone(), snapshot))
+        }
+        .await;
+
+        let mut diagnostics = match peer_result {
+            Ok((peer_cluster_id, peer_snapshot)) => {
+                let mut diagnostics = build_rotation_diagnostics(
+                    rotation_id,
+                    &self.local_cluster_id,
+                    &peer_cluster_id,
+                    local_snapshot,
+                    peer_snapshot,
+                    observed_at_ms,
+                );
+                diagnostics.local_quorum = local_quorum;
+                diagnostics.peer_reachability = FederatedTrustRotationReachability::Available;
+                diagnostics.peer_quorum = FederatedTrustRotationReachability::Available;
+                if local_quorum == FederatedTrustRotationReachability::Unavailable
+                    && diagnostics.safety_violations.is_empty()
+                    && diagnostics.progress_status != FederatedTrustRotationProgressStatus::Terminal
+                {
+                    if diagnostics.stalled_for_ms >= MANUAL_INTERVENTION_AFTER_MS {
+                        diagnostics.recommended_action =
+                            FederatedTrustRotationRecoveryAction::ManualInterventionRequired;
+                        diagnostics.progress_status =
+                            FederatedTrustRotationProgressStatus::ManualInterventionRequired;
+                        diagnostics.stalled = true;
+                        diagnostics.diagnosis_reason =
+                            "the rotation has made no durable progress for 15 minutes without a local quorum; automated lifecycle decisions are suspended".into();
+                        diagnostics.recovery_guidance =
+                            "restore the local voting majority, then complete an operator handoff and compare both durable Raft records and audit histories before recovery".into();
+                    } else {
+                        diagnostics.recommended_action =
+                            FederatedTrustRotationRecoveryAction::WaitForQuorum;
+                        diagnostics.progress_status =
+                            FederatedTrustRotationProgressStatus::WaitingForQuorum;
+                        diagnostics.diagnosis_reason =
+                            "local Raft quorum cannot be confirmed; bilateral state is visible but writes are unsafe".into();
+                        diagnostics.recovery_guidance =
+                            "restore a voting majority in the local Raft group; re-run diagnostics and require a quorum-confirmed read before recovery".into();
+                    }
+                    diagnostics.automated_recovery_safe = false;
+                }
+                diagnostics
+            }
+            Err(failure) => {
+                let (peer_reachability, peer_quorum, error) = match &failure {
+                    PeerDiagnosticFailure::Unavailable(error) => (
+                        FederatedTrustRotationReachability::Unavailable,
+                        FederatedTrustRotationReachability::Unknown,
+                        error.clone(),
+                    ),
+                    PeerDiagnosticFailure::QuorumUnavailable => (
+                        FederatedTrustRotationReachability::Available,
+                        FederatedTrustRotationReachability::Unavailable,
+                        "peer gRPC is reachable but peer Raft quorum is unavailable".into(),
+                    ),
+                    PeerDiagnosticFailure::QuorumUnknown => (
+                        FederatedTrustRotationReachability::Available,
+                        FederatedTrustRotationReachability::Unknown,
+                        "peer gRPC is reachable but peer did not advertise quorum status".into(),
+                    ),
+                    PeerDiagnosticFailure::Inconsistent(error) => (
+                        FederatedTrustRotationReachability::Inconsistent,
+                        FederatedTrustRotationReachability::Unknown,
+                        error.clone(),
+                    ),
+                };
+                let mut diagnostics = build_partial_rotation_diagnostics(
+                    rotation_id,
+                    &self.local_cluster_id,
+                    local_snapshot,
+                    local_quorum,
+                    peer_reachability,
+                    peer_quorum,
+                    error,
+                    observed_at_ms,
+                );
+                match failure {
+                    PeerDiagnosticFailure::Unavailable(_) => {}
+                    PeerDiagnosticFailure::QuorumUnavailable
+                    | PeerDiagnosticFailure::QuorumUnknown => {
+                        if !diagnostics.stalled {
+                            if local_quorum == FederatedTrustRotationReachability::Unavailable {
+                                diagnostics.recommended_action =
+                                    FederatedTrustRotationRecoveryAction::WaitForQuorum;
+                                diagnostics.progress_status =
+                                    FederatedTrustRotationProgressStatus::WaitingForQuorum;
+                                diagnostics.diagnosis_reason =
+                                    "local and peer quorum confirmation are unavailable; no lifecycle writes are safe".into();
+                                diagnostics.recovery_guidance =
+                                    "restore a voting majority in the local Raft group first, then re-run diagnostics to verify the peer quorum".into();
+                            } else {
+                                diagnostics.recommended_action =
+                                    FederatedTrustRotationRecoveryAction::WaitForPeerQuorum;
+                                diagnostics.progress_status =
+                                    FederatedTrustRotationProgressStatus::WaitingForPeerQuorum;
+                                if matches!(failure, PeerDiagnosticFailure::QuorumUnknown) {
+                                    diagnostics.diagnosis_reason =
+                                        "peer gRPC is reachable but this peer version does not advertise a quorum-confirmed diagnostic read".into();
+                                    diagnostics.recovery_guidance =
+                                        "upgrade or configure the peer to expose the quorum-confirmed diagnostic capability; do not trust an unverified peer snapshot".into();
+                                } else {
+                                    diagnostics.diagnosis_reason =
+                                        "peer gRPC is reachable but the peer Raft group cannot confirm quorum".into();
+                                    diagnostics.recovery_guidance =
+                                        "restore a voting majority in the peer Raft group; do not treat a follower's possibly stale rotation record as a quorum-confirmed peer state".into();
+                                }
+                            }
+                        }
+                    }
+                    PeerDiagnosticFailure::Inconsistent(_) => {
+                        diagnostics.safety_violations.push(
+                            "peer responded but its trust-rotation identity or diagnostic payload is inconsistent".into(),
+                        );
+                        diagnostics.recommended_action =
+                            FederatedTrustRotationRecoveryAction::ManualInterventionRequired;
+                        diagnostics.automated_recovery_safe = false;
+                        diagnostics.stalled = false;
+                        diagnostics.progress_status =
+                            FederatedTrustRotationProgressStatus::ManualInterventionRequired;
+                        diagnostics.diagnosis_reason =
+                            "the peer responded with an inconsistent or rejected lifecycle record; automatic recovery is blocked".into();
+                        diagnostics.recovery_guidance =
+                            "stop automated recovery; verify peer identity, rotation ID, cluster mapping and both Raft audit histories under change control before retrying diagnostics".into();
+                    }
+                }
+                diagnostics
+            }
+        };
+
+        // Audit is explanatory metadata only; durable Raft timestamps remain
+        // authoritative for progress and expiry decisions.
         let resource_id = format!("federated_trust_rotation:{rotation_id}");
         if include_audit
             && let Some(event) = self
@@ -2332,9 +2724,11 @@ impl FederatedTrustRotationCoordinator {
             && rotation.phase == FederatedTrustRotationPhase::Completed
             && rotation.local_retired
             && rotation.peer_retired
-            && diagnostics.peer.phase == FederatedTrustRotationPhase::Completed
-            && diagnostics.peer.local_retired
-            && diagnostics.peer.peer_retired
+            && diagnostics.peer.as_ref().is_some_and(|peer| {
+                peer.phase == FederatedTrustRotationPhase::Completed
+                    && peer.local_retired
+                    && peer.peer_retired
+            })
         {
             return Ok(rotation);
         }
@@ -2349,7 +2743,10 @@ impl FederatedTrustRotationCoordinator {
                 diagnostics.safety_violations.join("; ")
             )));
         }
-        if diagnostics.peer.phase == FederatedTrustRotationPhase::RollingBack
+        if diagnostics
+            .peer
+            .as_ref()
+            .is_some_and(|peer| peer.phase == FederatedTrustRotationPhase::RollingBack)
             && matches!(
                 rotation.phase,
                 FederatedTrustRotationPhase::Staging
@@ -2358,13 +2755,20 @@ impl FederatedTrustRotationCoordinator {
                     | FederatedTrustRotationPhase::RolledBack
             )
             && !diagnostics.local.activation_barrier_committed
-            && !diagnostics.peer.activation_barrier_committed
+            && !diagnostics
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.activation_barrier_committed)
         {
-            let reason = diagnostics.peer.rollback_reason.as_deref().ok_or_else(|| {
-                crate::DatspoolError::Internal(
-                    "peer RollingBack state has no persisted rollback reason".into(),
-                )
-            })?;
+            let reason = diagnostics
+                .peer
+                .as_ref()
+                .and_then(|peer| peer.rollback_reason.as_deref())
+                .ok_or_else(|| {
+                    crate::DatspoolError::Internal(
+                        "peer RollingBack state has no persisted rollback reason".into(),
+                    )
+                })?;
             return self
                 .rollback_before_activation(rotation_id, reason, request_id, actor)
                 .await;
@@ -2452,8 +2856,9 @@ impl FederatedTrustRotationCoordinator {
             }
             FederatedTrustRotationPhase::Completed => {
                 if matches!(
-                    diagnostics.peer.phase,
-                    FederatedTrustRotationPhase::Overlap | FederatedTrustRotationPhase::Retiring
+                    diagnostics.peer.as_ref().map(|peer| peer.phase),
+                    Some(FederatedTrustRotationPhase::Overlap)
+                        | Some(FederatedTrustRotationPhase::Retiring)
                 ) {
                     let deadline = rotation
                         .local_activation_expires_at_ms
@@ -2555,6 +2960,55 @@ impl FederatedTrustRotationCoordinator {
             )
             .await
         }
+    }
+
+    /// Record an operator handoff after a prolonged or unsafe recovery condition.
+    /// This is an audit-only action: it never changes rotation phase, trust material,
+    /// or expiry. A local quorum is required so the handoff is durable.
+    pub async fn record_manual_handoff(
+        &self,
+        rotation_id: &str,
+        request_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> crate::Result<FederatedTrustRotationDiagnostics> {
+        if request_id.trim().is_empty() || request_id.len() > 64 {
+            return Err(crate::DatspoolError::Configuration(
+                "request_id must contain 1-64 bytes".into(),
+            ));
+        }
+        if reason.trim().is_empty() || reason.len() > 470 {
+            return Err(crate::DatspoolError::Configuration(
+                "manual handoff reason must contain 1-470 bytes".into(),
+            ));
+        }
+        let diagnostics = self.inspect_bilateral(rotation_id).await?;
+        if diagnostics.local_quorum != FederatedTrustRotationReachability::Available {
+            return Err(crate::DatspoolError::Configuration(
+                "manual handoff cannot be audited until the local Raft quorum is restored".into(),
+            ));
+        }
+        if diagnostics.progress_status
+            != FederatedTrustRotationProgressStatus::ManualInterventionRequired
+        {
+            return Err(crate::DatspoolError::Configuration(
+                "manual handoff is only valid when diagnostics require manual intervention".into(),
+            ));
+        }
+        self.record_operation_outcome(
+            rotation_id,
+            request_id,
+            actor,
+            "manual_handoff",
+            "accepted",
+            &format!(
+                "revision={}; reason={}",
+                diagnostics.local.revision,
+                reason.trim()
+            ),
+        )
+        .await?;
+        self.inspect_bilateral(rotation_id).await
     }
 
     /// Persist a failed or rejected operator action through Raft without changing rotation state.
@@ -2747,6 +3201,161 @@ mod diagnostics_tests {
             peer_pending_identity_fingerprint: None,
         };
         (snapshot(local), snapshot(peer))
+    }
+
+    #[test]
+    fn bilateral_stall_beyond_fifteen_minutes_requires_revision_bound_operator_handoff() {
+        let (mut local, mut peer) = snapshots(
+            FederatedTrustRotationPhase::Retiring,
+            FederatedTrustRotationPhase::Retiring,
+        );
+        local.rotation.updated_at_ms = 1_000;
+        peer.rotation.updated_at_ms = 1_000;
+        let diagnostics = build_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            "target",
+            local,
+            peer,
+            901_000,
+        );
+        assert_eq!(
+            diagnostics.recommended_action,
+            FederatedTrustRotationRecoveryAction::ManualInterventionRequired
+        );
+        assert_eq!(
+            diagnostics.progress_status,
+            FederatedTrustRotationProgressStatus::ManualInterventionRequired
+        );
+        assert!(!diagnostics.automated_recovery_safe);
+        assert!(diagnostics.safety_violations.is_empty());
+        assert!(diagnostics.recovery_guidance.contains("/manual-handoff"));
+    }
+
+    #[test]
+    fn partial_diagnostics_distinguish_peer_unavailable_from_local_quorum_loss() {
+        let (local, _) = snapshots(
+            FederatedTrustRotationPhase::Retiring,
+            FederatedTrustRotationPhase::Retiring,
+        );
+        let peer_unavailable = build_partial_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            local.clone(),
+            FederatedTrustRotationReachability::Available,
+            FederatedTrustRotationReachability::Unavailable,
+            FederatedTrustRotationReachability::Unknown,
+            "peer connection refused".into(),
+            100_000,
+        );
+        assert!(peer_unavailable.peer.is_none());
+        assert!(!peer_unavailable.state_aligned);
+        assert_eq!(
+            peer_unavailable.peer_reachability,
+            FederatedTrustRotationReachability::Unavailable
+        );
+        assert_eq!(
+            peer_unavailable.recommended_action,
+            FederatedTrustRotationRecoveryAction::WaitForPeer
+        );
+        assert_eq!(
+            peer_unavailable.progress_status,
+            FederatedTrustRotationProgressStatus::WaitingForPeer
+        );
+        assert!(!peer_unavailable.automated_recovery_safe);
+        assert!(peer_unavailable.safety_violations.is_empty());
+
+        let quorum_unavailable = build_partial_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            local,
+            FederatedTrustRotationReachability::Unavailable,
+            FederatedTrustRotationReachability::Unavailable,
+            FederatedTrustRotationReachability::Unknown,
+            "peer connection refused".into(),
+            100_000,
+        );
+        assert_eq!(
+            quorum_unavailable.recommended_action,
+            FederatedTrustRotationRecoveryAction::WaitForQuorum
+        );
+        assert_eq!(
+            quorum_unavailable.progress_status,
+            FederatedTrustRotationProgressStatus::WaitingForQuorum
+        );
+        assert!(!quorum_unavailable.automated_recovery_safe);
+    }
+
+    #[test]
+    fn partial_diagnostics_distinguish_peer_reachable_without_quorum() {
+        let (local, _) = snapshots(
+            FederatedTrustRotationPhase::Retiring,
+            FederatedTrustRotationPhase::Retiring,
+        );
+        let diagnostics = build_partial_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            local,
+            FederatedTrustRotationReachability::Available,
+            FederatedTrustRotationReachability::Available,
+            FederatedTrustRotationReachability::Unavailable,
+            "peer quorum probe returned unavailable".into(),
+            100_000,
+        );
+        assert!(diagnostics.peer.is_none());
+        assert_eq!(
+            diagnostics.peer_reachability,
+            FederatedTrustRotationReachability::Available
+        );
+        assert_eq!(
+            diagnostics.peer_quorum,
+            FederatedTrustRotationReachability::Unavailable
+        );
+        assert_eq!(
+            diagnostics.recommended_action,
+            FederatedTrustRotationRecoveryAction::WaitForPeerQuorum
+        );
+        assert_eq!(
+            diagnostics.progress_status,
+            FederatedTrustRotationProgressStatus::WaitingForPeerQuorum
+        );
+        assert!(!diagnostics.automated_recovery_safe);
+    }
+
+    #[test]
+    fn prolonged_peer_partition_escalates_to_manual_handoff_without_state_mutation() {
+        let (mut local, _) = snapshots(
+            FederatedTrustRotationPhase::Retiring,
+            FederatedTrustRotationPhase::Retiring,
+        );
+        local.rotation.updated_at_ms = 1_000;
+        let diagnostics = build_partial_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            local,
+            FederatedTrustRotationReachability::Available,
+            FederatedTrustRotationReachability::Unavailable,
+            FederatedTrustRotationReachability::Unknown,
+            "peer unavailable".into(),
+            901_000,
+        );
+        assert_eq!(
+            diagnostics.recommended_action,
+            FederatedTrustRotationRecoveryAction::ManualInterventionRequired
+        );
+        assert_eq!(
+            diagnostics.progress_status,
+            FederatedTrustRotationProgressStatus::ManualInterventionRequired
+        );
+        assert!(diagnostics.stalled);
+        assert!(!diagnostics.automated_recovery_safe);
+        assert!(
+            diagnostics
+                .recovery_guidance
+                .contains("restore a peer quorum")
+        );
+        assert_eq!(diagnostics.local.revision, 5);
+        assert_eq!(diagnostics.local.local_activation_expires_at_ms, None);
     }
 
     #[test]

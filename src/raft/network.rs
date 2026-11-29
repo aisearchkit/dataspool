@@ -19,7 +19,7 @@ use axum::{
     http::{Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use openraft::BasicNode;
 use openraft::error::{NetworkError, RPCError, RaftError as OpenRaftError};
@@ -187,6 +187,7 @@ pub fn router(raft: Arc<Raft>, token: String) -> Router {
         .route("/raft/append", post(append))
         .route("/raft/snapshot", post(snapshot))
         .route("/raft/propose", post(client_write))
+        .route("/raft/health/linearizable", get(quorum_health))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
@@ -207,6 +208,37 @@ async fn authorize(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await
+}
+
+async fn quorum_health(State(state): State<RaftHttpState>) -> Response {
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(650),
+        state.raft.ensure_linearizable(),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            let applied_index = state
+                .raft
+                .metrics()
+                .borrow()
+                .last_applied
+                .map(|log_id| log_id.index);
+            let Some(applied_index) = applied_index else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&applied_index.to_string()) {
+                response
+                    .headers_mut()
+                    .insert("x-dataspool-raft-applied-index", value);
+                response
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+        Ok(Err(_)) | Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn client_write(

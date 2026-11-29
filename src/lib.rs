@@ -45,7 +45,8 @@ pub use config::DatspoolConfig;
 pub use error::{ConfigError, DatspoolError, DriverError, RaftError, Result, StorageError};
 pub use federation::trust_rotation::{
     FederatedTrustRotationCoordinator, FederatedTrustRotationDiagnostics,
-    FederatedTrustRotationProcessCoordinator, FederatedTrustRotationRecoveryAction,
+    FederatedTrustRotationProcessCoordinator, FederatedTrustRotationProgressStatus,
+    FederatedTrustRotationReachability, FederatedTrustRotationRecoveryAction,
     FederatedTrustRotationSideDiagnostics,
 };
 pub use federation::{

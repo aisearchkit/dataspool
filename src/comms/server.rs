@@ -1231,6 +1231,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             if !staged_identity.success {
                 return Ok(Response::new(task::FederatedTrustRotationResponse {
                     accepted: false,
+                    quorum_available: None,
                     state_json: String::new(),
                     message: staged_identity.message,
                 }));
@@ -1269,6 +1270,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             if !staged.success {
                 return Ok(Response::new(task::FederatedTrustRotationResponse {
                     accepted: false,
+                    quorum_available: None,
                     state_json: serde_json::to_string(&rotation).unwrap_or_default(),
                     message: staged.message,
                 }));
@@ -1290,6 +1292,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             if !applied.success {
                 return Ok(Response::new(task::FederatedTrustRotationResponse {
                     accepted: false,
+                    quorum_available: None,
                     state_json: serde_json::to_string(&rotation).unwrap_or_default(),
                     message: applied.message,
                 }));
@@ -1302,6 +1305,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
         }
         Ok(Response::new(task::FederatedTrustRotationResponse {
             accepted: true,
+            quorum_available: None,
             state_json: serde_json::to_string(&rotation)
                 .map_err(|error| Status::internal(error.to_string()))?,
             message: "peer CA bundle staged; bilateral rotation record is durable".into(),
@@ -1457,6 +1461,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                     .map_err(|error| Status::internal(error.to_string()))?;
                 return Ok(Response::new(task::FederatedTrustRotationResponse {
                     accepted: true,
+                    quorum_available: None,
                     state_json: serde_json::to_string(&current)
                         .map_err(|error| Status::internal(error.to_string()))?,
                     message: "federated trust rotation event already committed".into(),
@@ -1480,6 +1485,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
         {
             return Ok(Response::new(task::FederatedTrustRotationResponse {
                 accepted: true,
+                quorum_available: None,
                 state_json: serde_json::to_string(&rotation)
                     .map_err(|error| Status::internal(error.to_string()))?,
                 message: "federated trust rotation retirement already completed".into(),
@@ -1551,6 +1557,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                 if !activated.success {
                     return Ok(Response::new(task::FederatedTrustRotationResponse {
                         accepted: false,
+                        quorum_available: None,
                         state_json: serde_json::to_string(&rotation).unwrap_or_default(),
                         message: activated.message,
                     }));
@@ -1576,6 +1583,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                 if !retired.success {
                     return Ok(Response::new(task::FederatedTrustRotationResponse {
                         accepted: false,
+                        quorum_available: None,
                         state_json: serde_json::to_string(&rotation).unwrap_or_default(),
                         message: retired.message,
                     }));
@@ -1615,6 +1623,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                     if !aborted_leaf.success {
                         return Ok(Response::new(task::FederatedTrustRotationResponse {
                             accepted: false,
+                            quorum_available: None,
                             state_json: serde_json::to_string(&rotation).unwrap_or_default(),
                             message: aborted_leaf.message,
                         }));
@@ -1639,6 +1648,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                     if !rolled_back_leaf.success {
                         return Ok(Response::new(task::FederatedTrustRotationResponse {
                             accepted: false,
+                            quorum_available: None,
                             state_json: serde_json::to_string(&rotation).unwrap_or_default(),
                             message: rolled_back_leaf.message,
                         }));
@@ -1657,6 +1667,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                 if !aborted.success {
                     return Ok(Response::new(task::FederatedTrustRotationResponse {
                         accepted: false,
+                        quorum_available: None,
                         state_json: serde_json::to_string(&rotation).unwrap_or_default(),
                         message: aborted.message,
                     }));
@@ -1681,6 +1692,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(task::FederatedTrustRotationResponse {
             accepted: advanced.success,
+            quorum_available: None,
             state_json: serde_json::to_string(&state)
                 .map_err(|error| Status::internal(error.to_string()))?,
             message: advanced.message,
@@ -1695,7 +1707,19 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             Status::unauthenticated("Trust rotation requires an authenticated federation peer")
         })?;
         let req = request.into_inner();
-        let store = self.read().await.task_store.clone();
+        let (store, raft_node) = {
+            let service = self.read().await;
+            (service.task_store.clone(), service.raft_node.clone())
+        };
+        let peer_quorum_available = if let Some(raft_node) = raft_node {
+            matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), raft_node.ensure_quorum())
+                    .await,
+                Ok(Ok(()))
+            )
+        } else {
+            false
+        };
         let rotation = store
             .get_federated_trust_rotation(&req.rotation_id)
             .await
@@ -1720,6 +1744,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
         };
         Ok(Response::new(task::FederatedTrustRotationResponse {
             accepted: true,
+            quorum_available: Some(peer_quorum_available),
             state_json: serde_json::to_string(&snapshot)
                 .map_err(|error| Status::internal(error.to_string()))?,
             message: "federated trust rotation and peer registry snapshot".into(),
