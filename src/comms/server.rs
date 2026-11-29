@@ -1483,6 +1483,24 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             ));
         }
         let now = chrono::Utc::now().timestamp_millis();
+        // Once this side has durably completed both retirement acknowledgements,
+        // a peer may still replay the mirrored LocalRetired event while recovering
+        // from an asymmetric commit. Accept that terminal replay without attempting
+        // another lifecycle transition from Completed back into retirement.
+        if matches!(
+            event,
+            crate::federation::FederatedTrustRotationEvent::LocalRetired
+        ) && rotation.phase == crate::federation::FederatedTrustRotationPhase::Completed
+            && rotation.local_retired
+            && rotation.peer_retired
+        {
+            return Ok(Response::new(task::FederatedTrustRotationResponse {
+                accepted: true,
+                state_json: serde_json::to_string(&rotation)
+                    .map_err(|error| Status::internal(error.to_string()))?,
+                message: "federated trust rotation retirement already completed".into(),
+            }));
+        }
         let event_at_ms = match &event {
             crate::federation::FederatedTrustRotationEvent::LocalActivated {
                 previous_expires_at_ms,
