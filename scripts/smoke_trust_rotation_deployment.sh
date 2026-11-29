@@ -122,16 +122,26 @@ grep -qi '^cache-control: no-store' <<<"$headers" || { echo "authenticated API r
 html="$(curl --silent --fail "$base/admin/trust-rotations")"
 grep -q 'Operator confirmation' <<<"$html"
 grep -q 'ActivationBarrier is committed' <<<"$html"
-google-chrome --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+chrome_port="$(python3 - <<'PYPORT'
+import socket
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    print(listener.getsockname()[1])
+PYPORT
+)"
+mkdir -p "$tmp/chrome"
+google-chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
   --disable-background-networking --no-first-run --no-default-browser-check \
-  --remote-debugging-port=0 --user-data-dir="$tmp/chrome" about:blank \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port="$chrome_port" \
+  --user-data-dir="$tmp/chrome" about:blank \
   >"$tmp/browser.log" 2>&1 & chrome_pid=$!
 for _ in $(seq 1 100); do
-  [[ -s "$tmp/chrome/DevToolsActivePort" ]] && break
+  if curl --silent --fail "http://127.0.0.1:$chrome_port/json/version" >/dev/null 2>&1; then break; fi
   kill -0 "$chrome_pid" 2>/dev/null || { cat "$tmp/browser.log" >&2; echo "Chrome exited before DevTools became ready" >&2; exit 1; }
   sleep 0.1
 done
-[[ -s "$tmp/chrome/DevToolsActivePort" ]] || { cat "$tmp/browser.log" >&2; echo "Timed out waiting for Chrome DevTools" >&2; exit 1; }
+curl --silent --fail "http://127.0.0.1:$chrome_port/json/version" >/dev/null || { cat "$tmp/browser.log" >&2; echo "Timed out waiting for Chrome DevTools" >&2; exit 1; }
+printf '%s\n' "$chrome_port" >"$tmp/chrome/DevToolsActivePort"
 node scripts/smoke_trust_rotation_browser.mjs "$base" "$operator_token" smoke-operator "$tmp/chrome/DevToolsActivePort"
 
 printf 'PASS: real Dataspool process started with single-node Raft and mTLS gRPC\n'
