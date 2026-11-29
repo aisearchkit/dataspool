@@ -484,7 +484,7 @@ async fn verify_peer_identity<T>(
     let now = chrono::Utc::now().timestamp_millis();
     if (registered.status != crate::federation::FederatedClusterStatus::Healthy
         || now.saturating_sub(registered.last_seen_at_ms) >= 15_000)
-        && raft.is_leader().await
+        && raft.is_current_leader().await
     {
         // The gRPC listener may intentionally live on a follower while the
         // Raft leader changes. A read/authentication RPC must not fail merely

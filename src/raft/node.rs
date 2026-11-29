@@ -388,6 +388,13 @@ impl RaftNode {
         self.raft.current_leader().await.map(|id| id.to_string())
     }
 
+    /// Return whether this node is the currently elected Raft leader. Unlike
+    /// `is_leader`, this does not perform a linearizable-read check that a
+    /// follower may also satisfy through quorum communication.
+    pub async fn is_current_leader(&self) -> bool {
+        self.raft.current_leader().await == Some(self.node_id)
+    }
+
     /// Force a state-machine snapshot and purge the covered log prefix.
     pub async fn trigger_snapshot_and_purge(&self) -> Result<()> {
         let previous_snapshot = self.raft.metrics().borrow().snapshot;
