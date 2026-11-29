@@ -3984,6 +3984,50 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     for (_, _, control, _) in &mut groups {
         write_control(control, "hold");
     }
+    // Partition every member of both Raft groups while the lifecycle is at the
+    // asymmetric Retiring/Overlap boundary. With no quorum on either side, no
+    // local or peer retirement transition may be inferred or committed.
+    for (_, _, control, _) in &mut groups {
+        write_control(control, "partition-all");
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.partitioned-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+    for (cluster, _, control, _) in &mut groups {
+        for member in 0..3 {
+            std::fs::remove_file(markers.join(format!("{cluster}.retiring-verified-{member}")))
+                .ok();
+        }
+        write_control(control, &format!("verify-retiring:{expiry}"));
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.retiring-verified-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+    for (_, _, control, _) in &mut groups {
+        write_control(control, "heal-all");
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.partition-healed-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+
     let killed_leaders = groups
         .iter()
         .map(|(cluster, _, _, _)| {
@@ -4148,50 +4192,6 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         for member in 0..3 {
             wait_for_file(
                 &markers.join(format!("{cluster}.retired-verified-{member}")),
-                children,
-            )
-            .await;
-        }
-    }
-
-    // Partition every member of both Raft groups while the lifecycle is at the
-    // asymmetric Retiring/Overlap boundary. With no quorum on either side, no
-    // local or peer retirement transition may be inferred or committed.
-    for (_, _, control, _) in &mut groups {
-        write_control(control, "partition-all");
-    }
-    for (cluster, _, _, children) in &mut groups {
-        for member in 0..3 {
-            wait_for_file(
-                &markers.join(format!("{cluster}.partitioned-{member}")),
-                children,
-            )
-            .await;
-        }
-    }
-    for (cluster, _, control, _) in &mut groups {
-        for member in 0..3 {
-            std::fs::remove_file(markers.join(format!("{cluster}.retiring-verified-{member}")))
-                .ok();
-        }
-        write_control(control, &format!("verify-retiring:{expiry}"));
-    }
-    for (cluster, _, _, children) in &mut groups {
-        for member in 0..3 {
-            wait_for_file(
-                &markers.join(format!("{cluster}.retiring-verified-{member}")),
-                children,
-            )
-            .await;
-        }
-    }
-    for (_, _, control, _) in &mut groups {
-        write_control(control, "heal-all");
-    }
-    for (cluster, _, _, children) in &mut groups {
-        for member in 0..3 {
-            wait_for_file(
-                &markers.join(format!("{cluster}.partition-healed-{member}")),
                 children,
             )
             .await;
