@@ -2059,7 +2059,9 @@ async fn run_six_member_child() {
             last_command = command.clone();
         }
         if command != last_command
-            && let Some(expected) = command.strip_prefix("verify-retired:")
+            && let Some(expected) = command
+                .strip_prefix("verify-retired:")
+                .or_else(|| command.strip_prefix("verify-retired-after-snapshot:"))
         {
             let expected_expiry: i64 = expected.parse().unwrap();
             let peer = store.get_federated_cluster(peer_id).await.unwrap().unwrap();
@@ -2094,7 +2096,68 @@ async fn run_six_member_child() {
             assert!(rotation.local_retired && rotation.peer_retired);
             std::fs::write(
                 markers.join(format!("{cluster}.retired-verified-{member}")),
-                b"old-ca-removed-and-rotation-completed",
+                command.as_bytes(),
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command && command == "partition-all" {
+            for peer_index in 0..3 {
+                if peer_index != member {
+                    node.set_peer_blocked(base_id + peer_index as u64, true)
+                        .await;
+                }
+            }
+            std::fs::write(
+                markers.join(format!("{cluster}.partitioned-{member}")),
+                b"all-local-raft-peers-isolated",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command && command == "heal-all" {
+            for peer_index in 0..3 {
+                if peer_index != member {
+                    node.set_peer_blocked(base_id + peer_index as u64, false)
+                        .await;
+                }
+            }
+            std::fs::write(
+                markers.join(format!("{cluster}.partition-healed-{member}")),
+                b"local-raft-connectivity-restored",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command && command == "snapshot-retired" {
+            let peer = store.get_federated_cluster(peer_id).await.unwrap().unwrap();
+            let rotation = store
+                .get_federated_trust_rotation("coordinator-process-rotation")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rotation.phase, FederatedTrustRotationPhase::Completed);
+            assert!(rotation.local_retired && rotation.peer_retired);
+            assert_eq!(
+                peer.trust_bundle_fingerprint.as_deref(),
+                Some(expected_candidate_ca_fingerprint)
+            );
+            assert!(peer.pending_trust_bundle_pem.is_none());
+            assert!(peer.pending_trust_bundle_fingerprint.is_none());
+            assert!(peer.previous_trust_bundle_pem.is_none());
+            assert!(peer.previous_trust_bundle_fingerprint.is_none());
+            assert!(peer.previous_trust_bundle_expires_at_ms.is_none());
+            if node.is_current_leader().await {
+                node.trigger_snapshot_and_purge().await.unwrap();
+                std::fs::write(
+                    markers.join(format!("{cluster}.snapshot-retired-leader")),
+                    member.to_string(),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                markers.join(format!("{cluster}.snapshot-retired-{member}")),
+                b"completed-state-verified-after-snapshot-request",
             )
             .unwrap();
             last_command = command.clone();
@@ -4083,6 +4146,69 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         }
     }
 
+    // Partition every member of both Raft groups while the lifecycle is at the
+    // asymmetric Retiring/Overlap boundary. With no quorum on either side, no
+    // local or peer retirement transition may be inferred or committed.
+    for (_, _, control, _) in &mut groups {
+        write_control(control, "partition-all");
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.partitioned-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+    for (cluster, _, control, _) in &mut groups {
+        for member in 0..3 {
+            std::fs::remove_file(markers.join(format!("{cluster}.retiring-verified-{member}")))
+                .ok();
+        }
+        write_control(control, &format!("verify-retiring:{expiry}"));
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.retiring-verified-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+    for (_, _, control, _) in &mut groups {
+        write_control(control, "heal-all");
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.partition-healed-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    // Snapshot every replica after bilateral retirement. The following SIGKILL
+    // and restart cycle therefore restores the completed state from each member's
+    // durable snapshot rather than relying only on an unpurged command log.
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "snapshot-retired");
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.snapshot-retired-{member}")),
+                children,
+            )
+            .await;
+        }
+        wait_for_file(
+            &markers.join(format!("{cluster}.snapshot-retired-leader")),
+            children,
+        )
+        .await;
+    }
+
     // Remove the old roots from the live TLS listener trust files only after
     // both Raft registries and the bilateral lifecycle have committed cleanup.
     for dir in [&source_cert_dir, &target_cert_dir] {
@@ -4155,6 +4281,23 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
             let pid = children[member].id();
             wait_for_file(
                 &ready.join(format!("{cluster}-{member}-{pid}.ready")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    // Every member above was SIGKILLed and restarted from the snapshot-backed
+    // RocksDB directory. Re-read the restored state on all replicas and ensure
+    // neither the retired CA nor pending/previous trust slots reappear.
+    for (cluster, _, control, children) in &mut groups {
+        for member in 0..3 {
+            std::fs::remove_file(markers.join(format!("{cluster}.retired-verified-{member}"))).ok();
+        }
+        write_control(control, &format!("verify-retired-after-snapshot:{expiry}"));
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.retired-verified-{member}")),
                 children,
             )
             .await;

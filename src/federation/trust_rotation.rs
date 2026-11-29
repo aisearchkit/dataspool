@@ -2776,6 +2776,11 @@ mod diagnostics_tests {
             70_000,
         );
         assert!(beyond_window.stalled);
+        assert!(beyond_window.automated_recovery_safe);
+        assert_eq!(
+            beyond_window.recommended_action,
+            FederatedTrustRotationRecoveryAction::ContinueStaging
+        );
         assert_eq!(
             beyond_window.progress_status,
             FederatedTrustRotationProgressStatus::Stalled
@@ -2813,6 +2818,35 @@ mod diagnostics_tests {
     }
 
     #[test]
+    fn diagnostics_classify_deployment_prerequisite_as_operator_wait() {
+        let (mut local, mut peer) = snapshots(
+            FederatedTrustRotationPhase::AwaitingDeployment,
+            FederatedTrustRotationPhase::AwaitingDeployment,
+        );
+        local.rotation.local_deployment_ready = false;
+        peer.rotation.peer_deployment_ready = false;
+        let diagnostics = build_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            "target",
+            local,
+            peer,
+            100_000,
+        );
+        assert!(diagnostics.safety_violations.is_empty());
+        assert_eq!(
+            diagnostics.recommended_action,
+            FederatedTrustRotationRecoveryAction::AwaitOperator
+        );
+        assert_eq!(
+            diagnostics.progress_status,
+            FederatedTrustRotationProgressStatus::Waiting
+        );
+        assert!(!diagnostics.automated_recovery_safe);
+        assert!(diagnostics.recovery_guidance.contains("deployment"));
+    }
+
+    #[test]
     fn diagnostics_recommend_resume_for_pre_activation_rollback_drift() {
         let (local, peer) = snapshots(
             FederatedTrustRotationPhase::RollingBack,
@@ -2839,7 +2873,7 @@ mod diagnostics_tests {
     }
 
     #[test]
-    fn diagnostics_classify_safety_conflict_as_manual_intervention() {
+    fn diagnostics_do_not_escalate_unconfirmed_pre_activation_rollback_drift() {
         let (local, peer) = snapshots(
             FederatedTrustRotationPhase::RollingBack,
             FederatedTrustRotationPhase::ActivationBarrier,
@@ -2911,6 +2945,62 @@ mod diagnostics_tests {
             FederatedTrustRotationRecoveryAction::ForwardRecovery
         );
         assert!(diagnostics.automated_recovery_safe);
+    }
+
+    #[test]
+    fn diagnostics_classify_conflicting_terminal_states_as_manual_intervention() {
+        let (local, peer) = snapshots(
+            FederatedTrustRotationPhase::Completed,
+            FederatedTrustRotationPhase::RolledBack,
+        );
+        let diagnostics = build_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            "target",
+            local,
+            peer,
+            200_000,
+        );
+        assert!(!diagnostics.safety_violations.is_empty());
+        assert_eq!(
+            diagnostics.recommended_action,
+            FederatedTrustRotationRecoveryAction::ManualInterventionRequired
+        );
+        assert_eq!(
+            diagnostics.progress_status,
+            FederatedTrustRotationProgressStatus::ManualInterventionRequired
+        );
+        assert!(!diagnostics.automated_recovery_safe);
+    }
+
+    #[test]
+    fn diagnostics_classify_bilateral_completed_state_as_terminal_noop() {
+        let (mut local, mut peer) = snapshots(
+            FederatedTrustRotationPhase::Completed,
+            FederatedTrustRotationPhase::Completed,
+        );
+        local.rotation.local_retired = true;
+        local.rotation.peer_retired = true;
+        peer.rotation.local_retired = true;
+        peer.rotation.peer_retired = true;
+        let diagnostics = build_rotation_diagnostics(
+            "diagnostic-rotation",
+            "source",
+            "target",
+            local,
+            peer,
+            200_000,
+        );
+        assert!(diagnostics.safety_violations.is_empty());
+        assert_eq!(
+            diagnostics.recommended_action,
+            FederatedTrustRotationRecoveryAction::NoAction
+        );
+        assert_eq!(
+            diagnostics.progress_status,
+            FederatedTrustRotationProgressStatus::Terminal
+        );
+        assert!(!diagnostics.automated_recovery_safe);
     }
 
     #[test]
