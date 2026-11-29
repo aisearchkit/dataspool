@@ -2510,7 +2510,17 @@ impl FederatedTrustRotationCoordinator {
             .map_err(|_| {
                 PeerDiagnosticFailure::Unavailable("peer Raft diagnostic read timed out".into())
             })?
-            .map_err(|error| PeerDiagnosticFailure::Unavailable(error.to_string()))?;
+            .map_err(|error| {
+                let detail = error.to_string();
+                if detail.contains("peer authentication quorum unavailable") {
+                    // A structured application-level gRPC response proves the
+                    // authenticated peer endpoint is reachable; only its Raft
+                    // quorum-backed read failed.
+                    PeerDiagnosticFailure::QuorumUnavailable
+                } else {
+                    PeerDiagnosticFailure::Unavailable(detail)
+                }
+            })?;
             if !response.accepted {
                 return Err(PeerDiagnosticFailure::Inconsistent(
                     "peer rejected the bilateral trust-rotation diagnostic read".into(),

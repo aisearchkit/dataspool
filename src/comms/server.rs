@@ -468,7 +468,9 @@ async fn verify_peer_identity<T>(
         (service.task_store.clone(), service.raft_node.clone())
     };
     let raft = raft.ok_or_else(|| Status::unavailable("Federated RPC requires Raft"))?;
-    raft.ensure_linearizable().await.map_err(raft_status)?;
+    raft.ensure_linearizable().await.map_err(|error| {
+        Status::unavailable(format!("peer authentication quorum unavailable: {error}"))
+    })?;
     let registered = store
         .get_federated_cluster(peer_cluster)
         .await
