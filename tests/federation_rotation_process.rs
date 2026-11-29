@@ -1767,7 +1767,7 @@ async fn run_six_member_child() {
                 .unwrap();
             assert_eq!(
                 diagnostics.recommended_action,
-                dataspool::FederatedTrustRotationRecoveryAction::ForwardRecovery
+                dataspool::FederatedTrustRotationRecoveryAction::RetireBoth
             );
             let rotation = coordinator
                 .recover_rotation(
