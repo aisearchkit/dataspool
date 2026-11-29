@@ -3563,10 +3563,12 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     // Commit the new leaf identity in both Raft registries, then replace the
     // actual server/client certificates with the candidate-CA-signed identity.
     let leaf_switch_at = chrono::Utc::now().timestamp_millis();
-    let identity_expiry = leaf_switch_at + 60_000;
+    // Put the old-identity expiry close to the persisted CA overlap deadline so
+    // authenticated traffic can race the final CA-retirement commit.
+    let identity_expiry = expiry - 3_000;
     assert!(
-        identity_expiry < expiry,
-        "leaf identity grace must expire before the CA overlap deadline"
+        identity_expiry > leaf_switch_at && identity_expiry < expiry,
+        "leaf identity grace must expire shortly before the CA overlap deadline"
     );
     for (cluster, _, control, children) in &mut groups {
         write_control(control, &format!("switch-leaf:{leaf_switch_at}"));
@@ -3784,6 +3786,57 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         );
     }
 
+    // Keep real mTLS traffic running from the moment the previous leaf expires
+    // until Source commits CA retirement. The old identity must remain rejected
+    // throughout the race, while the candidate identity continues to authenticate.
+    let retirement_marker = markers.join("source.local-retirement-committed");
+    let mut old_identity_race_client = GrpcClient::connect_mtls(
+        &format!("https://{source_grpc}"),
+        &source_cert_dir.join("ca.pem"),
+        &target_old_client,
+        &target_old_client_key,
+    )
+    .await
+    .unwrap();
+    let old_identity_race_marker = retirement_marker.clone();
+    let old_identity_race = tokio::spawn(async move {
+        let mut attempts = 0usize;
+        while !old_identity_race_marker.exists() {
+            assert!(
+                old_identity_race_client
+                    .get_remote_trust_rotation("target", "coordinator-process-rotation")
+                    .await
+                    .is_err(),
+                "previous leaf identity regained authentication during CA retirement"
+            );
+            attempts += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        attempts
+    });
+    let mut current_identity_race_client = GrpcClient::connect_mtls(
+        &format!("https://{source_grpc}"),
+        &source_cert_dir.join("ca.pem"),
+        &target_cert_dir.join("client.pem"),
+        &target_cert_dir.join("client.key.pem"),
+    )
+    .await
+    .unwrap();
+    let current_identity_race_marker = retirement_marker.clone();
+    let current_identity_race = tokio::spawn(async move {
+        let mut accepted = 0usize;
+        while !current_identity_race_marker.exists() {
+            let response = current_identity_race_client
+                .get_remote_trust_rotation("target", "coordinator-process-rotation")
+                .await
+                .expect("candidate identity must remain authenticated during CA retirement");
+            assert!(response.accepted);
+            accepted += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        accepted
+    });
+
     // Wait for the persisted CA overlap deadline, not a newly calculated grace period.
     let remaining = expiry - chrono::Utc::now().timestamp_millis();
     if remaining > 0 {
@@ -3795,11 +3848,21 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     let retire_at = chrono::Utc::now().timestamp_millis();
     let source_group = groups.iter_mut().find(|group| group.0 == "source").unwrap();
     write_control(&source_group.2, &format!("retire-local:{retire_at}"));
-    wait_for_file(
-        &markers.join("source.local-retirement-committed"),
-        &mut source_group.3,
-    )
-    .await;
+    wait_for_file(&retirement_marker, &mut source_group.3).await;
+    let old_identity_attempts = old_identity_race
+        .await
+        .expect("old-identity race task must complete");
+    let current_identity_accepts = current_identity_race
+        .await
+        .expect("candidate-identity race task must complete");
+    assert!(
+        old_identity_attempts > 0,
+        "old identity must be exercised during retirement"
+    );
+    assert!(
+        current_identity_accepts > 0,
+        "candidate identity must be exercised during retirement"
+    );
     for (_, _, control, _) in &mut groups {
         write_control(control, "hold");
     }
