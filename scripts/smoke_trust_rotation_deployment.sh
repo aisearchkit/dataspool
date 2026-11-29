@@ -3,7 +3,9 @@ set -euo pipefail
 
 binary="${DATASPOOL_BINARY:-target/debug/dataspool}"
 if [[ ! -x "$binary" ]]; then echo "Dataspool binary not executable: $binary" >&2; exit 1; fi
-for tool in openssl curl python3 node google-chrome; do command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }; done
+chrome_bin="${CHROME_BIN:-google-chrome}"
+for tool in openssl curl python3 node; do command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }; done
+command -v "$chrome_bin" >/dev/null || { echo "missing Chrome binary: $chrome_bin" >&2; exit 1; }
 
 http_port="${DATASPOOL_SMOKE_HTTP_PORT:-58080}"
 raft_port="${DATASPOOL_SMOKE_RAFT_PORT:-58081}"
@@ -130,7 +132,7 @@ with socket.socket() as listener:
 PYPORT
 )"
 mkdir -p "$tmp/chrome"
-google-chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+"$chrome_bin" --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
   --disable-background-networking --no-first-run --no-default-browser-check \
   --remote-debugging-address=127.0.0.1 --remote-debugging-port="$chrome_port" \
   --user-data-dir="$tmp/chrome" about:blank \

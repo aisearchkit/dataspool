@@ -115,7 +115,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: browser-actions/setup-chrome@v1
+        id: setup-chrome
       - name: Build deployable Dataspool binary
         run: cargo build --bin dataspool
       - name: Smoke-test deployed operator recovery API and authenticated audit identity
+        env:
+          CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: scripts/smoke_trust_rotation_deployment.sh
