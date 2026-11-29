@@ -2333,6 +2333,8 @@ impl FederatedTrustRotationCoordinator {
             && rotation.local_retired
             && rotation.peer_retired
             && diagnostics.peer.phase == FederatedTrustRotationPhase::Completed
+            && diagnostics.peer.local_retired
+            && diagnostics.peer.peer_retired
         {
             return Ok(rotation);
         }
