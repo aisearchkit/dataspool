@@ -353,17 +353,19 @@ fn build_rotation_diagnostics(
     .max();
     let recommended_action = if !safety_violations.is_empty() {
         FederatedTrustRotationRecoveryAction::ManualInterventionRequired
-    } else if matches!(
-        left.phase,
-        FederatedTrustRotationPhase::ActivationBarrier
-            | FederatedTrustRotationPhase::Activating
-            | FederatedTrustRotationPhase::RecoveryRequired
-    ) || matches!(
-        right.phase,
-        FederatedTrustRotationPhase::ActivationBarrier
-            | FederatedTrustRotationPhase::Activating
-            | FederatedTrustRotationPhase::RecoveryRequired
-    ) {
+    } else if (left.activation_barrier_committed
+        && left.phase == FederatedTrustRotationPhase::ActivationBarrier)
+        || (right.activation_barrier_committed
+            && right.phase == FederatedTrustRotationPhase::ActivationBarrier)
+        || matches!(
+            left.phase,
+            FederatedTrustRotationPhase::Activating | FederatedTrustRotationPhase::RecoveryRequired
+        )
+        || matches!(
+            right.phase,
+            FederatedTrustRotationPhase::Activating | FederatedTrustRotationPhase::RecoveryRequired
+        )
+    {
         // The activation barrier is a permanent point-of-no-return marker; it
         // remains committed through Overlap, Retiring, and Completed. It must
         // not mask the later deadline-driven retirement recommendation.
