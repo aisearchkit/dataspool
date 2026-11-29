@@ -641,6 +641,7 @@ fn coordinator_raft_child_process(
     cert_dir: &Path,
     peer_ca: PathBuf,
     seed_candidate_ca: Option<PathBuf>,
+    switchable_leaf_identities: bool,
     ack_marker: &Path,
     ack_gate: &Path,
     drop_after: Option<usize>,
@@ -679,6 +680,11 @@ fn coordinator_raft_child_process(
             .env("DATASPOOL_TRUST_HA_SEED_LOCAL_CANDIDATE_CA", &candidate_ca)
             .env("DATASPOOL_TRUST_HA_SEED_PEER_CANDIDATE_CA", &candidate_ca)
             .env("DATASPOOL_TRUST_HA_SEED_ASYMMETRIC_LEAF_IDENTITIES", "1");
+        if switchable_leaf_identities {
+            command
+                .env("DATASPOOL_TRUST_HA_SEED_SWITCHABLE_LEAF_IDENTITIES", "1")
+                .env("DATASPOOL_TRUST_HA_OVERLAP_MS", "120000");
+        }
     }
     command
         .stdout(Stdio::inherit())
@@ -1017,7 +1023,14 @@ async fn seed_coordinator_rotation(
     let local_staged_fingerprint = peer_candidate_fingerprint.clone();
     let peer_staged_fingerprint = local_candidate_fingerprint.clone();
     let (local_leaf_candidate, peer_leaf_current, peer_leaf_candidate) =
-        if std::env::var_os("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA").is_some()
+        if std::env::var_os("DATASPOOL_TRUST_HA_SEED_SWITCHABLE_LEAF_IDENTITIES").is_some() {
+            let current = if cluster_id == "source" {
+                NEW_FINGERPRINT
+            } else {
+                ASYMMETRIC_OLD_FINGERPRINT
+            };
+            (OLD_FINGERPRINT, current, OLD_FINGERPRINT)
+        } else if std::env::var_os("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA").is_some()
             || std::env::var_os("DATASPOOL_TRUST_HA_SEED_ASYMMETRIC_LEAF_IDENTITIES").is_some()
         {
             if cluster_id == "source" {
@@ -1070,6 +1083,10 @@ async fn seed_coordinator_rotation(
     );
     eprintln!("operator recovery E2E seed: local={cluster_id}, registered_peer={peer_id}");
 
+    let overlap_ms = std::env::var("DATASPOOL_TRUST_HA_OVERLAP_MS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(60_000);
     let rotation = FederatedTrustRotation {
         rotation_id: rotation_id.into(),
         peer_cluster_id: peer_id.into(),
@@ -1080,7 +1097,7 @@ async fn seed_coordinator_rotation(
         peer_ca_bundle_fingerprint: peer_candidate_fingerprint.clone(),
         local_leaf_fingerprint: local_leaf_candidate.into(),
         peer_leaf_fingerprint: peer_leaf_candidate.into(),
-        overlap_ms: 60_000,
+        overlap_ms,
         phase: FederatedTrustRotationPhase::Staging,
         local_staged: false,
         peer_staged: false,
@@ -1705,6 +1722,212 @@ async fn run_six_member_child() {
             .unwrap();
             last_command = command.clone();
         }
+        if command == "recover-retirement" && command != last_command && node.is_leader().await {
+            let peer_ca =
+                PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_PEER_SERVER_CA").unwrap());
+            let cert_dir = PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_CERT_DIR").unwrap());
+            let coordinator = dataspool::FederatedTrustRotationCoordinator::new(
+                std::sync::Arc::new(store.clone()),
+                std::sync::Arc::new(node.clone()),
+                cluster.clone(),
+                peer_ca,
+                cert_dir.join("client.pem"),
+                cert_dir.join("client.key.pem"),
+            );
+            let diagnostics = coordinator
+                .inspect_bilateral("coordinator-process-rotation")
+                .await
+                .unwrap();
+            assert_eq!(
+                diagnostics.recommended_action,
+                dataspool::FederatedTrustRotationRecoveryAction::RetireBoth
+            );
+            let rotation = coordinator
+                .recover_rotation(
+                    "coordinator-process-rotation",
+                    &diagnostics.recommended_action,
+                    "coordinator-process-retirement-recovery",
+                    "retirement-recovery-e2e",
+                )
+                .await
+                .unwrap();
+            assert_eq!(rotation.phase, FederatedTrustRotationPhase::Completed);
+            assert!(rotation.local_retired && rotation.peer_retired);
+            std::fs::write(
+                markers.join(format!("{cluster}.retirement-recovered")),
+                b"retiring-recovered-to-completed",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command
+            && let Some(timestamp) = command.strip_prefix("retire-local:")
+            && node.is_leader().await
+        {
+            let at_ms: i64 = timestamp.parse().unwrap();
+            let retired = node
+                .propose(Command::RetireFederatedTrustBundle {
+                    cluster_id: peer_id.into(),
+                    at_ms,
+                    request_id: format!("coordinator-process-retire-local-{cluster}"),
+                    actor: "post-activate-retirement-crash-e2e".into(),
+                })
+                .await
+                .unwrap();
+            assert!(retired.success, "{}", retired.message);
+            let rotation = store
+                .get_federated_trust_rotation("coordinator-process-rotation")
+                .await
+                .unwrap()
+                .unwrap();
+            let advanced = node
+                .propose(Command::AdvanceFederatedTrustRotation {
+                    rotation_id: rotation.rotation_id,
+                    expected_revision: rotation.revision,
+                    event: FederatedTrustRotationEvent::LocalRetired,
+                    at_ms,
+                    request_id: format!("coordinator-process-event-local-retired-{cluster}"),
+                    actor: "post-activate-retirement-crash-e2e".into(),
+                })
+                .await
+                .unwrap();
+            assert!(advanced.success, "{}", advanced.message);
+            std::fs::write(
+                markers.join(format!("{cluster}.local-retirement-committed")),
+                member.to_string(),
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command
+            && let Some(timestamp) = command.strip_prefix("switch-leaf:")
+            && node.is_leader().await
+        {
+            let at_ms: i64 = timestamp.parse().unwrap();
+            let rotation = store
+                .get_federated_trust_rotation("coordinator-process-rotation")
+                .await
+                .unwrap()
+                .unwrap();
+            let switched = node
+                .propose(Command::CompleteFederatedCertificateRotation {
+                    cluster_id: peer_id.into(),
+                    new_fingerprint: rotation.peer_leaf_fingerprint.clone(),
+                    at_ms,
+                    request_id: format!("coordinator-process-leaf-switch-{cluster}"),
+                    actor: "post-activate-leaf-switch-e2e".into(),
+                })
+                .await
+                .unwrap();
+            assert!(switched.success, "{}", switched.message);
+            std::fs::write(
+                markers.join(format!("{cluster}.leaf-switched")),
+                rotation.peer_leaf_fingerprint.as_bytes(),
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command
+            && let Some(expected) = command.strip_prefix("verify-leaf-switch:")
+        {
+            let expected_expiry: i64 = expected.parse().unwrap();
+            let peer = store.get_federated_cluster(peer_id).await.unwrap().unwrap();
+            assert_eq!(peer.identity_fingerprint, OLD_FINGERPRINT);
+            let expected_previous_identity = if cluster == "source" {
+                NEW_FINGERPRINT
+            } else {
+                ASYMMETRIC_OLD_FINGERPRINT
+            };
+            assert_eq!(
+                peer.previous_identity_fingerprint.as_deref(),
+                Some(expected_previous_identity)
+            );
+            assert_eq!(peer.previous_identity_expires_at_ms, Some(expected_expiry));
+            assert!(peer.pending_identity_fingerprint.is_none());
+            std::fs::write(
+                markers.join(format!("{cluster}.leaf-switch-verified-{member}")),
+                b"new-leaf-identity-committed",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command
+            && let Some(expected) = command.strip_prefix("verify-retiring:")
+        {
+            let expected_expiry: i64 = expected.parse().unwrap();
+            let peer = store.get_federated_cluster(peer_id).await.unwrap().unwrap();
+            let rotation = store
+                .get_federated_trust_rotation("coordinator-process-rotation")
+                .await
+                .unwrap()
+                .unwrap();
+            if cluster == "source" {
+                assert_eq!(rotation.phase, FederatedTrustRotationPhase::Retiring);
+                assert!(rotation.local_retired);
+                assert!(!rotation.peer_retired);
+                assert!(peer.previous_trust_bundle_fingerprint.is_none());
+                assert!(peer.previous_trust_bundle_pem.is_none());
+            } else {
+                assert_eq!(rotation.phase, FederatedTrustRotationPhase::Overlap);
+                assert!(!rotation.local_retired && !rotation.peer_retired);
+                assert!(peer.previous_trust_bundle_fingerprint.is_some());
+            }
+            assert_eq!(
+                rotation.local_activation_expires_at_ms,
+                Some(expected_expiry)
+            );
+            assert_eq!(
+                rotation.peer_activation_expires_at_ms,
+                Some(expected_expiry)
+            );
+            std::fs::write(
+                markers.join(format!("{cluster}.retiring-verified-{member}")),
+                b"retiring-boundary-verified",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command
+            && let Some(expected) = command.strip_prefix("verify-retired:")
+        {
+            let expected_expiry: i64 = expected.parse().unwrap();
+            let peer = store.get_federated_cluster(peer_id).await.unwrap().unwrap();
+            let rotation = store
+                .get_federated_trust_rotation("coordinator-process-rotation")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                peer.trust_bundle_fingerprint.as_deref(),
+                Some(OLD_FINGERPRINT_CA)
+            );
+            assert!(peer.previous_trust_bundle_pem.is_none());
+            assert!(peer.previous_trust_bundle_fingerprint.is_none());
+            assert!(peer.previous_trust_bundle_expires_at_ms.is_none());
+            assert!(peer.pending_trust_bundle_pem.is_none());
+            assert_eq!(peer.identity_fingerprint, OLD_FINGERPRINT);
+            assert!(peer.previous_identity_fingerprint.is_some());
+            assert!(
+                peer.previous_identity_expires_at_ms
+                    .is_some_and(|value| value <= expected_expiry)
+            );
+            assert_eq!(rotation.phase, FederatedTrustRotationPhase::Completed);
+            assert_eq!(
+                rotation.local_activation_expires_at_ms,
+                Some(expected_expiry)
+            );
+            assert_eq!(
+                rotation.peer_activation_expires_at_ms,
+                Some(expected_expiry)
+            );
+            assert!(rotation.local_retired && rotation.peer_retired);
+            std::fs::write(
+                markers.join(format!("{cluster}.retired-verified-{member}")),
+                b"old-ca-removed-and-rotation-completed",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
         if command != last_command && node.is_leader().await {
             if command.strip_prefix("seed:").is_some() {
                 let peer_endpoint = std::env::var("DATASPOOL_TRUST_HA_PEER_GRPC_ADDR").unwrap();
@@ -2103,6 +2326,17 @@ async fn run_coordinator_process() {
     )
     .await
     .unwrap();
+    if phase == "activate" {
+        let expiry = chrono::Utc::now().timestamp_millis() + 120_000;
+        std::fs::write(&expiry_file, expiry.to_string()).unwrap();
+        let (source, target) = coordinator.activate_both_at(expiry).await.unwrap();
+        assert_eq!(source.rotation.phase, FederatedTrustRotationPhase::Overlap);
+        assert_eq!(target.rotation.phase, FederatedTrustRotationPhase::Overlap);
+        assert_eq!(source.rotation.local_activation_expires_at_ms, Some(expiry));
+        assert_eq!(target.rotation.local_activation_expires_at_ms, Some(expiry));
+        std::fs::write(&marker, b"bilateral-activation-committed").unwrap();
+        return;
+    }
     if phase == "authorize-one-sided" {
         let result = coordinator
             .activate_both_at(chrono::Utc::now().timestamp_millis() + 60_000)
@@ -2251,6 +2485,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                     source_cert_dir.join("ca.pem")
                 },
                 Some(rotation_candidate_ca.clone()),
+                false,
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2546,6 +2781,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                     source_cert_dir.join("ca.pem")
                 },
                 Some(rotation_candidate_ca.clone()),
+                false,
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2783,6 +3019,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                     source_cert_dir.join("ca.pem")
                 },
                 Some(rotation_candidate_ca.clone()),
+                false,
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2874,6 +3111,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 source_cert_dir.join("ca.pem")
             },
             Some(rotation_candidate_ca.clone()),
+            false,
             if cluster == "source" {
                 &source_ack_marker
             } else {
@@ -2909,6 +3147,602 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 "a Raft member process exited during uncommitted-entry recovery"
             );
             assert_sigkill(child, "cleanup coordinator recovery Raft member process");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let root = TempDir::new().unwrap();
+    let ready = root.path().join("ready");
+    let markers = root.path().join("markers");
+    let source_cert_dir = root.path().join("source-certs");
+    let target_cert_dir = root.path().join("target-certs");
+    std::fs::create_dir_all(&ready).unwrap();
+    std::fs::create_dir_all(&markers).unwrap();
+    std::fs::create_dir_all(&source_cert_dir).unwrap();
+    std::fs::create_dir_all(&target_cert_dir).unwrap();
+    let source_ca_fingerprint = dataspool::federation::validate_trust_bundle(
+        std::str::from_utf8(ASYMMETRIC_SOURCE_CA).unwrap(),
+    )
+    .unwrap();
+    let target_ca_fingerprint = dataspool::federation::validate_trust_bundle(
+        std::str::from_utf8(ASYMMETRIC_TARGET_CA).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(source_ca_fingerprint, target_ca_fingerprint);
+    for (dir, files) in [
+        (
+            &source_cert_dir,
+            [
+                ("ca.pem", ASYMMETRIC_SOURCE_CA),
+                ("server.pem", ASYMMETRIC_SOURCE_CERT),
+                ("server.key.pem", ASYMMETRIC_SOURCE_KEY),
+                ("client.pem", ASYMMETRIC_SOURCE_CLIENT),
+                ("client.key.pem", ASYMMETRIC_SOURCE_CLIENT_KEY),
+            ],
+        ),
+        (
+            &target_cert_dir,
+            [
+                ("ca.pem", ASYMMETRIC_TARGET_CA),
+                ("server.pem", ASYMMETRIC_TARGET_CERT),
+                ("server.key.pem", ASYMMETRIC_TARGET_KEY),
+                ("client.pem", ASYMMETRIC_TARGET_CLIENT),
+                ("client.key.pem", ASYMMETRIC_TARGET_CLIENT_KEY),
+            ],
+        ),
+    ] {
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+    let source_old_client = root.path().join("source-old-client.pem");
+    let source_old_client_key = root.path().join("source-old-client.key.pem");
+    let target_old_client = root.path().join("target-old-client.pem");
+    let target_old_client_key = root.path().join("target-old-client.key.pem");
+    std::fs::copy(source_cert_dir.join("client.pem"), &source_old_client).unwrap();
+    std::fs::copy(
+        source_cert_dir.join("client.key.pem"),
+        &source_old_client_key,
+    )
+    .unwrap();
+    std::fs::copy(target_cert_dir.join("client.pem"), &target_old_client).unwrap();
+    std::fs::copy(
+        target_cert_dir.join("client.key.pem"),
+        &target_old_client_key,
+    )
+    .unwrap();
+    let candidate_ca = root.path().join("candidate-ca.pem");
+    std::fs::write(&candidate_ca, ROTATION_CA).unwrap();
+
+    let source_grpc = reserve_local_addr();
+    let target_grpc = reserve_local_addr();
+    let source_ack_marker = root.path().join("source-ack.marker");
+    let source_ack_gate = root.path().join("source-ack.gate");
+    let target_ack_marker = root.path().join("target-ack.marker");
+    let target_ack_gate = root.path().join("target-ack.gate");
+    let expiry_file = root.path().join("activation-expiry.txt");
+    let activation_marker = root.path().join("activation.marker");
+    let mut groups = Vec::new();
+    for cluster in ["source", "target"] {
+        let cluster_root = root.path().join(cluster);
+        std::fs::create_dir_all(&cluster_root).unwrap();
+        let addresses = (0..3).map(|_| reserve_local_addr()).collect::<Vec<_>>();
+        let address_list = addresses.join(";");
+        let control = root.path().join(format!("{cluster}.control"));
+        let mut children = Vec::new();
+        for member in 0..3 {
+            let member_root = cluster_root.join(format!("member-{member}"));
+            std::fs::create_dir_all(&member_root).unwrap();
+            children.push(coordinator_raft_child_process(
+                cluster,
+                member,
+                &member_root,
+                &address_list,
+                &ready,
+                &control,
+                &markers,
+                if cluster == "source" {
+                    &source_grpc
+                } else {
+                    &target_grpc
+                },
+                if cluster == "source" {
+                    &target_grpc
+                } else {
+                    &source_grpc
+                },
+                if cluster == "source" {
+                    &source_cert_dir
+                } else {
+                    &target_cert_dir
+                },
+                if cluster == "source" {
+                    target_cert_dir.join("ca.pem")
+                } else {
+                    source_cert_dir.join("ca.pem")
+                },
+                Some(candidate_ca.clone()),
+                true,
+                if cluster == "source" {
+                    &source_ack_marker
+                } else {
+                    &target_ack_marker
+                },
+                if cluster == "source" {
+                    &source_ack_gate
+                } else {
+                    &target_ack_gate
+                },
+                Some(999),
+            ));
+        }
+        groups.push((cluster.to_string(), addresses, control, children));
+    }
+    for (cluster, _, _, children) in &mut groups {
+        for member in 0..3 {
+            wait_for_file(&ready.join(format!("{cluster}-{member}.ready")), children).await;
+        }
+        wait_for_file(&markers.join(format!("{cluster}.leader")), children).await;
+    }
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "seed:coordinator-process");
+        wait_for_file(
+            &markers.join(format!("{cluster}.coordinator-seeded")),
+            children,
+        )
+        .await;
+    }
+
+    let mut activate = coordinator_process_child(
+        "activate",
+        &format!("https://{source_grpc}"),
+        &format!("https://{target_grpc}"),
+        &source_cert_dir,
+        &target_cert_dir,
+        &expiry_file,
+        &activation_marker,
+    );
+    wait_for_file(&activation_marker, std::slice::from_mut(&mut activate)).await;
+    assert!(activate.wait().unwrap().success());
+    let expiry: i64 = std::fs::read_to_string(&expiry_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Kill the actual Source Raft leader after bilateral Activate. Target remains
+    // untouched, so this proves one-sided leader failover rather than a cluster-wide restart.
+    let source_group = groups.iter_mut().find(|group| group.0 == "source").unwrap();
+    let source_leader_file = markers.join("source.leader");
+    let killed_leader = read_marker_index(&source_leader_file).unwrap();
+    assert_sigkill(
+        &mut source_group.3[killed_leader],
+        "SIGKILL Source Raft leader after bilateral Activate",
+    );
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(leader) = read_marker_index(&source_leader_file)
+                && leader < 3
+                && leader != killed_leader
+                && source_group.3[leader].try_wait().unwrap().is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("Source quorum must elect a replacement after post-Activate leader SIGKILL");
+    let source_root = root
+        .path()
+        .join("source")
+        .join(format!("member-{killed_leader}"));
+    let source_addresses = source_group.1.join(";");
+    source_group.3[killed_leader] = coordinator_raft_child_process(
+        "source",
+        killed_leader,
+        &source_root,
+        &source_addresses,
+        &ready,
+        &source_group.2,
+        &markers,
+        &source_grpc,
+        &target_grpc,
+        &source_cert_dir,
+        target_cert_dir.join("ca.pem"),
+        Some(candidate_ca.clone()),
+        true,
+        &source_ack_marker,
+        &source_ack_gate,
+        Some(999),
+    );
+    let source_pid = source_group.3[killed_leader].id();
+    wait_for_file(
+        &ready.join(format!("source-{killed_leader}-{source_pid}.ready")),
+        &mut source_group.3,
+    )
+    .await;
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, &format!("verify-coordinator:{expiry}"));
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.coordinator-verified-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    // Commit the new leaf identity in both Raft registries, then replace the
+    // actual server/client certificates with the candidate-CA-signed identity.
+    let leaf_switch_at = chrono::Utc::now().timestamp_millis();
+    let identity_expiry = leaf_switch_at + 60_000;
+    assert!(
+        identity_expiry < expiry,
+        "leaf identity grace must expire before the CA overlap deadline"
+    );
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, &format!("switch-leaf:{leaf_switch_at}"));
+        wait_for_file(&markers.join(format!("{cluster}.leaf-switched")), children).await;
+        write_control(control, &format!("verify-leaf-switch:{identity_expiry}"));
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.leaf-switch-verified-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    for (dir, original_ca) in [
+        (&source_cert_dir, ASYMMETRIC_SOURCE_CA),
+        (&target_cert_dir, ASYMMETRIC_TARGET_CA),
+    ] {
+        let mut overlap_roots = original_ca.to_vec();
+        overlap_roots.extend_from_slice(ROTATION_CA);
+        dataspool::federation::validate_trust_bundle(std::str::from_utf8(&overlap_roots).unwrap())
+            .unwrap();
+        std::fs::write(dir.join("ca.pem"), overlap_roots).unwrap();
+        for (name, bytes) in [
+            ("server.pem", ROTATION_SERVER_CERT),
+            ("server.key.pem", ROTATION_SERVER_KEY),
+            ("client.pem", ROTATION_OLD_CERT),
+            ("client.key.pem", ROTATION_OLD_KEY),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+
+    // Restart member 0 on both sides to reload the new TLS leaf and dual-root
+    // trust bundle. The Raft data directories are unchanged.
+    for (cluster, addresses, control, children) in &mut groups {
+        let old_leader = read_marker_index(&markers.join(format!("{cluster}.leader")));
+        assert_sigkill(
+            &mut children[0],
+            "restart gRPC listener with rotated TLS identity",
+        );
+        if old_leader == Some(0) {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if read_marker_index(&markers.join(format!("{cluster}.leader")))
+                        .is_some_and(|leader| leader != 0)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .expect("Raft quorum must elect a leader while TLS listener member restarts");
+        }
+        let member_root = root.path().join(cluster.as_str()).join("member-0");
+        let address_list = addresses.join(";");
+        children[0] = coordinator_raft_child_process(
+            cluster,
+            0,
+            &member_root,
+            &address_list,
+            &ready,
+            control,
+            &markers,
+            if cluster == "source" {
+                &source_grpc
+            } else {
+                &target_grpc
+            },
+            if cluster == "source" {
+                &target_grpc
+            } else {
+                &source_grpc
+            },
+            if cluster == "source" {
+                &source_cert_dir
+            } else {
+                &target_cert_dir
+            },
+            if cluster == "source" {
+                target_cert_dir.join("ca.pem")
+            } else {
+                source_cert_dir.join("ca.pem")
+            },
+            Some(candidate_ca.clone()),
+            true,
+            if cluster == "source" {
+                &source_ack_marker
+            } else {
+                &target_ack_marker
+            },
+            if cluster == "source" {
+                &source_ack_gate
+            } else {
+                &target_ack_gate
+            },
+            Some(999),
+        );
+        let pid = children[0].id();
+        wait_for_file(&ready.join(format!("{cluster}-0-{pid}.ready")), children).await;
+    }
+
+    // Both old and new leaf identities must authenticate while the dual-root
+    // overlap is active; all RPCs traverse real mTLS gRPC listeners.
+    for (endpoint, endpoint_ca, peer_id, old_cert, old_key, peer_dir) in [
+        (
+            source_grpc.as_str(),
+            source_cert_dir.join("ca.pem"),
+            "target",
+            target_old_client.clone(),
+            target_old_client_key.clone(),
+            target_cert_dir.clone(),
+        ),
+        (
+            target_grpc.as_str(),
+            target_cert_dir.join("ca.pem"),
+            "source",
+            source_old_client.clone(),
+            source_old_client_key.clone(),
+            source_cert_dir.clone(),
+        ),
+    ] {
+        let mut old_client = GrpcClient::connect_mtls(
+            &format!("https://{endpoint}"),
+            &endpoint_ca,
+            &old_cert,
+            &old_key,
+        )
+        .await
+        .unwrap();
+        assert!(
+            old_client
+                .get_remote_trust_rotation(peer_id, "coordinator-process-rotation")
+                .await
+                .unwrap()
+                .accepted
+        );
+        let mut new_client = GrpcClient::connect_mtls(
+            &format!("https://{endpoint}"),
+            &endpoint_ca,
+            &peer_dir.join("client.pem"),
+            &peer_dir.join("client.key.pem"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            new_client
+                .get_remote_trust_rotation(peer_id, "coordinator-process-rotation")
+                .await
+                .unwrap()
+                .accepted
+        );
+    }
+
+    // Wait for the persisted CA overlap deadline, not a newly calculated grace period.
+    let remaining = expiry - chrono::Utc::now().timestamp_millis();
+    if remaining > 0 {
+        tokio::time::sleep(Duration::from_millis(remaining as u64 + 100)).await;
+    }
+
+    // Commit only Source's first retirement step, then SIGKILL its actual Raft
+    // leader. Recovery must observe Retiring and finish the bilateral transition.
+    let source_group = groups.iter_mut().find(|group| group.0 == "source").unwrap();
+    let retire_at = chrono::Utc::now().timestamp_millis();
+    write_control(&source_group.2, &format!("retire-local:{retire_at}"));
+    wait_for_file(
+        &markers.join("source.local-retirement-committed"),
+        &mut source_group.3,
+    )
+    .await;
+    let retiring_leader: usize =
+        std::fs::read_to_string(markers.join("source.local-retirement-committed"))
+            .unwrap()
+            .parse()
+            .unwrap();
+    assert_sigkill(
+        &mut source_group.3[retiring_leader],
+        "SIGKILL Source Raft leader after local CA retirement commit",
+    );
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if read_marker_index(&source_leader_file)
+                .is_some_and(|leader| leader != retiring_leader)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("Source quorum must elect a replacement after Retiring-phase leader SIGKILL");
+    let source_root = root
+        .path()
+        .join("source")
+        .join(format!("member-{retiring_leader}"));
+    let source_addresses = source_group.1.join(";");
+    source_group.3[retiring_leader] = coordinator_raft_child_process(
+        "source",
+        retiring_leader,
+        &source_root,
+        &source_addresses,
+        &ready,
+        &source_group.2,
+        &markers,
+        &source_grpc,
+        &target_grpc,
+        &source_cert_dir,
+        target_cert_dir.join("ca.pem"),
+        Some(candidate_ca.clone()),
+        true,
+        &source_ack_marker,
+        &source_ack_gate,
+        Some(999),
+    );
+    let pid = source_group.3[retiring_leader].id();
+    wait_for_file(
+        &ready.join(format!("source-{retiring_leader}-{pid}.ready")),
+        &mut source_group.3,
+    )
+    .await;
+    write_control(&source_group.2, &format!("verify-retiring:{expiry}"));
+    for member in 0..3 {
+        wait_for_file(
+            &markers.join(format!("source.retiring-verified-{member}")),
+            &mut source_group.3,
+        )
+        .await;
+    }
+
+    write_control(&source_group.2, "recover-retirement");
+    wait_for_file(
+        &markers.join("source.retirement-recovered"),
+        &mut source_group.3,
+    )
+    .await;
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, &format!("verify-retired:{expiry}"));
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.retired-verified-{member}")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    // Remove the old roots from the live TLS listener trust files only after
+    // both Raft registries and the bilateral lifecycle have committed cleanup.
+    for dir in [&source_cert_dir, &target_cert_dir] {
+        std::fs::write(dir.join("ca.pem"), ROTATION_CA).unwrap();
+    }
+    for (cluster, addresses, control, children) in &mut groups {
+        assert_sigkill(
+            &mut children[0],
+            "reload candidate-only CA trust after retirement",
+        );
+        let member_root = root.path().join(cluster.as_str()).join("member-0");
+        let address_list = addresses.join(";");
+        children[0] = coordinator_raft_child_process(
+            cluster,
+            0,
+            &member_root,
+            &address_list,
+            &ready,
+            control,
+            &markers,
+            if cluster == "source" {
+                &source_grpc
+            } else {
+                &target_grpc
+            },
+            if cluster == "source" {
+                &target_grpc
+            } else {
+                &source_grpc
+            },
+            if cluster == "source" {
+                &source_cert_dir
+            } else {
+                &target_cert_dir
+            },
+            if cluster == "source" {
+                target_cert_dir.join("ca.pem")
+            } else {
+                source_cert_dir.join("ca.pem")
+            },
+            Some(candidate_ca.clone()),
+            true,
+            if cluster == "source" {
+                &source_ack_marker
+            } else {
+                &target_ack_marker
+            },
+            if cluster == "source" {
+                &source_ack_gate
+            } else {
+                &target_ack_gate
+            },
+            Some(999),
+        );
+        let pid = children[0].id();
+        wait_for_file(&ready.join(format!("{cluster}-0-{pid}.ready")), children).await;
+    }
+
+    for (endpoint, endpoint_ca, peer_id, new_client_dir, old_cert, old_key) in [
+        (
+            source_grpc.as_str(),
+            source_cert_dir.join("ca.pem"),
+            "target",
+            target_cert_dir.clone(),
+            target_old_client.clone(),
+            target_old_client_key.clone(),
+        ),
+        (
+            target_grpc.as_str(),
+            target_cert_dir.join("ca.pem"),
+            "source",
+            source_cert_dir.clone(),
+            source_old_client.clone(),
+            source_old_client_key.clone(),
+        ),
+    ] {
+        let mut new_client = GrpcClient::connect_mtls(
+            &format!("https://{endpoint}"),
+            &endpoint_ca,
+            &new_client_dir.join("client.pem"),
+            &new_client_dir.join("client.key.pem"),
+        )
+        .await
+        .unwrap();
+        let snapshot = new_client
+            .get_remote_trust_rotation(peer_id, "coordinator-process-rotation")
+            .await
+            .unwrap();
+        assert!(
+            snapshot.accepted,
+            "new CA identity must remain valid after retirement"
+        );
+        let old_client = GrpcClient::connect_mtls(
+            &format!("https://{endpoint}"),
+            &endpoint_ca,
+            &old_cert,
+            &old_key,
+        )
+        .await;
+        match old_client {
+            Err(_) => {}
+            Ok(mut client) => assert!(
+                client
+                    .get_remote_trust_rotation(peer_id, "coordinator-process-rotation")
+                    .await
+                    .is_err(),
+                "old CA identity completed an authenticated RPC after retirement"
+            ),
+        }
+    }
+
+    for (_, _, _, children) in &mut groups {
+        for child in children {
+            assert_sigkill(child, "cleanup post-Activate retirement process E2E");
         }
     }
 }
@@ -2971,6 +3805,7 @@ async fn coordinator_rejects_activation_when_only_one_raft_cluster_committed_bar
                 &cert_dir,
                 cert_dir.join("ca.pem"),
                 None,
+                false,
                 if cluster == "source" {
                     &source_ack_marker
                 } else {

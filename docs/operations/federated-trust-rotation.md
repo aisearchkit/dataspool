@@ -10,6 +10,8 @@ Before the activation barrier, rollback is permitted only after both clusters du
 
 Activation expiry values are absolute, persisted decisions. Recovery and request replay reuse those values; they never calculate a new overlap deadline.
 
+The process-level federation E2E suite also covers the post-Activate retirement boundary with independent Source and Target CA roots. It SIGKILLs only the Source Raft leader after bilateral activation, verifies quorum recovery from the same member stores, commits the candidate-CA-signed leaf identity on both sides, and reloads the real gRPC listeners with the new server/client certificates while both old and new roots are trusted. The leaf identity grace expires before the persisted CA overlap deadline. After expiry, the test commits Source's local CA retirement, SIGKILLs that Raft leader while the lifecycle is Retiring, restarts it, and uses the restarted leader's bilateral diagnostics/recovery path to complete retirement on both clusters. It then reloads the listeners with only the candidate CA and proves the new identity still completes mTLS RPCs while both old-CA client identities are rejected; every Raft replica must report Completed with the original activation expiry and no previous CA material or fingerprint.
+
 ## Inspect both clusters
 
     curl -sS \
