@@ -392,7 +392,10 @@ impl RaftNode {
     /// `is_leader`, this does not perform a linearizable-read check that a
     /// follower may also satisfy through quorum communication.
     pub async fn is_current_leader(&self) -> bool {
-        self.raft.current_leader().await == Some(self.node_id)
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        metrics.state == openraft::ServerState::Leader
+            && metrics.current_leader == Some(self.node_id)
     }
 
     /// Force a state-machine snapshot and purge the covered log prefix.
