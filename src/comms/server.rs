@@ -481,26 +481,10 @@ async fn verify_peer_identity<T>(
             "Peer certificate fingerprint does not match the pinned cluster identity",
         ));
     }
-    let now = chrono::Utc::now().timestamp_millis();
-    if (registered.status != crate::federation::FederatedClusterStatus::Healthy
-        || now.saturating_sub(registered.last_seen_at_ms) >= 15_000)
-        && raft.is_current_leader().await
-    {
-        // The gRPC listener may intentionally live on a follower while the
-        // Raft leader changes. A read/authentication RPC must not fail merely
-        // because this follower cannot commit the opportunistic heartbeat.
-        // The next request served by the leader will persist the heartbeat.
-        raft.propose(crate::raft::Command::HeartbeatFederatedCluster {
-            cluster_id: peer_cluster.to_string(),
-            identity_fingerprint: fingerprint,
-            status: crate::federation::FederatedClusterStatus::Healthy,
-            last_seen_at_ms: now,
-            request_id: format!("peer-heartbeat:{peer_cluster}:{}", now / 15_000),
-            actor: "authenticated-peer".into(),
-        })
-        .await
-        .map_err(raft_status)?;
-    }
+    // Authentication and read RPCs remain side-effect free. Peer health is
+    // maintained by the federation reconciler, which owns leader-only Raft
+    // heartbeat commits; doing that opportunistically here races leader changes
+    // and can turn an otherwise valid follower-served read into Unavailable.
     Ok(Some(peer_cluster.to_string()))
 }
 
