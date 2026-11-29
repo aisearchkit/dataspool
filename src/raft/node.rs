@@ -476,28 +476,42 @@ impl RaftNode {
 
     /// Force a state-machine snapshot and purge the covered log prefix.
     pub async fn trigger_snapshot_and_purge(&self) -> Result<()> {
-        let previous_snapshot = self.raft.metrics().borrow().snapshot;
-        self.raft
-            .trigger()
-            .snapshot()
-            .await
-            .map_err(|e| DatspoolError::Raft(crate::error::RaftError::Storage(e.to_string())))?;
-        let snapshot_index = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if let Some(snapshot) = self.raft.metrics().borrow().snapshot
-                    && Some(snapshot) != previous_snapshot
-                {
-                    return snapshot.index;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
-            DatspoolError::Raft(crate::error::RaftError::Storage(
-                "Timed out waiting for Raft snapshot creation".into(),
-            ))
-        })?;
+        let target_index = self
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map_or(0, |log_id| log_id.index);
+        let existing_snapshot = self.raft.metrics().borrow().snapshot;
+        let snapshot_index =
+            if existing_snapshot.is_some_and(|snapshot| snapshot.index >= target_index) {
+                // A snapshot that already covers every applied entry is sufficient;
+                // requiring a new snapshot here can time out when the state machine
+                // has not advanced since the previous snapshot.
+                existing_snapshot
+                    .expect("snapshot coverage was checked above")
+                    .index
+            } else {
+                self.raft.trigger().snapshot().await.map_err(|e| {
+                    DatspoolError::Raft(crate::error::RaftError::Storage(e.to_string()))
+                })?;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if let Some(snapshot) = self.raft.metrics().borrow().snapshot
+                            && snapshot.index >= target_index
+                        {
+                            return snapshot.index;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    DatspoolError::Raft(crate::error::RaftError::Storage(
+                        "Timed out waiting for a Raft snapshot covering the applied log".into(),
+                    ))
+                })?
+            };
         self.raft
             .trigger()
             .purge_log(snapshot_index)
