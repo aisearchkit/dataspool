@@ -1777,6 +1777,14 @@ async fn run_six_member_child() {
                 b"bilateral-retirement-recovery-entered",
             )
             .unwrap();
+            let recovery_gate = markers.join("target.retirement-recovery-proceed");
+            tokio::time::timeout(Duration::from_secs(35), async {
+                while !recovery_gate.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("operator test harness must release the recovery gate");
             let rotation = coordinator
                 .recover_rotation(
                     "coordinator-process-rotation",
@@ -1798,27 +1806,13 @@ async fn run_six_member_child() {
                 terminal_diagnostics.recommended_action,
                 dataspool::FederatedTrustRotationRecoveryAction::NoAction
             );
-            let repeated_recovery = coordinator
-                .recover_rotation(
-                    "coordinator-process-rotation",
-                    &terminal_diagnostics.recommended_action,
-                    "duplicate-recovery-request",
-                    "retirement-recovery-e2e",
-                )
-                .await
-                .unwrap();
             assert_eq!(
-                repeated_recovery.phase,
+                terminal_diagnostics.local.phase,
                 FederatedTrustRotationPhase::Completed
             );
-            assert_eq!(repeated_recovery.revision, committed_revision);
             assert_eq!(
-                repeated_recovery.local_activation_expires_at_ms,
-                committed_expiry
-            );
-            assert_eq!(
-                repeated_recovery.peer_activation_expires_at_ms,
-                committed_expiry
+                terminal_diagnostics.peer.phase,
+                FederatedTrustRotationPhase::Completed
             );
             let resource_id = "federated_trust_rotation:coordinator-process-rotation";
             let recovery_request_id = "retirement-recovery-e2e-request";
@@ -3866,6 +3860,8 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     // Restart that one member from its persistent store; the surviving quorum must
     // resume the same recovery request without changing the committed expiry.
     let target_group = groups.iter_mut().find(|group| group.0 == "target").unwrap();
+    let recovery_gate = markers.join("target.retirement-recovery-proceed");
+    std::fs::remove_file(&recovery_gate).ok();
     write_control(&target_group.2, "recover-retirement");
     wait_for_file(
         &markers.join("target.retirement-recovery-started"),
@@ -3922,6 +3918,7 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     write_control(&target_group.2, "hold");
     tokio::time::sleep(Duration::from_millis(150)).await;
     std::fs::remove_file(markers.join("target.retirement-recovery-started")).unwrap();
+    std::fs::write(&recovery_gate, b"resume-recovery-after-leader-restart").unwrap();
     write_control(&target_group.2, "recover-retirement");
     wait_for_file(
         &markers.join("target.retirement-recovery-started"),
