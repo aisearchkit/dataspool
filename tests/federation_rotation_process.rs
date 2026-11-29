@@ -27,6 +27,8 @@ const OLD_FINGERPRINT: &str = "bb449e4e87f0e0fbf9f14d08981ca9002cca4255d3a497d5a
 const NEW_FINGERPRINT: &str = "2a4be85981a297ad770d988445905efea9af66b726b8e5a42c4de8618e7bd06b";
 const ASYMMETRIC_OLD_FINGERPRINT: &str =
     "88e8f585081ffc39c65db45d4c7d16c119f7b2e7fcc6053acddba9843a2b32f1";
+const ASYMMETRIC_SOURCE_CA_FINGERPRINT: &str =
+    "b677d0d9e58c62a5ff88b9ec987b203270a887028795e9e2ea43fcc4ced6a836";
 const OLD_FINGERPRINT_CA: &str = "3b97b354a97ed41e7b6cbfc79dc0f76bf105128e32e42e72adbbaaa50e67d365";
 const NEW_CA_FINGERPRINT: &str = "cc000414290fd64c9bc3cb369ed3047fd41a52d7ae89a6049bbbed6c38274f4b";
 const ROTATION_CA: &[u8] = include_bytes!("fixtures/federation-rotation/ca.pem");
@@ -638,11 +640,14 @@ fn coordinator_raft_child_process(
     peer_grpc_addr: &str,
     cert_dir: &Path,
     peer_ca: PathBuf,
+    seed_candidate_ca: Option<PathBuf>,
     ack_marker: &Path,
     ack_gate: &Path,
     drop_after: Option<usize>,
 ) -> Child {
-    ProcessCommand::new(std::env::current_exe().expect("integration test executable"))
+    let mut command =
+        ProcessCommand::new(std::env::current_exe().expect("integration test executable"));
+    command
         .args([
             "--exact",
             "federated_trust_rotation_coordinator_process_recovers_after_local_and_remote_activate_ack_loss",
@@ -661,14 +666,21 @@ fn coordinator_raft_child_process(
         .env("DATASPOOL_TRUST_HA_CERT_DIR", cert_dir)
         .env("DATASPOOL_TRUST_HA_PEER_SERVER_CA", &peer_ca)
         .env("DATASPOOL_TRUST_HA_INBOUND_CLIENT_CA", &peer_ca)
-        .env("DATASPOOL_TRUST_HA_SEED_ASYMMETRIC_LEAF_IDENTITIES", "1")
         .env("DATASPOOL_TRUST_HA_ACK_MARKER", ack_marker)
         .env("DATASPOOL_TRUST_HA_ACK_GATE", ack_gate)
         .env(
             "DATASPOOL_TRUST_HA_ACK_DROP_AFTER",
             drop_after.map(|value| value.to_string()).unwrap_or_default(),
         )
-        .env("DATASPOOL_TRUST_HA_COORDINATOR_MODE", "1")
+        .env("DATASPOOL_TRUST_HA_COORDINATOR_MODE", "1");
+    if let Some(candidate_ca) = seed_candidate_ca {
+        command
+            .env("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA", &peer_ca)
+            .env("DATASPOOL_TRUST_HA_SEED_LOCAL_CANDIDATE_CA", &candidate_ca)
+            .env("DATASPOOL_TRUST_HA_SEED_PEER_CANDIDATE_CA", &candidate_ca)
+            .env("DATASPOOL_TRUST_HA_SEED_ASYMMETRIC_LEAF_IDENTITIES", "1");
+    }
+    command
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
@@ -1210,6 +1222,22 @@ async fn crash_api_after_recovery_handler(
 async fn run_six_member_child() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cluster = std::env::var("DATASPOOL_TRUST_HA_CLUSTER").unwrap();
+    let asymmetric_coordinator =
+        std::env::var_os("DATASPOOL_TRUST_HA_SEED_ASYMMETRIC_LEAF_IDENTITIES").is_some();
+    let expected_candidate_ca_fingerprint = if asymmetric_coordinator {
+        OLD_FINGERPRINT_CA
+    } else {
+        NEW_CA_FINGERPRINT
+    };
+    let expected_previous_ca_fingerprint = if asymmetric_coordinator {
+        if cluster == "source" {
+            NEW_CA_FINGERPRINT
+        } else {
+            ASYMMETRIC_SOURCE_CA_FINGERPRINT
+        }
+    } else {
+        OLD_FINGERPRINT_CA
+    };
     let member: usize = std::env::var("DATASPOOL_TRUST_HA_MEMBER")
         .unwrap()
         .parse()
@@ -1406,7 +1434,8 @@ async fn run_six_member_child() {
             .join(format!("{cluster}.member-{member}-{process_id}.candidate"))
             .exists()
             && let Some(state) = store.get_federated_cluster(peer_id).await.unwrap()
-            && state.pending_trust_bundle_fingerprint.as_deref() == Some(NEW_CA_FINGERPRINT)
+            && state.pending_trust_bundle_fingerprint.as_deref()
+                == Some(expected_candidate_ca_fingerprint)
         {
             std::fs::write(
                 markers.join(format!("{cluster}.member-{member}-{process_id}.candidate")),
@@ -1428,8 +1457,8 @@ async fn run_six_member_child() {
                             rotation.phase == FederatedTrustRotationPhase::Activating
                                 && rotation.local_activation_expires_at_ms == Some(expected_expiry)
                                 && rotation.peer_activation_expires_at_ms.is_none()
-                                && peer.trust_bundle_fingerprint.as_deref() == Some(NEW_CA_FINGERPRINT)
-                                && peer.previous_trust_bundle_fingerprint.as_deref() == Some(OLD_FINGERPRINT_CA)
+                                && peer.trust_bundle_fingerprint.as_deref() == Some(expected_candidate_ca_fingerprint)
+                                && peer.previous_trust_bundle_fingerprint.as_deref() == Some(expected_previous_ca_fingerprint)
                                 && peer.pending_trust_bundle_pem.is_none()
                                 && peer.previous_trust_bundle_expires_at_ms == Some(expected_expiry)
                         }
@@ -1437,8 +1466,8 @@ async fn run_six_member_child() {
                             rotation.phase == FederatedTrustRotationPhase::Overlap
                                 && rotation.local_activation_expires_at_ms == Some(expected_expiry)
                                 && rotation.peer_activation_expires_at_ms == Some(expected_expiry)
-                                && peer.trust_bundle_fingerprint.as_deref() == Some(NEW_CA_FINGERPRINT)
-                                && peer.previous_trust_bundle_fingerprint.as_deref() == Some(OLD_FINGERPRINT_CA)
+                                && peer.trust_bundle_fingerprint.as_deref() == Some(expected_candidate_ca_fingerprint)
+                                && peer.previous_trust_bundle_fingerprint.as_deref() == Some(expected_previous_ca_fingerprint)
                                 && peer.pending_trust_bundle_pem.is_none()
                                 && peer.previous_trust_bundle_expires_at_ms == Some(expected_expiry)
                         }
@@ -1480,11 +1509,11 @@ async fn run_six_member_child() {
             assert!(rotation.peer_activation_expires_at_ms.is_none());
             assert_eq!(
                 peer.trust_bundle_fingerprint.as_deref(),
-                Some(OLD_FINGERPRINT_CA)
+                Some(expected_previous_ca_fingerprint)
             );
             assert_eq!(
                 peer.pending_trust_bundle_fingerprint.as_deref(),
-                Some(NEW_CA_FINGERPRINT)
+                Some(expected_candidate_ca_fingerprint)
             );
             assert!(peer.previous_trust_bundle_fingerprint.is_none());
             assert!(peer.previous_trust_bundle_expires_at_ms.is_none());
@@ -1504,7 +1533,7 @@ async fn run_six_member_child() {
                     let peer = store.get_federated_cluster(peer_id).await.unwrap();
                     let rotation = store.get_federated_trust_rotation("coordinator-process-rotation").await.unwrap();
                     if let (Some(peer), Some(rotation)) = (peer, rotation)
-                        && peer.trust_bundle_fingerprint.as_deref() == Some(NEW_CA_FINGERPRINT)
+                        && peer.trust_bundle_fingerprint.as_deref() == Some(expected_candidate_ca_fingerprint)
                         && peer.previous_trust_bundle_expires_at_ms == Some(expected_expiry)
                         && peer.pending_trust_bundle_pem.is_none()
                         && rotation.phase == FederatedTrustRotationPhase::Overlap
@@ -1532,7 +1561,8 @@ async fn run_six_member_child() {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     if let Some(state) = store.get_federated_cluster(peer_id).await.unwrap()
-                        && state.trust_bundle_fingerprint.as_deref() == Some(NEW_CA_FINGERPRINT)
+                        && state.trust_bundle_fingerprint.as_deref()
+                            == Some(expected_candidate_ca_fingerprint)
                         && state.previous_trust_bundle_expires_at_ms == Some(expected_expiry)
                         && state.pending_trust_bundle_pem.is_none()
                     {
@@ -1652,8 +1682,8 @@ async fn run_six_member_child() {
                         == metrics.last_applied.map(|log| log.index);
                     drop(metrics);
                     if let (Some(peer), Some(rotation)) = (peer, rotation)
-                        && peer.trust_bundle_fingerprint.as_deref() == Some(NEW_CA_FINGERPRINT)
-                        && peer.previous_trust_bundle_fingerprint.as_deref() == Some(OLD_FINGERPRINT_CA)
+                        && peer.trust_bundle_fingerprint.as_deref() == Some(expected_candidate_ca_fingerprint)
+                        && peer.previous_trust_bundle_fingerprint.as_deref() == Some(expected_previous_ca_fingerprint)
                         && peer.previous_trust_bundle_expires_at_ms == Some(expected_expiry)
                         && peer.pending_trust_bundle_pem.is_none()
                         && rotation.phase == FederatedTrustRotationPhase::Overlap
@@ -2147,6 +2177,8 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
     std::fs::create_dir_all(&markers).unwrap();
     std::fs::create_dir_all(&source_cert_dir).unwrap();
     std::fs::create_dir_all(&target_cert_dir).unwrap();
+    let rotation_candidate_ca = root.path().join("rotation-candidate-ca.pem");
+    std::fs::write(&rotation_candidate_ca, ROTATION_CA).unwrap();
     for (dir, files) in [
         (
             &source_cert_dir,
@@ -2218,6 +2250,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 } else {
                     source_cert_dir.join("ca.pem")
                 },
+                Some(rotation_candidate_ca.clone()),
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2512,6 +2545,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 } else {
                     source_cert_dir.join("ca.pem")
                 },
+                Some(rotation_candidate_ca.clone()),
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2748,6 +2782,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
                 } else {
                     source_cert_dir.join("ca.pem")
                 },
+                Some(rotation_candidate_ca.clone()),
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
@@ -2838,6 +2873,7 @@ async fn federated_trust_rotation_coordinator_process_recovers_after_local_and_r
             } else {
                 source_cert_dir.join("ca.pem")
             },
+            Some(rotation_candidate_ca.clone()),
             if cluster == "source" {
                 &source_ack_marker
             } else {
@@ -2934,6 +2970,7 @@ async fn coordinator_rejects_activation_when_only_one_raft_cluster_committed_bar
                 },
                 &cert_dir,
                 cert_dir.join("ca.pem"),
+                None,
                 if cluster == "source" {
                     &source_ack_marker
                 } else {
