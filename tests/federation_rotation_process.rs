@@ -2141,7 +2141,9 @@ async fn run_six_member_child() {
             );
             assert_eq!(
                 diagnostics.peer_reachability,
-                dataspool::federation::trust_rotation::FederatedTrustRotationReachability::Available
+                dataspool::federation::trust_rotation::FederatedTrustRotationReachability::Available,
+                "peer diagnostic transport failure: {:?}",
+                diagnostics.peer_error
             );
             assert_eq!(
                 diagnostics.peer_quorum,
@@ -3844,6 +3846,34 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         );
     }
 
+    // First isolate only Target's Raft group. Source remains quorum-capable and
+    // must distinguish a reachable peer gRPC endpoint from a peer group that
+    // cannot confirm a quorum-backed state read.
+    let target_index = groups.iter().position(|group| group.0 == "target").unwrap();
+    let source_index = groups.iter().position(|group| group.0 == "source").unwrap();
+    write_control(&groups[target_index].2, "partition-all");
+    for member in 0..3 {
+        wait_for_file(
+            &markers.join(format!("target.partitioned-{member}")),
+            &mut groups[target_index].3,
+        )
+        .await;
+    }
+    write_control(&groups[source_index].2, "probe-peer-quorum");
+    wait_for_file(
+        &markers.join("source.peer-quorum-unavailable-diagnosed"),
+        &mut groups[source_index].3,
+    )
+    .await;
+    write_control(&groups[target_index].2, "heal-all");
+    for member in 0..3 {
+        wait_for_file(
+            &markers.join(format!("target.partition-healed-{member}")),
+            &mut groups[target_index].3,
+        )
+        .await;
+    }
+
     // The old leaf identity must stop authenticating at its own grace deadline,
     // while the previous CA is still trusted for the remainder of the CA overlap.
     let identity_remaining = identity_expiry - chrono::Utc::now().timestamp_millis();
@@ -4029,34 +4059,6 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     for (_, _, control, _) in &mut groups {
         write_control(control, "hold");
     }
-    // First isolate only Target's Raft group. Source remains quorum-capable and
-    // must distinguish a reachable peer gRPC endpoint from a peer group that
-    // cannot confirm a quorum-backed state read.
-    let target_index = groups.iter().position(|group| group.0 == "target").unwrap();
-    let source_index = groups.iter().position(|group| group.0 == "source").unwrap();
-    write_control(&groups[target_index].2, "partition-all");
-    for member in 0..3 {
-        wait_for_file(
-            &markers.join(format!("target.partitioned-{member}")),
-            &mut groups[target_index].3,
-        )
-        .await;
-    }
-    write_control(&groups[source_index].2, "probe-peer-quorum");
-    wait_for_file(
-        &markers.join("source.peer-quorum-unavailable-diagnosed"),
-        &mut groups[source_index].3,
-    )
-    .await;
-    write_control(&groups[target_index].2, "heal-all");
-    for member in 0..3 {
-        wait_for_file(
-            &markers.join(format!("target.partition-healed-{member}")),
-            &mut groups[target_index].3,
-        )
-        .await;
-    }
-
     // Now partition both groups. Clear the first Target-only partition markers
     // so the following waits prove that every member applied the second command.
     for (cluster, _, _, _) in &mut groups {
