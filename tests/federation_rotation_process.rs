@@ -1777,14 +1777,14 @@ async fn run_six_member_child() {
                 b"bilateral-retirement-recovery-entered",
             )
             .unwrap();
-            let recovery_gate = markers.join("target.retirement-recovery-proceed");
+            let recovery_gate = markers.join("source.retirement-recovery-proceed");
             tokio::time::timeout(Duration::from_secs(35), async {
                 while !recovery_gate.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
-            .expect("operator test harness must release the recovery gate");
+            .expect("operator test harness must release the Source recovery gate");
             let rotation = coordinator
                 .recover_rotation(
                     "coordinator-process-rotation",
@@ -3855,79 +3855,75 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         write_control(&group.2, "hold");
     }
 
-    // Enter recovery on Target, then terminate its actual leader after bilateral
-    // diagnostics have selected RetireBoth but before the recovery transition commits.
-    // Restart that one member from its persistent store; the surviving quorum must
-    // resume the same recovery request without changing the committed expiry.
-    let target_group = groups.iter_mut().find(|group| group.0 == "target").unwrap();
-    let recovery_gate = markers.join("target.retirement-recovery-proceed");
+    // Start Source-side recovery and pause it after bilateral diagnostics. While
+    // that recovery operation is in flight, terminate only Target's current leader,
+    // wait for Target quorum failover, and restart the killed member from its store.
+    let source_index = groups.iter().position(|group| group.0 == "source").unwrap();
+    let target_index = groups.iter().position(|group| group.0 == "target").unwrap();
+    let source_control = groups[source_index].2.clone();
+    let recovery_gate = markers.join("source.retirement-recovery-proceed");
     std::fs::remove_file(&recovery_gate).ok();
-    write_control(&target_group.2, "recover-retirement");
+    write_control(&source_control, "recover-retirement");
     wait_for_file(
-        &markers.join("target.retirement-recovery-started"),
-        &mut target_group.3,
+        &markers.join("source.retirement-recovery-started"),
+        &mut groups[source_index].3,
     )
     .await;
-    let recovery_leader = read_marker_index(&markers.join("target.leader")).unwrap();
-    assert_sigkill(
-        &mut target_group.3[recovery_leader],
-        "terminate Target leader after Retiring recovery diagnostics",
-    );
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if read_marker_index(&markers.join("target.leader")).is_some_and(|leader| {
-                leader != recovery_leader && target_group.3[leader].try_wait().unwrap().is_none()
-            }) {
-                break;
+    {
+        let target_group = &mut groups[target_index];
+        let recovery_target_leader = read_marker_index(&markers.join("target.leader")).unwrap();
+        assert_sigkill(
+            &mut target_group.3[recovery_target_leader],
+            "terminate Target leader while Source is executing Retiring recovery",
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if read_marker_index(&markers.join("target.leader")).is_some_and(|leader| {
+                    leader != recovery_target_leader
+                        && target_group.3[leader].try_wait().unwrap().is_none()
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .expect("Target quorum must elect a replacement during Retiring recovery");
-    let target_root = root
-        .path()
-        .join("target")
-        .join(format!("member-{recovery_leader}"));
-    target_group.3[recovery_leader] = coordinator_raft_child_process(
-        "target",
-        recovery_leader,
-        &target_root,
-        &target_group.1.join(";"),
-        &ready,
-        &target_group.2,
-        &markers,
-        &target_grpc_backends[recovery_leader],
-        &source_grpc,
-        &target_cert_dir,
-        source_cert_dir.join("ca.pem"),
-        Some(candidate_ca.clone()),
-        true,
-        &target_ack_marker,
-        &target_ack_gate,
-        Some(999),
-    );
-    let target_pid = target_group.3[recovery_leader].id();
+        })
+        .await
+        .expect("Target quorum must elect a replacement during Source recovery");
+        let target_root = root
+            .path()
+            .join("target")
+            .join(format!("member-{recovery_target_leader}"));
+        target_group.3[recovery_target_leader] = coordinator_raft_child_process(
+            "target",
+            recovery_target_leader,
+            &target_root,
+            &target_group.1.join(";"),
+            &ready,
+            &target_group.2,
+            &markers,
+            &target_grpc_backends[recovery_target_leader],
+            &source_grpc,
+            &target_cert_dir,
+            source_cert_dir.join("ca.pem"),
+            Some(candidate_ca.clone()),
+            true,
+            &target_ack_marker,
+            &target_ack_gate,
+            Some(999),
+        );
+        let target_pid = target_group.3[recovery_target_leader].id();
+        wait_for_file(
+            &ready.join(format!(
+                "target-{recovery_target_leader}-{target_pid}.ready"
+            )),
+            &mut target_group.3,
+        )
+        .await;
+    }
+    std::fs::write(&recovery_gate, b"resume-after-target-leader-restart").unwrap();
     wait_for_file(
-        &ready.join(format!("target-{recovery_leader}-{target_pid}.ready")),
-        &mut target_group.3,
-    )
-    .await;
-    // Advance the shared control cursor on every surviving process before retrying;
-    // this ensures the replacement leader re-enters the same recovery operation.
-    write_control(&target_group.2, "hold");
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    std::fs::remove_file(markers.join("target.retirement-recovery-started")).unwrap();
-    std::fs::write(&recovery_gate, b"resume-recovery-after-leader-restart").unwrap();
-    write_control(&target_group.2, "recover-retirement");
-    wait_for_file(
-        &markers.join("target.retirement-recovery-started"),
-        &mut target_group.3,
-    )
-    .await;
-    wait_for_file(
-        &markers.join("target.retirement-recovered"),
-        &mut target_group.3,
+        &markers.join("source.retirement-recovered"),
+        &mut groups[source_index].3,
     )
     .await;
 
