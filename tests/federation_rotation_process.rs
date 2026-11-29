@@ -683,7 +683,8 @@ fn coordinator_raft_child_process(
         if switchable_leaf_identities {
             command
                 .env("DATASPOOL_TRUST_HA_SEED_SWITCHABLE_LEAF_IDENTITIES", "1")
-                .env("DATASPOOL_TRUST_HA_OVERLAP_MS", "120000");
+                .env("DATASPOOL_TRUST_HA_OVERLAP_MS", "120000")
+                .env("DATASPOOL_TRUST_HA_GRPC_SERVER_ALL_MEMBERS", "1");
         }
     }
     command
@@ -945,6 +946,32 @@ fn coordinator_process_child(
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn independent coordinator OS process")
+}
+
+async fn start_grpc_leader_proxy(
+    listen_addr: String,
+    leader_file: PathBuf,
+    backend_addrs: Vec<String>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind(&listen_addr)
+        .await
+        .expect("bind federation gRPC leader proxy");
+    tokio::spawn(async move {
+        loop {
+            let (mut downstream, _) = listener.accept().await.expect("accept gRPC proxy client");
+            let leader_file = leader_file.clone();
+            let backend_addrs = backend_addrs.clone();
+            tokio::spawn(async move {
+                let leader = read_marker_index(&leader_file).unwrap_or(0);
+                let Some(backend) = backend_addrs.get(leader) else {
+                    return;
+                };
+                if let Ok(mut upstream) = tokio::net::TcpStream::connect(backend).await {
+                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                }
+            });
+        }
+    })
 }
 
 fn write_control(path: &Path, value: &str) {
@@ -1335,9 +1362,9 @@ async fn run_six_member_child() {
     node.wait_for_leader(Duration::from_secs(25))
         .await
         .expect("elect multi-member Raft leader");
-    if member == 0
-        && let Ok(grpc_addr) = std::env::var("DATASPOOL_TRUST_HA_GRPC_ADDR")
-    {
+    let serve_grpc =
+        member == 0 || std::env::var_os("DATASPOOL_TRUST_HA_GRPC_SERVER_ALL_MEMBERS").is_some();
+    if serve_grpc && let Ok(grpc_addr) = std::env::var("DATASPOOL_TRUST_HA_GRPC_ADDR") {
         let cert_dir = PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_CERT_DIR").unwrap());
         let server_cert = cert_dir.join("server.pem");
         let server_key = cert_dir.join("server.key.pem");
@@ -3219,6 +3246,20 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
 
     let source_grpc = reserve_local_addr();
     let target_grpc = reserve_local_addr();
+    let source_grpc_backends = (0..3).map(|_| reserve_local_addr()).collect::<Vec<_>>();
+    let target_grpc_backends = (0..3).map(|_| reserve_local_addr()).collect::<Vec<_>>();
+    let source_proxy = start_grpc_leader_proxy(
+        source_grpc.clone(),
+        markers.join("source.leader"),
+        source_grpc_backends.clone(),
+    )
+    .await;
+    let target_proxy = start_grpc_leader_proxy(
+        target_grpc.clone(),
+        markers.join("target.leader"),
+        target_grpc_backends.clone(),
+    )
+    .await;
     let source_ack_marker = root.path().join("source-ack.marker");
     let source_ack_gate = root.path().join("source-ack.gate");
     let target_ack_marker = root.path().join("target-ack.marker");
@@ -3245,9 +3286,9 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
                 &control,
                 &markers,
                 if cluster == "source" {
-                    &source_grpc
+                    &source_grpc_backends[member]
                 } else {
-                    &target_grpc
+                    &target_grpc_backends[member]
                 },
                 if cluster == "source" {
                     &target_grpc
@@ -3353,7 +3394,7 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         &ready,
         &source_group.2,
         &markers,
-        &source_grpc,
+        &source_grpc_backends[killed_leader],
         &target_grpc,
         &source_cert_dir,
         target_cert_dir.join("ca.pem"),
@@ -3420,78 +3461,84 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         }
     }
 
-    // Restart member 0 on both sides to reload the new TLS leaf and dual-root
-    // trust bundle. The Raft data directories are unchanged.
+    // Roll every Raft member to reload the new TLS leaf and dual-root trust
+    // bundle. Per-member gRPC listeners sit behind a TLS pass-through proxy,
+    // which always routes new connections to the current Raft leader.
     for (cluster, addresses, control, children) in &mut groups {
-        let old_leader = read_marker_index(&markers.join(format!("{cluster}.leader")));
-        assert_sigkill(
-            &mut children[0],
-            "restart gRPC listener with rotated TLS identity",
-        );
-        if old_leader == Some(0) {
-            tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    if read_marker_index(&markers.join(format!("{cluster}.leader")))
-                        .is_some_and(|leader| leader != 0)
-                    {
-                        break;
+        for member in 0..3 {
+            let old_leader = read_marker_index(&markers.join(format!("{cluster}.leader")));
+            assert_sigkill(
+                &mut children[member],
+                "reload rotated TLS identity on Raft member",
+            );
+            if old_leader == Some(member) {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        if read_marker_index(&markers.join(format!("{cluster}.leader")))
+                            .is_some_and(|leader| leader != member)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                }
-            })
-            .await
-            .expect("Raft quorum must elect a leader while TLS listener member restarts");
+                })
+                .await
+                .expect("Raft quorum must elect a leader during rolling TLS reload");
+            }
+            let member_root = root
+                .path()
+                .join(cluster.as_str())
+                .join(format!("member-{member}"));
+            let address_list = addresses.join(";");
+            let (grpc_addr, peer_grpc_addr, cert_dir, peer_ca, ack_marker, ack_gate) =
+                if cluster == "source" {
+                    (
+                        &source_grpc_backends[member],
+                        &target_grpc,
+                        &source_cert_dir,
+                        target_cert_dir.join("ca.pem"),
+                        &source_ack_marker,
+                        &source_ack_gate,
+                    )
+                } else {
+                    (
+                        &target_grpc_backends[member],
+                        &source_grpc,
+                        &target_cert_dir,
+                        source_cert_dir.join("ca.pem"),
+                        &target_ack_marker,
+                        &target_ack_gate,
+                    )
+                };
+            children[member] = coordinator_raft_child_process(
+                cluster,
+                member,
+                &member_root,
+                &address_list,
+                &ready,
+                control,
+                &markers,
+                grpc_addr,
+                peer_grpc_addr,
+                cert_dir,
+                peer_ca,
+                Some(candidate_ca.clone()),
+                true,
+                ack_marker,
+                ack_gate,
+                Some(999),
+            );
+            let pid = children[member].id();
+            wait_for_file(
+                &ready.join(format!("{cluster}-{member}-{pid}.ready")),
+                children,
+            )
+            .await;
         }
-        let member_root = root.path().join(cluster.as_str()).join("member-0");
-        let address_list = addresses.join(";");
-        children[0] = coordinator_raft_child_process(
-            cluster,
-            0,
-            &member_root,
-            &address_list,
-            &ready,
-            control,
-            &markers,
-            if cluster == "source" {
-                &source_grpc
-            } else {
-                &target_grpc
-            },
-            if cluster == "source" {
-                &target_grpc
-            } else {
-                &source_grpc
-            },
-            if cluster == "source" {
-                &source_cert_dir
-            } else {
-                &target_cert_dir
-            },
-            if cluster == "source" {
-                target_cert_dir.join("ca.pem")
-            } else {
-                source_cert_dir.join("ca.pem")
-            },
-            Some(candidate_ca.clone()),
-            true,
-            if cluster == "source" {
-                &source_ack_marker
-            } else {
-                &target_ack_marker
-            },
-            if cluster == "source" {
-                &source_ack_gate
-            } else {
-                &target_ack_gate
-            },
-            Some(999),
-        );
-        let pid = children[0].id();
-        wait_for_file(&ready.join(format!("{cluster}-0-{pid}.ready")), children).await;
     }
 
     // Both old and new leaf identities must authenticate while the dual-root
-    // overlap is active; all RPCs traverse real mTLS gRPC listeners.
+    // overlap is active; TLS is passed through to the current Raft leader.
     for (endpoint, endpoint_ca, old_cert, old_key, peer_dir) in [
         (
             source_grpc.as_str(),
@@ -3580,7 +3627,7 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         &ready,
         &source_group.2,
         &markers,
-        &source_grpc,
+        &source_grpc_backends[retiring_leader],
         &target_grpc,
         &source_cert_dir,
         target_cert_dir.join("ca.pem"),
@@ -3628,56 +3675,76 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         std::fs::write(dir.join("ca.pem"), ROTATION_CA).unwrap();
     }
     for (cluster, addresses, control, children) in &mut groups {
-        assert_sigkill(
-            &mut children[0],
-            "reload candidate-only CA trust after retirement",
-        );
-        let member_root = root.path().join(cluster.as_str()).join("member-0");
-        let address_list = addresses.join(";");
-        children[0] = coordinator_raft_child_process(
-            cluster,
-            0,
-            &member_root,
-            &address_list,
-            &ready,
-            control,
-            &markers,
-            if cluster == "source" {
-                &source_grpc
-            } else {
-                &target_grpc
-            },
-            if cluster == "source" {
-                &target_grpc
-            } else {
-                &source_grpc
-            },
-            if cluster == "source" {
-                &source_cert_dir
-            } else {
-                &target_cert_dir
-            },
-            if cluster == "source" {
-                target_cert_dir.join("ca.pem")
-            } else {
-                source_cert_dir.join("ca.pem")
-            },
-            Some(candidate_ca.clone()),
-            true,
-            if cluster == "source" {
-                &source_ack_marker
-            } else {
-                &target_ack_marker
-            },
-            if cluster == "source" {
-                &source_ack_gate
-            } else {
-                &target_ack_gate
-            },
-            Some(999),
-        );
-        let pid = children[0].id();
-        wait_for_file(&ready.join(format!("{cluster}-0-{pid}.ready")), children).await;
+        for member in 0..3 {
+            let old_leader = read_marker_index(&markers.join(format!("{cluster}.leader")));
+            assert_sigkill(
+                &mut children[member],
+                "reload candidate-only CA trust after retirement",
+            );
+            if old_leader == Some(member) {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        if read_marker_index(&markers.join(format!("{cluster}.leader")))
+                            .is_some_and(|leader| leader != member)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                })
+                .await
+                .expect("Raft quorum must elect a leader during candidate-only trust reload");
+            }
+            let member_root = root
+                .path()
+                .join(cluster.as_str())
+                .join(format!("member-{member}"));
+            let address_list = addresses.join(";");
+            let (grpc_addr, peer_grpc_addr, cert_dir, peer_ca, ack_marker, ack_gate) =
+                if cluster == "source" {
+                    (
+                        &source_grpc_backends[member],
+                        &target_grpc,
+                        &source_cert_dir,
+                        target_cert_dir.join("ca.pem"),
+                        &source_ack_marker,
+                        &source_ack_gate,
+                    )
+                } else {
+                    (
+                        &target_grpc_backends[member],
+                        &source_grpc,
+                        &target_cert_dir,
+                        source_cert_dir.join("ca.pem"),
+                        &target_ack_marker,
+                        &target_ack_gate,
+                    )
+                };
+            children[member] = coordinator_raft_child_process(
+                cluster,
+                member,
+                &member_root,
+                &address_list,
+                &ready,
+                control,
+                &markers,
+                grpc_addr,
+                peer_grpc_addr,
+                cert_dir,
+                peer_ca,
+                Some(candidate_ca.clone()),
+                true,
+                ack_marker,
+                ack_gate,
+                Some(999),
+            );
+            let pid = children[member].id();
+            wait_for_file(
+                &ready.join(format!("{cluster}-{member}-{pid}.ready")),
+                children,
+            )
+            .await;
+        }
     }
 
     for (endpoint, endpoint_ca, new_client_dir, old_cert, old_key) in [
@@ -3723,6 +3790,8 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
             assert_sigkill(child, "cleanup post-Activate retirement process E2E");
         }
     }
+    source_proxy.abort();
+    target_proxy.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
