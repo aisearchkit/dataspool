@@ -661,6 +661,7 @@ fn coordinator_raft_child_process(
         .env("DATASPOOL_TRUST_HA_CERT_DIR", cert_dir)
         .env("DATASPOOL_TRUST_HA_PEER_SERVER_CA", &peer_ca)
         .env("DATASPOOL_TRUST_HA_INBOUND_CLIENT_CA", &peer_ca)
+        .env("DATASPOOL_TRUST_HA_SEED_ASYMMETRIC_LEAF_IDENTITIES", "1")
         .env("DATASPOOL_TRUST_HA_ACK_MARKER", ack_marker)
         .env("DATASPOOL_TRUST_HA_ACK_GATE", ack_gate)
         .env(
@@ -1004,7 +1005,9 @@ async fn seed_coordinator_rotation(
     let local_staged_fingerprint = peer_candidate_fingerprint.clone();
     let peer_staged_fingerprint = local_candidate_fingerprint.clone();
     let (local_leaf_candidate, peer_leaf_current, peer_leaf_candidate) =
-        if std::env::var_os("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA").is_some() {
+        if std::env::var_os("DATASPOOL_TRUST_HA_SEED_CURRENT_PEER_CA").is_some()
+            || std::env::var_os("DATASPOOL_TRUST_HA_SEED_ASYMMETRIC_LEAF_IDENTITIES").is_some()
+        {
             if cluster_id == "source" {
                 (NEW_FINGERPRINT, NEW_FINGERPRINT, ASYMMETRIC_OLD_FINGERPRINT)
             } else {
