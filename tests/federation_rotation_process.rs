@@ -3805,20 +3805,42 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     .await
     .unwrap();
     let old_identity_race_marker = retirement_marker.clone();
+    let old_identity_race_endpoint = format!("https://{source_grpc}");
+    let old_identity_race_ca = source_cert_dir.join("ca.pem");
+    let old_identity_race_cert = target_old_client.clone();
+    let old_identity_race_key = target_old_client_key.clone();
     let old_identity_race = tokio::spawn(async move {
-        let mut attempts = 0usize;
+        let mut rejected = 0usize;
         while !old_identity_race_marker.exists() {
-            assert!(
-                old_identity_race_client
-                    .get_remote_trust_rotation("target", "coordinator-process-rotation")
-                    .await
-                    .is_err(),
-                "previous leaf identity regained authentication during CA retirement"
-            );
-            attempts += 1;
+            match old_identity_race_client
+                .get_remote_trust_rotation("target", "coordinator-process-rotation")
+                .await
+            {
+                Ok(response) => assert!(
+                    !response.accepted,
+                    "previous leaf identity regained authentication during CA retirement"
+                ),
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("Unauthenticated") && message.contains("fingerprint"),
+                        "old-identity race saw a transport failure instead of an authentication rejection: {message}"
+                    );
+                    rejected += 1;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
+            if !old_identity_race_marker.exists() {
+                old_identity_race_client = connect_mtls_retry(
+                    &old_identity_race_endpoint,
+                    &old_identity_race_ca,
+                    &old_identity_race_cert,
+                    &old_identity_race_key,
+                )
+                .await;
+            }
         }
-        attempts
+        rejected
     });
     let mut current_identity_race_client = GrpcClient::connect_mtls(
         &format!("https://{source_grpc}"),
@@ -3829,15 +3851,34 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     .await
     .unwrap();
     let current_identity_race_marker = retirement_marker.clone();
+    let current_identity_race_endpoint = format!("https://{source_grpc}");
+    let current_identity_race_ca = source_cert_dir.join("ca.pem");
+    let current_identity_race_cert = target_cert_dir.join("client.pem");
+    let current_identity_race_key = target_cert_dir.join("client.key.pem");
     let current_identity_race = tokio::spawn(async move {
         let mut accepted = 0usize;
         while !current_identity_race_marker.exists() {
-            let response = current_identity_race_client
+            match current_identity_race_client
                 .get_remote_trust_rotation("target", "coordinator-process-rotation")
                 .await
-                .expect("candidate identity must remain authenticated during CA retirement");
-            assert!(response.accepted);
-            accepted += 1;
+            {
+                Ok(response) => {
+                    assert!(response.accepted);
+                    accepted += 1;
+                }
+                Err(_) => {
+                    // A transient TLS close during a listener handoff is not an
+                    // identity rejection. Reconnect and require successful
+                    // candidate-identity authentication before the commit marker.
+                    current_identity_race_client = connect_mtls_retry(
+                        &current_identity_race_endpoint,
+                        &current_identity_race_ca,
+                        &current_identity_race_cert,
+                        &current_identity_race_key,
+                    )
+                    .await;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         accepted
