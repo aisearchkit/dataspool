@@ -3206,8 +3206,8 @@ mod diagnostics_tests {
     #[test]
     fn bilateral_stall_beyond_fifteen_minutes_requires_revision_bound_operator_handoff() {
         let (mut local, mut peer) = snapshots(
-            FederatedTrustRotationPhase::Retiring,
-            FederatedTrustRotationPhase::Retiring,
+            FederatedTrustRotationPhase::Staging,
+            FederatedTrustRotationPhase::Staging,
         );
         local.rotation.updated_at_ms = 1_000;
         peer.rotation.updated_at_ms = 1_000;
