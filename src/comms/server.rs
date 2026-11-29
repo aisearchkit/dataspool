@@ -482,9 +482,14 @@ async fn verify_peer_identity<T>(
         ));
     }
     let now = chrono::Utc::now().timestamp_millis();
-    if registered.status != crate::federation::FederatedClusterStatus::Healthy
-        || now.saturating_sub(registered.last_seen_at_ms) >= 15_000
+    if (registered.status != crate::federation::FederatedClusterStatus::Healthy
+        || now.saturating_sub(registered.last_seen_at_ms) >= 15_000)
+        && raft.is_leader().await
     {
+        // The gRPC listener may intentionally live on a follower while the
+        // Raft leader changes. A read/authentication RPC must not fail merely
+        // because this follower cannot commit the opportunistic heartbeat.
+        // The next request served by the leader will persist the heartbeat.
         raft.propose(crate::raft::Command::HeartbeatFederatedCluster {
             cluster_id: peer_cluster.to_string(),
             identity_fingerprint: fingerprint,
