@@ -1749,7 +1749,10 @@ async fn run_six_member_child() {
             .unwrap();
             last_command = command.clone();
         }
-        if command == "recover-retirement" && command != last_command && node.is_leader().await {
+        if command == "recover-retirement"
+            && command != last_command
+            && node.is_current_leader().await
+        {
             let peer_ca =
                 PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_PEER_SERVER_CA").unwrap());
             let cert_dir = PathBuf::from(std::env::var("DATASPOOL_TRUST_HA_CERT_DIR").unwrap());
@@ -1769,6 +1772,11 @@ async fn run_six_member_child() {
                 diagnostics.recommended_action,
                 dataspool::FederatedTrustRotationRecoveryAction::RetireBoth
             );
+            std::fs::write(
+                markers.join(format!("{cluster}.retirement-recovery-started")),
+                b"bilateral-retirement-recovery-entered",
+            )
+            .unwrap();
             let rotation = coordinator
                 .recover_rotation(
                     "coordinator-process-rotation",
@@ -1780,16 +1788,118 @@ async fn run_six_member_child() {
                 .unwrap();
             assert_eq!(rotation.phase, FederatedTrustRotationPhase::Completed);
             assert!(rotation.local_retired && rotation.peer_retired);
+            let committed_expiry = rotation.local_activation_expires_at_ms;
+            let committed_revision = rotation.revision;
+            let terminal_diagnostics = coordinator
+                .inspect_bilateral("coordinator-process-rotation")
+                .await
+                .unwrap();
+            assert_eq!(
+                terminal_diagnostics.recommended_action,
+                dataspool::FederatedTrustRotationRecoveryAction::NoAction
+            );
+            let repeated_recovery = coordinator
+                .recover_rotation(
+                    "coordinator-process-rotation",
+                    &terminal_diagnostics.recommended_action,
+                    "duplicate-recovery-request",
+                    "retirement-recovery-e2e",
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                repeated_recovery.phase,
+                FederatedTrustRotationPhase::Completed
+            );
+            assert_eq!(repeated_recovery.revision, committed_revision);
+            assert_eq!(
+                repeated_recovery.local_activation_expires_at_ms,
+                committed_expiry
+            );
+            assert_eq!(
+                repeated_recovery.peer_activation_expires_at_ms,
+                committed_expiry
+            );
+            let resource_id = "federated_trust_rotation:coordinator-process-rotation";
+            let recovery_request_id = "retirement-recovery-e2e-request";
+            coordinator
+                .record_bilateral_operation_outcome(
+                    "coordinator-process-rotation",
+                    recovery_request_id,
+                    "retirement-recovery-e2e",
+                    "recover",
+                    "committed",
+                    "expected_action=RetireBoth",
+                )
+                .await
+                .unwrap();
+            let audit_events = store
+                .list_all_audit_events_for_resource(resource_id)
+                .await
+                .unwrap();
+            let recovery_events = audit_events
+                .iter()
+                .filter(|event| {
+                    event.request_id == recovery_request_id
+                        && event.action == "federation.trust_rotation.recover"
+                        && event.outcome == "committed"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(recovery_events.len(), 1);
+            assert_eq!(recovery_events[0].actor, "retirement-recovery-e2e");
+            assert!(recovery_events[0].log_index > 0);
+            let audit_count = audit_events.len();
+            coordinator
+                .record_bilateral_operation_outcome(
+                    "coordinator-process-rotation",
+                    recovery_request_id,
+                    "retirement-recovery-e2e",
+                    "recover",
+                    "committed",
+                    "expected_action=RetireBoth",
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .list_all_audit_events_for_resource(resource_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                audit_count,
+                "replaying the same recovery outcome must not duplicate its audit event"
+            );
+            let repeated = coordinator
+                .retire_both(
+                    "coordinator-process-rotation",
+                    "duplicate-retirement-request",
+                    "retirement-recovery-e2e",
+                )
+                .await
+                .unwrap();
+            assert_eq!(repeated.phase, FederatedTrustRotationPhase::Completed);
+            assert_eq!(repeated.local_activation_expires_at_ms, committed_expiry);
+            assert_eq!(repeated.peer_activation_expires_at_ms, committed_expiry);
+            assert_eq!(repeated.revision, committed_revision);
+            assert_eq!(
+                store
+                    .list_all_audit_events_for_resource(resource_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                audit_count,
+                "duplicate retirement must not append another audit outcome"
+            );
             std::fs::write(
                 markers.join(format!("{cluster}.retirement-recovered")),
-                b"retiring-recovered-to-completed",
+                b"retiring-recovered-to-completed-idempotently",
             )
             .unwrap();
             last_command = command.clone();
         }
         if command != last_command
             && let Some(timestamp) = command.strip_prefix("retire-local:")
-            && node.is_leader().await
+            && node.is_current_leader().await
         {
             let at_ms: i64 = timestamp.parse().unwrap();
             let retired = node
@@ -3589,87 +3699,241 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         );
     }
 
+    // The old leaf identity must stop authenticating at its own grace deadline,
+    // while the previous CA is still trusted for the remainder of the CA overlap.
+    let identity_remaining = identity_expiry - chrono::Utc::now().timestamp_millis();
+    if identity_remaining > 0 {
+        tokio::time::sleep(Duration::from_millis(identity_remaining as u64 + 100)).await;
+    }
+    for (endpoint, endpoint_ca, peer_id, old_cert, old_key, new_cert_dir) in [
+        (
+            source_grpc.as_str(),
+            source_cert_dir.join("ca.pem"),
+            "target",
+            target_old_client.clone(),
+            target_old_client_key.clone(),
+            target_cert_dir.clone(),
+        ),
+        (
+            target_grpc.as_str(),
+            target_cert_dir.join("ca.pem"),
+            "source",
+            source_old_client.clone(),
+            source_old_client_key.clone(),
+            source_cert_dir.clone(),
+        ),
+    ] {
+        let mut expired_identity_client = GrpcClient::connect_mtls(
+            &format!("https://{endpoint}"),
+            &endpoint_ca,
+            &old_cert,
+            &old_key,
+        )
+        .await
+        .unwrap();
+        assert!(
+            expired_identity_client
+                .get_remote_trust_rotation(peer_id, "coordinator-process-rotation")
+                .await
+                .is_err(),
+            "expired previous leaf identity authenticated while its CA was still in overlap"
+        );
+        let mut current_identity_client = GrpcClient::connect_mtls(
+            &format!("https://{endpoint}"),
+            &endpoint_ca,
+            &new_cert_dir.join("client.pem"),
+            &new_cert_dir.join("client.key.pem"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            current_identity_client
+                .get_remote_trust_rotation(peer_id, "coordinator-process-rotation")
+                .await
+                .unwrap()
+                .accepted
+        );
+    }
+
     // Wait for the persisted CA overlap deadline, not a newly calculated grace period.
     let remaining = expiry - chrono::Utc::now().timestamp_millis();
     if remaining > 0 {
         tokio::time::sleep(Duration::from_millis(remaining as u64 + 100)).await;
     }
 
-    // Commit only Source's first retirement step, then SIGKILL its actual Raft
-    // leader. Recovery must observe Retiring and finish the bilateral transition.
-    let source_group = groups.iter_mut().find(|group| group.0 == "source").unwrap();
+    // Commit only Source's local retirement, preserving the valid asymmetric
+    // Retiring/Overlap boundary. Both Raft groups then fail over independently.
     let retire_at = chrono::Utc::now().timestamp_millis();
+    let source_group = groups.iter_mut().find(|group| group.0 == "source").unwrap();
     write_control(&source_group.2, &format!("retire-local:{retire_at}"));
     wait_for_file(
         &markers.join("source.local-retirement-committed"),
         &mut source_group.3,
     )
     .await;
-    let retiring_leader: usize =
-        std::fs::read_to_string(markers.join("source.local-retirement-committed"))
-            .unwrap()
-            .parse()
-            .unwrap();
+    for (_, _, control, _) in &mut groups {
+        write_control(control, "hold");
+    }
+    let killed_leaders = groups
+        .iter()
+        .map(|(cluster, _, _, _)| {
+            (
+                cluster.clone(),
+                read_marker_index(&markers.join(format!("{cluster}.leader"))).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (cluster, leader) in &killed_leaders {
+        let group = groups.iter_mut().find(|group| &group.0 == cluster).unwrap();
+        assert_sigkill(
+            &mut group.3[*leader],
+            &format!("terminate {cluster} leader at bilateral Retiring boundary"),
+        );
+    }
+    for (cluster, killed_leader) in &killed_leaders {
+        let group = groups.iter_mut().find(|group| &group.0 == cluster).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if read_marker_index(&markers.join(format!("{cluster}.leader"))).is_some_and(
+                    |leader| {
+                        leader != *killed_leader && group.3[leader].try_wait().unwrap().is_none()
+                    },
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{cluster} quorum did not elect after leader termination"));
+    }
+    for (cluster, killed_leader) in &killed_leaders {
+        let group = groups.iter_mut().find(|group| &group.0 == cluster).unwrap();
+        let member_root = root
+            .path()
+            .join(cluster.as_str())
+            .join(format!("member-{killed_leader}"));
+        let address_list = group.1.join(";");
+        let (grpc_addr, peer_grpc_addr, cert_dir, peer_ca, ack_marker, ack_gate) =
+            if cluster == "source" {
+                (
+                    &source_grpc_backends[*killed_leader],
+                    &target_grpc,
+                    &source_cert_dir,
+                    target_cert_dir.join("ca.pem"),
+                    &source_ack_marker,
+                    &source_ack_gate,
+                )
+            } else {
+                (
+                    &target_grpc_backends[*killed_leader],
+                    &source_grpc,
+                    &target_cert_dir,
+                    source_cert_dir.join("ca.pem"),
+                    &target_ack_marker,
+                    &target_ack_gate,
+                )
+            };
+        group.3[*killed_leader] = coordinator_raft_child_process(
+            cluster,
+            *killed_leader,
+            &member_root,
+            &address_list,
+            &ready,
+            &group.2,
+            &markers,
+            grpc_addr,
+            peer_grpc_addr,
+            cert_dir,
+            peer_ca,
+            Some(candidate_ca.clone()),
+            true,
+            ack_marker,
+            ack_gate,
+            Some(999),
+        );
+        let pid = group.3[*killed_leader].id();
+        wait_for_file(
+            &ready.join(format!("{cluster}-{killed_leader}-{pid}.ready")),
+            &mut group.3,
+        )
+        .await;
+        write_control(&group.2, "hold");
+    }
+
+    // Enter recovery on Target, then terminate its actual leader after bilateral
+    // diagnostics have selected RetireBoth but before the recovery transition commits.
+    // Restart that one member from its persistent store; the surviving quorum must
+    // resume the same recovery request without changing the committed expiry.
+    let target_group = groups.iter_mut().find(|group| group.0 == "target").unwrap();
+    write_control(&target_group.2, "recover-retirement");
+    wait_for_file(
+        &markers.join("target.retirement-recovery-started"),
+        &mut target_group.3,
+    )
+    .await;
+    let recovery_leader = read_marker_index(&markers.join("target.leader")).unwrap();
     assert_sigkill(
-        &mut source_group.3[retiring_leader],
-        "SIGKILL Source Raft leader after local CA retirement commit",
+        &mut target_group.3[recovery_leader],
+        "terminate Target leader after Retiring recovery diagnostics",
     );
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if read_marker_index(&source_leader_file)
-                .is_some_and(|leader| leader != retiring_leader)
-            {
+            if read_marker_index(&markers.join("target.leader")).is_some_and(|leader| {
+                leader != recovery_leader && target_group.3[leader].try_wait().unwrap().is_none()
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     })
     .await
-    .expect("Source quorum must elect a replacement after Retiring-phase leader SIGKILL");
-    let source_root = root
+    .expect("Target quorum must elect a replacement during Retiring recovery");
+    let target_root = root
         .path()
-        .join("source")
-        .join(format!("member-{retiring_leader}"));
-    let source_addresses = source_group.1.join(";");
-    source_group.3[retiring_leader] = coordinator_raft_child_process(
-        "source",
-        retiring_leader,
-        &source_root,
-        &source_addresses,
+        .join("target")
+        .join(format!("member-{recovery_leader}"));
+    target_group.3[recovery_leader] = coordinator_raft_child_process(
+        "target",
+        recovery_leader,
+        &target_root,
+        &target_group.1.join(";"),
         &ready,
-        &source_group.2,
+        &target_group.2,
         &markers,
-        &source_grpc_backends[retiring_leader],
-        &target_grpc,
-        &source_cert_dir,
-        target_cert_dir.join("ca.pem"),
+        &target_grpc_backends[recovery_leader],
+        &source_grpc,
+        &target_cert_dir,
+        source_cert_dir.join("ca.pem"),
         Some(candidate_ca.clone()),
         true,
-        &source_ack_marker,
-        &source_ack_gate,
+        &target_ack_marker,
+        &target_ack_gate,
         Some(999),
     );
-    let pid = source_group.3[retiring_leader].id();
+    let target_pid = target_group.3[recovery_leader].id();
     wait_for_file(
-        &ready.join(format!("source-{retiring_leader}-{pid}.ready")),
-        &mut source_group.3,
+        &ready.join(format!("target-{recovery_leader}-{target_pid}.ready")),
+        &mut target_group.3,
     )
     .await;
-    write_control(&source_group.2, &format!("verify-retiring:{expiry}"));
-    for member in 0..3 {
-        wait_for_file(
-            &markers.join(format!("source.retiring-verified-{member}")),
-            &mut source_group.3,
-        )
-        .await;
-    }
+    // Advance the shared control cursor on every surviving process before retrying;
+    // this ensures the replacement leader re-enters the same recovery operation.
+    write_control(&target_group.2, "hold");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    std::fs::remove_file(markers.join("target.retirement-recovery-started")).unwrap();
+    write_control(&target_group.2, "recover-retirement");
+    wait_for_file(
+        &markers.join("target.retirement-recovery-started"),
+        &mut target_group.3,
+    )
+    .await;
+    wait_for_file(
+        &markers.join("target.retirement-recovered"),
+        &mut target_group.3,
+    )
+    .await;
 
-    write_control(&source_group.2, "recover-retirement");
-    wait_for_file(
-        &markers.join("source.retirement-recovered"),
-        &mut source_group.3,
-    )
-    .await;
     for (cluster, _, control, children) in &mut groups {
         write_control(control, &format!("verify-retired:{expiry}"));
         for member in 0..3 {

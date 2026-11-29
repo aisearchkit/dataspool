@@ -1653,6 +1653,14 @@ impl FederatedTrustRotationCoordinator {
             ));
         }
         let rotation = self.get_rotation(rotation_id).await?;
+        // A completed bilateral retirement is terminal. Duplicate requests are
+        // true no-ops and cannot append lifecycle transitions or alter expiry.
+        if rotation.phase == FederatedTrustRotationPhase::Completed
+            && rotation.local_retired
+            && rotation.peer_retired
+        {
+            return Ok(rotation);
+        }
         let audit_actor = format!("{actor} request:{request_id}");
         let deadline = rotation
             .local_activation_expires_at_ms
