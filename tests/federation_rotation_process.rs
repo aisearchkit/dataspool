@@ -3295,6 +3295,11 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
         )
         .await;
     }
+    // A restarted member starts with an empty in-process command cursor. Move
+    // the shared control file off the one-shot seed command before any SIGKILL.
+    for (_, _, control, _) in &mut groups {
+        write_control(control, "hold");
+    }
 
     let mut activate = coordinator_process_child(
         "activate",
