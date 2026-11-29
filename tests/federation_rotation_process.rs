@@ -962,12 +962,20 @@ async fn start_grpc_leader_proxy(
             let leader_file = leader_file.clone();
             let backend_addrs = backend_addrs.clone();
             tokio::spawn(async move {
-                let leader = read_marker_index(&leader_file).unwrap_or(0);
-                let Some(backend) = backend_addrs.get(leader) else {
-                    return;
-                };
-                if let Ok(mut upstream) = tokio::net::TcpStream::connect(backend).await {
-                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    let leader = read_marker_index(&leader_file).unwrap_or(0);
+                    let Some(backend) = backend_addrs.get(leader) else {
+                        return;
+                    };
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(backend).await {
+                        let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                        return;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             });
         }
@@ -1818,6 +1826,28 @@ async fn run_six_member_child() {
             assert_eq!(
                 terminal_diagnostics.peer.phase,
                 FederatedTrustRotationPhase::Completed
+            );
+            let repeated_recovery = coordinator
+                .recover_rotation(
+                    "coordinator-process-rotation",
+                    &terminal_diagnostics.recommended_action,
+                    "duplicate-recovery-request",
+                    "retirement-recovery-e2e",
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                repeated_recovery.phase,
+                FederatedTrustRotationPhase::Completed
+            );
+            assert_eq!(repeated_recovery.revision, committed_revision);
+            assert_eq!(
+                repeated_recovery.local_activation_expires_at_ms,
+                committed_expiry
+            );
+            assert_eq!(
+                repeated_recovery.peer_activation_expires_at_ms,
+                committed_expiry
             );
             let resource_id = "federated_trust_rotation:coordinator-process-rotation";
             let recovery_request_id = "retirement-recovery-e2e-request";
