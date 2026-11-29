@@ -1932,7 +1932,7 @@ async fn run_six_member_child() {
         }
         if command != last_command
             && let Some(timestamp) = command.strip_prefix("switch-leaf:")
-            && node.is_leader().await
+            && node.is_current_leader().await
         {
             let at_ms: i64 = timestamp.parse().unwrap();
             let rotation = store
@@ -2059,7 +2059,7 @@ async fn run_six_member_child() {
             .unwrap();
             last_command = command.clone();
         }
-        if command != last_command && node.is_leader().await {
+        if command != last_command && node.is_current_leader().await {
             if command.strip_prefix("seed:").is_some() {
                 let peer_endpoint = std::env::var("DATASPOOL_TRUST_HA_PEER_GRPC_ADDR").unwrap();
                 seed_coordinator_rotation(
