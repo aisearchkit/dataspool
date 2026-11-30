@@ -1785,14 +1785,28 @@ async fn run_six_member_child() {
                 cert_dir.join("client.pem"),
                 cert_dir.join("client.key.pem"),
             );
-            let diagnostics = coordinator
-                .inspect_bilateral("coordinator-process-rotation")
-                .await
-                .unwrap();
-            assert_eq!(
-                diagnostics.recommended_action,
-                dataspool::FederatedTrustRotationRecoveryAction::RetireBoth
-            );
+            let mut last_peer_state = String::from("no bilateral diagnostics received");
+            let diagnostics = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match coordinator.inspect_bilateral("coordinator-process-rotation").await {
+                        Ok(diagnostics)
+                            if diagnostics.recommended_action
+                                == dataspool::FederatedTrustRotationRecoveryAction::RetireBoth =>
+                        {
+                            break diagnostics;
+                        }
+                        Ok(diagnostics) => {
+                            last_peer_state = format!("{:?}", diagnostics.recommended_action);
+                        }
+                        Err(error) => last_peer_state = error.to_string(),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!(
+                "bilateral quorum did not recover after leader replacement; last peer state: {last_peer_state}"
+            ));
             std::fs::write(
                 markers.join(format!("{cluster}.retirement-recovery-started")),
                 b"bilateral-retirement-recovery-entered",

@@ -60,7 +60,7 @@ try {
   await command('Page.navigate', { url: `${base}/admin/trust-rotations` });
   await waitFor("document.readyState === 'complete' && !!document.querySelector('#connect')", 'operator UI load');
   await evaluate(`window.confirm = () => true; document.querySelector('#token').value = ${JSON.stringify(token)}; document.querySelector('#connect').click(); true`);
-  await waitFor(`document.querySelector('#connection-label')?.textContent === ${JSON.stringify(`Connected · ${actor}`)} && !!document.querySelector('#rotation-rows [data-open]')`, 'authenticated rotation registry');
+  await waitFor(`document.querySelector('#connection-label')?.textContent === ${JSON.stringify(`Connected · ${actor} (admin)`)} && !!document.querySelector('#rotation-rows [data-open]')`, 'authenticated rotation registry');
   await evaluate("document.querySelector('#rotation-rows [data-open]').click(); true");
   await waitFor("document.querySelector('#recover-box').style.display === 'block' && typeof document.querySelector('#confirm-rotation').oninput === 'function' && typeof document.querySelector('#recover').onclick === 'function'", 'server-recommended forward recovery controls');
   await evaluate(`document.querySelector('#confirm-rotation').value = ${JSON.stringify(rotationId)}; document.querySelector('#request-id').value = ${JSON.stringify(requestId)}; document.querySelector('#confirm-rotation').dispatchEvent(new Event('input')); document.querySelector('#request-id').dispatchEvent(new Event('input')); true`);
@@ -80,7 +80,7 @@ try {
   }
   if (!sessionReady) throw new Error('Source operator API did not recover after the Raft process restart');
   await evaluate("document.querySelector('#refresh').click(); true");
-  await waitFor(`document.querySelector('#connection-label')?.textContent === ${JSON.stringify(`Connected · ${actor}`)} && !!document.querySelector('#rotation-rows [data-open]')`, 'registry reload from restarted Source process');
+  await waitFor(`document.querySelector('#connection-label')?.textContent === ${JSON.stringify(`Connected · ${actor} (admin)`)} && !!document.querySelector('#rotation-rows [data-open]')`, 'registry reload from restarted Source process');
   await evaluate("document.querySelector('#rotation-rows [data-open]').click(); true");
   await waitFor("document.querySelector('#local-view').textContent.includes('Overlap') && document.querySelector('#peer-view').textContent.includes('Overlap')", 'bilateral Overlap state in refreshed UI');
 
