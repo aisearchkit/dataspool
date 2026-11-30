@@ -21,6 +21,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::Engine;
+use futures_util::StreamExt;
 use serde::Deserialize;
 
 use crate::{
@@ -50,6 +51,9 @@ struct ServiceState {
     dataspool_runtime_account: String,
     gcp_project: String,
     gcp_auditor_project: String,
+    dataspool_gcp_project: String,
+    gcp_auditor_service_account: String,
+    gcp_location: String,
     gcp_manifest_url: String,
     gcp_token_file: String,
     min_retention_secs: i64,
@@ -59,6 +63,7 @@ struct ServiceState {
 struct GcsBucket {
     #[serde(rename = "projectNumber")]
     project_number: String,
+    location: String,
     #[serde(rename = "retentionPolicy")]
     retention_policy: Option<GcsRetentionPolicy>,
 }
@@ -70,6 +75,12 @@ struct GcsRetentionPolicy {
     retention_period: String,
 }
 #[derive(Debug, Deserialize)]
+struct GcpTokenInfo {
+    email: Option<String>,
+    expires_in: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GcsObject {
     generation: String,
     size: String,
@@ -77,12 +88,17 @@ struct GcsObject {
     retention_expiration_time: Option<String>,
 }
 
+fn is_s3_endpoint_host(host: &str) -> bool {
+    host == "s3.amazonaws.com"
+        || (host.starts_with("s3.") && host.ends_with(".amazonaws.com"))
+        || host.split_once(".s3.").is_some_and(|(bucket, suffix)| {
+            !bucket.is_empty() && suffix.ends_with(".amazonaws.com")
+        })
+}
+
 fn pinned_s3_version(url: &url::Url) -> anyhow::Result<String> {
     if url.scheme() != "https"
-        || !url
-            .host_str()
-            .unwrap_or_default()
-            .ends_with("amazonaws.com")
+        || !is_s3_endpoint_host(url.host_str().unwrap_or_default())
         || !url.username().is_empty()
         || url.password().is_some()
     {
@@ -181,6 +197,11 @@ impl ServiceState {
             dataspool_runtime_account: required("DATASPOOL_ATTESTOR_DATASPOOL_RUNTIME_ACCOUNT_ID")?,
             gcp_project: required("DATASPOOL_ATTESTOR_GCP_ARCHIVE_PROJECT_NUMBER")?,
             gcp_auditor_project: required("DATASPOOL_ATTESTOR_GCP_AUDITOR_PROJECT_NUMBER")?,
+            dataspool_gcp_project: required("DATASPOOL_ATTESTOR_DATASPOOL_GCP_PROJECT_NUMBER")?,
+            gcp_auditor_service_account: required(
+                "DATASPOOL_ATTESTOR_GCP_AUDITOR_SERVICE_ACCOUNT",
+            )?,
+            gcp_location: required("DATASPOOL_ATTESTOR_GCP_LOCATION")?,
             gcp_manifest_url: required("DATASPOOL_ATTESTOR_GCP_MANIFEST_URL")?,
             gcp_token_file,
             min_retention_secs: std::env::var("DATASPOOL_ATTESTOR_MIN_RETENTION_SECS")
@@ -198,9 +219,18 @@ impl ServiceState {
                 .bytes()
                 .all(|b| b.is_ascii_digit())
             || state.aws_auditor_account.len() != 12
+            || !state
+                .dataspool_runtime_account
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            || state.dataspool_runtime_account.len() != 12
             || !state.gcp_project.bytes().all(|b| b.is_ascii_digit())
             || !state
                 .gcp_auditor_project
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            || !state
+                .dataspool_gcp_project
                 .bytes()
                 .all(|b| b.is_ascii_digit())
         {
@@ -228,14 +258,23 @@ impl ServiceState {
             || caller.arn() != Some(state.auditor_identity.as_str())
             || state.aws_auditor_account == state.aws_account
             || state.aws_auditor_account == state.dataspool_runtime_account
-            || state.gcp_auditor_project == state.dataspool_runtime_account
         {
             anyhow::bail!(
                 "AWS auditor runtime role account does not match the configured independent auditor account"
             );
         }
-        if state.gcp_project == state.gcp_auditor_project {
-            anyhow::bail!("GCP auditor identity project must differ from the archive project");
+        if state.gcp_project == state.gcp_auditor_project
+            || state.gcp_project == state.dataspool_gcp_project
+            || state.gcp_auditor_project == state.dataspool_gcp_project
+        {
+            anyhow::bail!("GCP archive, auditor, and Dataspool runtime projects must be distinct");
+        }
+        if !state.gcp_auditor_service_account.contains('@')
+            || !state
+                .gcp_auditor_service_account
+                .ends_with(".iam.gserviceaccount.com")
+        {
+            anyhow::bail!("GCP auditor identity must be an explicit service-account email");
         }
         let kms_public = state
             .kms
@@ -243,8 +282,10 @@ impl ServiceState {
             .key_id(&state.signing_key_id)
             .send()
             .await?;
-        if kms_public.key_spec().map(|v| v.as_str()) != Some("ED25519") {
-            anyhow::bail!("configured AWS KMS key must use the ED25519 key spec");
+        if kms_public.key_spec().map(|v| v.as_str()) != Some("ED25519")
+            || kms_public.key_usage().map(|v| v.as_str()) != Some("SIGN_VERIFY")
+        {
+            anyhow::bail!("configured AWS KMS key must use ED25519 with SIGN_VERIFY usage");
         }
         let der = kms_public
             .public_key()
@@ -264,8 +305,27 @@ impl ServiceState {
         // for every request so revoked/rotated credentials take effect quickly.
         let token = tokio::fs::read_to_string(&self.gcp_token_file).await?;
         let token = token.trim().to_string();
-        if token.len() < 32 || token.len() > 16 * 1024 {
+        if token.len() < 32
+            || token.len() > 16 * 1024
+            || token.bytes().any(|b| b.is_ascii_whitespace())
+        {
             anyhow::bail!("GCP workload identity token file is invalid");
+        }
+        let token_info: GcpTokenInfo = self
+            .client
+            .get("https://oauth2.googleapis.com/tokeninfo")
+            .query(&[("access_token", token.as_str())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if token_info.email.as_deref() != Some(self.gcp_auditor_service_account.as_str())
+            || token_info.expires_in.is_none_or(|seconds| seconds < 60)
+        {
+            anyhow::bail!(
+                "GCP access token principal or remaining lifetime does not match the configured auditor service account"
+            );
         }
         Ok(token)
     }
@@ -279,7 +339,7 @@ impl ServiceState {
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("S3 object URL has no host"))?;
-        if !host.contains("amazonaws.com") {
+        if !is_s3_endpoint_host(host) {
             anyhow::bail!("AWS archive object is not hosted by an AWS S3 endpoint");
         }
         let (bucket, key) = if host.starts_with("s3.") || host == "s3.amazonaws.com" {
@@ -325,7 +385,7 @@ impl ServiceState {
         if head.content_length().unwrap_or_default().max(0) as u64 != object.size_bytes {
             anyhow::bail!("S3 object size differs from manifest");
         }
-        let content = self
+        let response = self
             .aws
             .get_object()
             .bucket(&bucket)
@@ -333,11 +393,16 @@ impl ServiceState {
             .version_id(&version)
             .expected_bucket_owner(&self.aws_account)
             .send()
-            .await?
-            .body
-            .collect()
-            .await?
-            .into_bytes();
+            .await?;
+        let mut body = response.body;
+        let mut content = bytes::BytesMut::with_capacity(object.size_bytes as usize);
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk?;
+            if content.len().saturating_add(chunk.len()) as u64 > MAX_OBJECT_BYTES {
+                anyhow::bail!("S3 object response exceeds the 256 MiB limit");
+            }
+            content.extend_from_slice(&chunk);
+        }
         verify_content(&object.sha256, object.size_bytes, &content)?;
         Ok(ExternalWormStorageProof {
             provider: "aws-s3-object-lock-compliance".into(),
@@ -372,7 +437,7 @@ impl ServiceState {
             anyhow::bail!("GCP manifest mirror URL has an invalid bucket/object");
         }
         let bucket_url = format!(
-            "https://storage.googleapis.com/storage/v1/b/{}?fields=projectNumber,retentionPolicy",
+            "https://storage.googleapis.com/storage/v1/b/{}?fields=projectNumber,location,retentionPolicy",
             url::form_urlencoded::byte_serialize(bucket.as_bytes()).collect::<String>()
         );
         let bucket_data: GcsBucket = self
@@ -386,6 +451,12 @@ impl ServiceState {
             .await?;
         if bucket_data.project_number != self.gcp_project {
             anyhow::bail!("GCP manifest bucket belongs to an unexpected project number");
+        }
+        if !bucket_data
+            .location
+            .eq_ignore_ascii_case(&self.gcp_location)
+        {
+            anyhow::bail!("GCP manifest bucket location differs from configured proof location");
         }
         let policy = bucket_data
             .retention_policy
@@ -540,8 +611,7 @@ impl ServiceState {
         Ok(ExternalWormStorageProof {
             provider: "gcp-cloud-storage-locked-retention".into(),
             cloud_account: self.gcp_project.clone(),
-            region: std::env::var("DATASPOOL_ATTESTOR_GCP_LOCATION")
-                .unwrap_or_else(|_| "global".into()),
+            region: self.gcp_location.clone(),
             bucket,
             objects_checked: 1,
             compliance_locked_objects: 1,
@@ -602,10 +672,7 @@ async fn attest(
     if manifest_url.scheme() != "https"
         || !manifest_url.username().is_empty()
         || manifest_url.password().is_some()
-        || !manifest_url
-            .host_str()
-            .unwrap_or_default()
-            .ends_with("amazonaws.com")
+        || !is_s3_endpoint_host(manifest_url.host_str().unwrap_or_default())
     {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -649,6 +716,7 @@ async fn attest(
         .aws
         .get_bucket_versioning()
         .bucket(&bucket)
+        .expected_bucket_owner(&state.aws_account)
         .send()
         .await
         .map_err(|e| {
@@ -714,17 +782,24 @@ async fn attest(
                 format!("independent manifest fetch failed: {e}"),
             )
         })?;
-    let manifest_bytes = object
-        .body
-        .collect()
-        .await
-        .map_err(|e| {
+    let mut manifest_body = object.body;
+    let mut manifest_buffer = bytes::BytesMut::new();
+    while let Some(chunk) = manifest_body.next().await {
+        let chunk = chunk.map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,
                 format!("manifest body read failed: {e}"),
             )
-        })?
-        .into_bytes();
+        })?;
+        if manifest_buffer.len().saturating_add(chunk.len()) > 4 * 1024 * 1024 {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "manifest exceeds 4 MiB".into(),
+            ));
+        }
+        manifest_buffer.extend_from_slice(&chunk);
+    }
+    let manifest_bytes = manifest_buffer.freeze();
     if manifest_bytes.len() > 4 * 1024 * 1024 {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -988,8 +1063,22 @@ pub async fn serve() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GcsBucket, pinned_gcs_generation, pinned_s3_version, verify_content};
+    use super::{
+        GcpTokenInfo, GcsBucket, is_s3_endpoint_host, pinned_gcs_generation, pinned_s3_version,
+        verify_content,
+    };
     use sha2::Digest;
+
+    #[test]
+    fn s3_endpoint_host_validation_rejects_lookalike_domains() {
+        assert!(is_s3_endpoint_host("s3.us-east-1.amazonaws.com"));
+        assert!(is_s3_endpoint_host(
+            "archive-bucket.s3.us-east-1.amazonaws.com"
+        ));
+        assert!(!is_s3_endpoint_host("s3.amazonaws.com.attacker.invalid"));
+        assert!(!is_s3_endpoint_host("amazonaws.com.attacker.invalid"));
+        assert!(!is_s3_endpoint_host("attackeramazonaws.com"));
+    }
 
     #[test]
     fn object_version_generation_and_content_mismatches_fail_closed() {
@@ -1021,11 +1110,34 @@ mod tests {
     }
 
     #[test]
+    fn gcp_token_info_must_identify_service_account_and_live_token() {
+        let valid: GcpTokenInfo = serde_json::from_str(
+            r#"{"email":"archive-auditor@auditor-project.iam.gserviceaccount.com","expires_in":1800}"#,
+        ).unwrap();
+        assert_eq!(
+            valid.email.as_deref(),
+            Some("archive-auditor@auditor-project.iam.gserviceaccount.com")
+        );
+        assert!(valid.expires_in.unwrap() >= 60);
+        let wrong_identity: GcpTokenInfo = serde_json::from_str(
+            r#"{"email":"dataspool@runtime-project.iam.gserviceaccount.com","expires_in":1800}"#,
+        )
+        .unwrap();
+        assert_ne!(valid.email, wrong_identity.email);
+        let expiring: GcpTokenInfo = serde_json::from_str(
+            r#"{"email":"archive-auditor@auditor-project.iam.gserviceaccount.com","expires_in":5}"#,
+        )
+        .unwrap();
+        assert!(expiring.expires_in.unwrap() < 60);
+    }
+
+    #[test]
     fn gcs_locked_bucket_control_plane_response_is_parsed() {
         let bucket: GcsBucket = serde_json::from_str(
-            r#"{"projectNumber":"444444444444","retentionPolicy":{"isLocked":true,"retentionPeriod":"2592000"}}"#,
+            r#"{"projectNumber":"444444444444","location":"US","retentionPolicy":{"isLocked":true,"retentionPeriod":"2592000"}}"#,
         ).unwrap();
         assert_eq!(bucket.project_number, "444444444444");
+        assert_eq!(bucket.location, "US");
         let policy = bucket.retention_policy.unwrap();
         assert!(policy.is_locked);
         assert_eq!(policy.retention_period.parse::<u64>().unwrap(), 2_592_000);
