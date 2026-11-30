@@ -88,17 +88,18 @@ struct GcsObject {
     retention_expiration_time: Option<String>,
 }
 
-fn is_s3_endpoint_host(host: &str) -> bool {
+fn is_s3_endpoint_host(host: &str, region: &str) -> bool {
+    let regional_endpoint = format!("s3.{region}.amazonaws.com");
     host == "s3.amazonaws.com"
-        || (host.starts_with("s3.") && host.ends_with(".amazonaws.com"))
-        || host.split_once(".s3.").is_some_and(|(bucket, suffix)| {
-            !bucket.is_empty() && suffix.ends_with(".amazonaws.com")
-        })
+        || host == regional_endpoint
+        || host
+            .strip_suffix(&format!(".{regional_endpoint}"))
+            .is_some_and(|bucket| !bucket.is_empty())
 }
 
-fn pinned_s3_version(url: &url::Url) -> anyhow::Result<String> {
+fn pinned_s3_version(url: &url::Url, region: &str) -> anyhow::Result<String> {
     if url.scheme() != "https"
-        || !is_s3_endpoint_host(url.host_str().unwrap_or_default())
+        || !is_s3_endpoint_host(url.host_str().unwrap_or_default(), region)
         || !url.username().is_empty()
         || url.password().is_some()
     {
@@ -339,7 +340,7 @@ impl ServiceState {
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("S3 object URL has no host"))?;
-        if !is_s3_endpoint_host(host) {
+        if !is_s3_endpoint_host(host, &self.aws_region) {
             anyhow::bail!("AWS archive object is not hosted by an AWS S3 endpoint");
         }
         let (bucket, key) = if host.starts_with("s3.") || host == "s3.amazonaws.com" {
@@ -354,7 +355,7 @@ impl ServiceState {
                 decode_object_path(url.path().trim_start_matches('/'))?,
             )
         };
-        let version = pinned_s3_version(&url)?;
+        let version = pinned_s3_version(&url, &self.aws_region)?;
         if bucket.is_empty() || key.is_empty() {
             anyhow::bail!("S3 archive object URL has an invalid bucket/key");
         }
@@ -672,14 +673,17 @@ async fn attest(
     if manifest_url.scheme() != "https"
         || !manifest_url.username().is_empty()
         || manifest_url.password().is_some()
-        || !is_s3_endpoint_host(manifest_url.host_str().unwrap_or_default())
+        || !is_s3_endpoint_host(
+            manifest_url.host_str().unwrap_or_default(),
+            &state.aws_region,
+        )
     {
         return Err((
             StatusCode::BAD_REQUEST,
             "manifest must be pinned HTTPS S3 object".into(),
         ));
     }
-    if pinned_s3_version(&manifest_url).is_err() {
+    if pinned_s3_version(&manifest_url, &state.aws_region).is_err() {
         return Err((
             StatusCode::BAD_REQUEST,
             "manifest URL must pin exactly one S3 version".into(),
@@ -710,8 +714,8 @@ async fn attest(
         )
     };
     let manifest_bucket = bucket.clone();
-    let version_id =
-        pinned_s3_version(&manifest_url).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let version_id = pinned_s3_version(&manifest_url, &state.aws_region)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let versioning = state
         .aws
         .get_bucket_versioning()
@@ -1071,29 +1075,48 @@ mod tests {
 
     #[test]
     fn s3_endpoint_host_validation_rejects_lookalike_domains() {
-        assert!(is_s3_endpoint_host("s3.us-east-1.amazonaws.com"));
         assert!(is_s3_endpoint_host(
-            "archive-bucket.s3.us-east-1.amazonaws.com"
+            "s3.us-east-1.amazonaws.com",
+            "us-east-1"
         ));
-        assert!(!is_s3_endpoint_host("s3.amazonaws.com.attacker.invalid"));
-        assert!(!is_s3_endpoint_host("amazonaws.com.attacker.invalid"));
-        assert!(!is_s3_endpoint_host("attackeramazonaws.com"));
+        assert!(is_s3_endpoint_host(
+            "archive-bucket.s3.us-east-1.amazonaws.com",
+            "us-east-1"
+        ));
+        assert!(is_s3_endpoint_host("s3.amazonaws.com", "us-east-1"));
+        assert!(!is_s3_endpoint_host(
+            "s3.amazonaws.com.attacker.invalid",
+            "us-east-1"
+        ));
+        assert!(!is_s3_endpoint_host(
+            "amazonaws.com.attacker.invalid",
+            "us-east-1"
+        ));
+        assert!(!is_s3_endpoint_host("attackeramazonaws.com", "us-east-1"));
+        assert!(!is_s3_endpoint_host(
+            "archive-bucket.s3.evil.amazonaws.com",
+            "us-east-1"
+        ));
+        assert!(!is_s3_endpoint_host(
+            "archive-bucket.s3.us-west-2.amazonaws.com",
+            "us-east-1"
+        ));
     }
 
     #[test]
     fn object_version_generation_and_content_mismatches_fail_closed() {
         let s3 = url::Url::parse("https://bucket.s3.us-east-1.amazonaws.com/object?versionId=v7")
             .unwrap();
-        assert_eq!(pinned_s3_version(&s3).unwrap(), "v7");
+        assert_eq!(pinned_s3_version(&s3, "us-east-1").unwrap(), "v7");
         let stale =
             url::Url::parse("https://bucket.s3.us-east-1.amazonaws.com/object?versionId=null")
                 .unwrap();
-        assert!(pinned_s3_version(&stale).is_err());
+        assert!(pinned_s3_version(&stale, "us-east-1").is_err());
         let duplicate = url::Url::parse(
             "https://bucket.s3.us-east-1.amazonaws.com/object?versionId=v1&versionId=v2",
         )
         .unwrap();
-        assert!(pinned_s3_version(&duplicate).is_err());
+        assert!(pinned_s3_version(&duplicate, "us-east-1").is_err());
         let gcs =
             url::Url::parse("https://storage.googleapis.com/bucket/object?generation=123").unwrap();
         assert_eq!(pinned_gcs_generation(&gcs).unwrap(), "123");
