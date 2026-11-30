@@ -2085,6 +2085,26 @@ impl<S: KvStore> TaskStore<S> {
                     }
                 }
             }
+            for (cluster_id, fingerprints) in anchor.clusters.clone() {
+                let entry = local_retirement_anchor.entry(cluster_id).or_default();
+                entry.extend(fingerprints);
+                entry
+                    .iter_mut()
+                    .for_each(|value| *value = value.to_ascii_lowercase());
+                entry.sort();
+                entry.dedup();
+            }
+            for (cluster_id, required_fingerprints) in &local_retirement_anchor {
+                let incoming = incoming_retirement.get(cluster_id);
+                if required_fingerprints
+                    .iter()
+                    .any(|fingerprint| !incoming.is_some_and(|values| values.contains(fingerprint)))
+                {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "snapshot rollback would remove a CA fingerprint in the external retirement anchor for cluster {cluster_id}; refusing restore"
+                    )));
+                }
+            }
             for (key, proof) in anchor
                 .audit_archive_proofs
                 .iter()
@@ -2120,26 +2140,6 @@ impl<S: KvStore> TaskStore<S> {
                     } else if let Some(external_proof) = anchor.audit_archive_proofs.get(key) {
                         local_archive_proofs.insert(key.clone(), external_proof.clone());
                     }
-                }
-            }
-            for (cluster_id, fingerprints) in anchor.clusters {
-                let entry = local_retirement_anchor.entry(cluster_id).or_default();
-                entry.extend(fingerprints);
-                entry
-                    .iter_mut()
-                    .for_each(|value| *value = value.to_ascii_lowercase());
-                entry.sort();
-                entry.dedup();
-            }
-            for (cluster_id, required_fingerprints) in &local_retirement_anchor {
-                let incoming = incoming_retirement.get(cluster_id);
-                if required_fingerprints
-                    .iter()
-                    .any(|fingerprint| !incoming.is_some_and(|values| values.contains(fingerprint)))
-                {
-                    return Err(crate::error::DatspoolError::Configuration(format!(
-                        "snapshot rollback would remove a CA fingerprint in the external retirement anchor for cluster {cluster_id}; refusing restore"
-                    )));
                 }
             }
             for (key, required_watermark) in &local_archive_watermarks {
