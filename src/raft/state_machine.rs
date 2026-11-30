@@ -844,6 +844,16 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             cluster.previous_trust_bundle_fingerprint = existing.previous_trust_bundle_fingerprint;
             cluster.previous_trust_bundle_expires_at_ms =
                 existing.previous_trust_bundle_expires_at_ms;
+            // Re-registration may refresh endpoint/capabilities, never erase CA retirement history.
+            cluster
+                .retired_trust_bundle_fingerprints
+                .extend(existing.retired_trust_bundle_fingerprints);
+            cluster
+                .retired_trust_bundle_fingerprints
+                .iter_mut()
+                .for_each(|fingerprint| *fingerprint = fingerprint.to_ascii_lowercase());
+            cluster.retired_trust_bundle_fingerprints.sort();
+            cluster.retired_trust_bundle_fingerprints.dedup();
         }
         let key = format!("federated_cluster:{}", cluster.cluster_id);
         let data = serde_json::to_value(&cluster)?;
@@ -2396,16 +2406,6 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ))
             };
         }
-        match self.task_store.get_audit_retention_policy().await? {
-            Some(policy)
-                if policy.local_cluster_id == source_cluster_id
-                    && policy.peer_cluster_id == peer_cluster_id => {}
-            _ => {
-                return Ok(rejected(
-                    "bilateral audit retention policy is not enabled for this cluster pair; refusing prune",
-                ));
-            }
-        }
         let checkpoint = match self
             .task_store
             .get_audit_archive_checkpoint(&source_cluster_id)
@@ -2441,6 +2441,16 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             return Ok(rejected(
                 "bilateral archive watermarks, manifest digest, or peer Raft proof do not match; refusing prune",
             ));
+        }
+        match self.task_store.get_audit_retention_policy().await? {
+            Some(policy)
+                if policy.local_cluster_id == source_cluster_id
+                    && policy.peer_cluster_id == peer_cluster_id => {}
+            _ => {
+                return Ok(rejected(
+                    "bilateral audit retention policy is not enabled for this cluster pair; refusing prune",
+                ));
+            }
         }
         let Some(log_index) = self.applied_log_index else {
             return Ok(rejected(
@@ -7902,6 +7912,33 @@ mod tests {
             .await
             .unwrap();
         assert!(retirement.success, "{}", retirement.message);
+        let mut stale_registration = store
+            .get_federated_cluster("archive-peer")
+            .await
+            .unwrap()
+            .unwrap();
+        stale_registration.retired_trust_bundle_fingerprints.clear();
+        let re_registered = sm
+            .apply_command_at(
+                Command::UpsertFederatedCluster {
+                    cluster: stale_registration,
+                    request_id: "archive-peer-stale-reregister".into(),
+                    actor: "admin".into(),
+                },
+                13,
+            )
+            .await
+            .unwrap();
+        assert!(re_registered.success, "{}", re_registered.message);
+        assert!(
+            store
+                .get_federated_cluster("archive-peer")
+                .await
+                .unwrap()
+                .unwrap()
+                .retired_trust_bundle_fingerprints
+                .contains(&"b".repeat(64))
+        );
 
         let events = store.list_all_audit_events().await.unwrap();
         let through_log_index = events.last().unwrap().log_index;
@@ -7954,7 +7991,7 @@ mod tests {
             request_id: "archive-checkpoint-1".into(),
             actor: "approver".into(),
         };
-        assert!(sm.apply_command_at(checkpoint, 13).await.unwrap().success);
+        assert!(sm.apply_command_at(checkpoint, 14).await.unwrap().success);
 
         let prune_before_peer_ack = sm
             .apply_command_at(
@@ -7965,7 +8002,7 @@ mod tests {
                     request_id: "archive-prune-too-early".into(),
                     actor: "approver".into(),
                 },
-                14,
+                15,
             )
             .await
             .unwrap();
@@ -8066,7 +8103,7 @@ mod tests {
             .await
             .unwrap();
         assert!(pruned.success, "{}", pruned.message);
-        assert_eq!(pruned.data.as_ref().unwrap()["removed_events"], 2);
+        assert_eq!(pruned.data.as_ref().unwrap()["removed_events"], 3);
         assert!(
             store
                 .get_control_request("archive-peer-register")
