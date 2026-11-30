@@ -1509,17 +1509,17 @@ async fn run_six_member_child() {
         {
             let key: dataspool::archive_attestation::AuditorTrustKey =
                 serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                key.state,
-                dataspool::archive_attestation::AuditorTrustKeyState::Revoked,
-                "restarted Raft process must recover terminal auditor revocation"
-            );
-            assert!(key.raft_log_index > 0);
-            std::fs::write(
-                markers.join(format!("{cluster}.auditor-revoked-{member}-{process_id}")),
-                b"revoked-restored",
-            )
-            .unwrap();
+            // A follower can observe Pending/Active while the leader is still
+            // committing the remaining lifecycle entries. Only mark completion
+            // once the terminal Revoked record is applied locally.
+            if key.state == dataspool::archive_attestation::AuditorTrustKeyState::Revoked {
+                assert!(key.raft_log_index > 0);
+                std::fs::write(
+                    markers.join(format!("{cluster}.auditor-revoked-{member}-{process_id}")),
+                    b"revoked-restored",
+                )
+                .unwrap();
+            }
         }
         if !markers
             .join(format!("{cluster}.member-{member}-{process_id}.candidate"))
