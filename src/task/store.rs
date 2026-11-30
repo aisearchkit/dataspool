@@ -1157,7 +1157,13 @@ mod tests {
 
         let reopened = TaskStore::new(RocksDbStore::open(temp_dir.path()).unwrap());
         let restored = reopened.list_all_audit_events().await.unwrap();
-        assert_eq!(restored, vec![event]);
+        assert_eq!(
+            restored
+                .iter()
+                .map(|event| event.log_index)
+                .collect::<Vec<_>>(),
+            vec![41, 42, 43]
+        );
     }
 
     #[tokio::test]

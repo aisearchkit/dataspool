@@ -2521,16 +2521,22 @@ async fn bilateral_trust_rotation_coordinator_proves_new_leaves_and_activates_bo
         assert!(!peer.accepts_fingerprint(&old_leaf_fingerprint, deadline + 1));
     }
 
-    // Exercise the pre-activation rollback path after both peers have deployed
-    // and proved the candidate leaf, but before either CA is activated.
+    // Exercise the pre-activation rollback path with a third, never-retired CA.
+    // Reusing old_ca here would now be an invalid trust resurrection attempt.
+    let rollback_ca_pem = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/federation-rotation/ca.pem"),
+    )
+    .unwrap();
+    let rollback_leaf_fingerprint = rotation_new_client_fingerprint();
     let rollback_rotation = source_coordinator
         .start_rotation(
             "bilateral-ca-rollback-e2e",
             "target",
-            old_ca_pem.clone(),
-            old_ca_pem.clone(),
-            &old_leaf_fingerprint,
-            &old_leaf_fingerprint,
+            rollback_ca_pem.clone(),
+            rollback_ca_pem.clone(),
+            &rollback_leaf_fingerprint,
+            &rollback_leaf_fingerprint,
             60_000,
             "start-bilateral-rollback-test",
             "operator",
@@ -2545,27 +2551,22 @@ async fn bilateral_trust_rotation_coordinator_proves_new_leaves_and_activates_bo
         for (name, bytes) in [
             (
                 "server.pem",
-                include_bytes!("../../../tests/fixtures/federation-trust-bundle/old-server.pem")
-                    .as_slice(),
+                include_bytes!("../../../tests/fixtures/federation-rotation/server.pem").as_slice(),
             ),
             (
                 "server.key.pem",
-                include_bytes!(
-                    "../../../tests/fixtures/federation-trust-bundle/old-server.key.pem"
-                )
-                .as_slice(),
+                include_bytes!("../../../tests/fixtures/federation-rotation/server.key.pem")
+                    .as_slice(),
             ),
             (
                 "client.pem",
-                include_bytes!("../../../tests/fixtures/federation-trust-bundle/old-client.pem")
+                include_bytes!("../../../tests/fixtures/federation-rotation/new-client.pem")
                     .as_slice(),
             ),
             (
                 "client.key.pem",
-                include_bytes!(
-                    "../../../tests/fixtures/federation-trust-bundle/old-client.key.pem"
-                )
-                .as_slice(),
+                include_bytes!("../../../tests/fixtures/federation-rotation/new-client.key.pem")
+                    .as_slice(),
             ),
         ] {
             let next = directory.join(format!("{name}.rollback-next"));
