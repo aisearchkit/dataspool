@@ -1325,7 +1325,11 @@ impl FederatedTrustRotationCoordinator {
                 )
             })?;
         if verification.status != "verified"
-            || !crate::archive_attestation::valid_or_not_required(&verification)
+            || !crate::archive_attestation::valid_or_not_required_with_raft_store(
+                &verification,
+                self.store.kv_store(),
+            )
+            .await
             || !crate::audit_compliance::is_pinned_https_manifest_id(&peer_checkpoint.manifest_id)
             || verification.source_cluster_id != source_cluster_id
             || verification.peer_cluster_id != self.local_cluster_id

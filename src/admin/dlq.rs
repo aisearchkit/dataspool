@@ -163,6 +163,18 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             )
             .route("/metrics", get(metrics))
             .route("/api/v1/audit", get(list_audit_events_legacy))
+            .route(
+                "/api/v1/federation/auditor-trust-keys",
+                get(list_auditor_trust_keys).post(register_auditor_trust_key),
+            )
+            .route(
+                "/api/v1/federation/auditor-trust-keys/{key_id}/activate",
+                post(activate_auditor_trust_key),
+            )
+            .route(
+                "/api/v1/federation/auditor-trust-keys/{key_id}/revoke",
+                post(revoke_auditor_trust_key),
+            )
             .route("/api/v1/audit/page", get(list_audit_events_page))
             .route(
                 "/api/v1/audit/retention/{source_cluster_id}",
@@ -289,6 +301,165 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             .route("/admin/trust-rotations", get(trust_rotation_ui))
             .merge(api)
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterAuditorTrustKeyRequest {
+    key_id: String,
+    public_key_base64: String,
+    request_id: String,
+}
+
+async fn list_auditor_trust_keys<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(raft) = state.raft.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(
+                "Raft is required for auditor trust store reads",
+            )),
+        )
+            .into_response();
+    };
+    if let Err(error) = raft.ensure_quorum().await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(error.to_string())),
+        )
+            .into_response();
+    }
+    match state
+        .tasks
+        .kv_store()
+        .prefix_scan_cf(crate::storage::cf::META, b"auditor_trust_key:")
+        .await
+    {
+        Ok(rows) => {
+            let mut keys = Vec::with_capacity(rows.len());
+            for (_, bytes) in rows {
+                match serde_json::from_slice::<crate::archive_attestation::AuditorTrustKey>(&bytes)
+                {
+                    Ok(key) => keys.push(key),
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            }
+            (StatusCode::OK, Json(serde_json::json!({"keys": keys, "actor": request_actor(&headers), "raft_log_index": raft.last_applied_log_index()}))).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError::new(error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+async fn register_auditor_trust_key<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<RegisterAuditorTrustKeyRequest>,
+) -> Response {
+    let Some(raft) = state.raft.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(
+                "Raft is required for auditor trust store writes",
+            )),
+        )
+            .into_response();
+    };
+    match raft
+        .propose(Command::RegisterAuditorTrustKey {
+            key_id: body.key_id,
+            public_key_base64: body.public_key_base64,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: body.request_id,
+            actor: request_actor(&headers),
+        })
+        .await
+    {
+        Ok(response) if response.success => (StatusCode::OK, Json(response)).into_response(),
+        Ok(response) => (StatusCode::CONFLICT, Json(response)).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+async fn activate_auditor_trust_key<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(key_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<AuditRequestId>,
+) -> Response {
+    let Some(raft) = state.raft.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(
+                "Raft is required for auditor trust store writes",
+            )),
+        )
+            .into_response();
+    };
+    match raft
+        .propose(Command::ActivateAuditorTrustKey {
+            key_id,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: body.request_id,
+            actor: request_actor(&headers),
+        })
+        .await
+    {
+        Ok(response) if response.success => (StatusCode::OK, Json(response)).into_response(),
+        Ok(response) => (StatusCode::CONFLICT, Json(response)).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+async fn revoke_auditor_trust_key<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(key_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<AuditRequestId>,
+) -> Response {
+    let Some(raft) = state.raft.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(
+                "Raft is required for auditor trust store writes",
+            )),
+        )
+            .into_response();
+    };
+    match raft
+        .propose(Command::RevokeAuditorTrustKey {
+            key_id,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: body.request_id,
+            actor: request_actor(&headers),
+        })
+        .await
+    {
+        Ok(response) if response.success => (StatusCode::OK, Json(response)).into_response(),
+        Ok(response) => (StatusCode::CONFLICT, Json(response)).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditRequestId {
+    request_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2343,12 +2514,29 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
     let mut archive_failures = 0u64;
     let mut archive_stale = 0u64;
     let mut archive_verified_bytes = 0u64;
+    let mut valid_attestation_reports = std::collections::BTreeSet::new();
     for report in &archive_reports {
+        if crate::archive_attestation::valid_or_not_required_with_raft_store(
+            report,
+            state.tasks.kv_store(),
+        )
+        .await
+        {
+            valid_attestation_reports.insert((
+                report.source_cluster_id.clone(),
+                report.peer_cluster_id.clone(),
+                report.through_log_index,
+            ));
+        }
         let source = prometheus_label(&report.source_cluster_id);
         let peer = prometheus_label(&report.peer_cluster_id);
         let verified = i32::from(
             report.status == "verified"
-                && crate::archive_attestation::valid_or_not_required(report)
+                && valid_attestation_reports.contains(&(
+                    report.source_cluster_id.clone(),
+                    report.peer_cluster_id.clone(),
+                    report.through_log_index,
+                ))
                 && report.objects_checked > 0
                 && report.immutable_objects == report.objects_checked
                 && report.missing_objects == 0
@@ -2359,7 +2547,12 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
         let age = now_ms.saturating_sub(report.verified_at_ms).max(0) as f64 / 1000.0;
         let attestation_valid = i32::from(
             report.independent_attestation.is_some()
-                && crate::archive_attestation::verify(report).is_ok(),
+                && crate::archive_attestation::verify_with_raft_trust_store(
+                    report,
+                    state.tasks.kv_store(),
+                )
+                .await
+                .is_ok(),
         );
         if verified == 0 {
             archive_failures = archive_failures.saturating_add(1);
@@ -2415,7 +2608,7 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
                      checkpoint: &Option<crate::task::AuditArchiveCheckpoint>| {
             matches!((report, checkpoint), (Some(report), Some(checkpoint))
                 if report.status == "verified"
-                    && crate::archive_attestation::valid_or_not_required(report)
+                    && valid_attestation_reports.contains(&(report.source_cluster_id.clone(), report.peer_cluster_id.clone(), report.through_log_index))
                     && report.verified_at_ms >= now_ms.saturating_sub(86_400_000)
                     && report.through_log_index == checkpoint.through_log_index
                     && report.sha256 == checkpoint.sha256
@@ -2590,7 +2783,10 @@ async fn authorize<S: KvStore + Clone>(
     let method = request.method().clone();
     let path = request.uri().path();
     let is_manual_handoff = path.ends_with("/manual-handoff");
-    let is_safety_approval = path.ends_with("/authorize-activation") || path.ends_with("/retire");
+    let is_safety_approval = path.ends_with("/authorize-activation")
+        || path.ends_with("/retire")
+        || path.ends_with("/revoke")
+        || path.ends_with("/activate");
     let permitted = role.as_ref() == "admin"
         || (method == axum::http::Method::GET
             && matches!(role.as_ref(), "auditor" | "operator" | "approver"))

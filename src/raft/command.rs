@@ -358,6 +358,28 @@ pub enum Command {
         request_id: String,
         actor: String,
     },
+    /// Register an auditor key in Pending state; activation is a separate committed operation.
+    RegisterAuditorTrustKey {
+        key_id: String,
+        public_key_base64: String,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
+    /// Activate a previously registered auditor key.
+    ActivateAuditorTrustKey {
+        key_id: String,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
+    /// Irreversibly revoke an auditor key.
+    RevokeAuditorTrustKey {
+        key_id: String,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
     /// Prune archived audit payloads only after the local checkpoint and peer acknowledgement match.
     PruneAuditEvents {
         source_cluster_id: String,
@@ -622,6 +644,15 @@ impl Command {
                     "RecordAuditArchiveVerification({}, peer={}, status={})",
                     report.source_cluster_id, report.peer_cluster_id, report.status
                 )
+            }
+            Command::RegisterAuditorTrustKey { key_id, .. } => {
+                format!("RegisterAuditorTrustKey({key_id})")
+            }
+            Command::ActivateAuditorTrustKey { key_id, .. } => {
+                format!("ActivateAuditorTrustKey({key_id})")
+            }
+            Command::RevokeAuditorTrustKey { key_id, .. } => {
+                format!("RevokeAuditorTrustKey({key_id})")
             }
             Command::PruneAuditEvents {
                 source_cluster_id,

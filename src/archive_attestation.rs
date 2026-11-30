@@ -11,6 +11,7 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+use crate::storage::{KvStore, cf};
 use crate::task::AuditArchiveVerification;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +87,104 @@ fn signed_claims<'a>(
         storage_proofs: &attestation.storage_proofs,
         attested_at_ms: attestation.attested_at_ms,
     }
+}
+
+/// Raft-replicated lifecycle state for an auditor signing key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditorTrustKey {
+    pub key_id: String,
+    pub public_key_base64: String,
+    pub state: AuditorTrustKeyState,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub raft_log_index: u64,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditorTrustKeyState {
+    Pending,
+    Active,
+    Revoked,
+}
+
+impl AuditorTrustKey {
+    pub fn validate(key_id: &str, public_key_base64: &str, actor: &str) -> anyhow::Result<()> {
+        if key_id.trim().is_empty()
+            || key_id.len() > 128
+            || !key_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            anyhow::bail!("auditor trust key ID is invalid");
+        }
+        if actor.trim().is_empty() || actor.len() > 256 {
+            anyhow::bail!("auditor trust key actor is invalid");
+        }
+        if public_key_base64.len() > 64 {
+            anyhow::bail!("auditor public key encoding exceeds the maximum length");
+        }
+        let key = base64::engine::general_purpose::STANDARD.decode(public_key_base64)?;
+        if key.len() != 32 {
+            anyhow::bail!("auditor trust key must be a raw Ed25519 public key");
+        }
+        Ok(())
+    }
+}
+
+/// Verify an attestation against the Raft-replicated trust store in the metadata CF.
+/// The caller must first establish a quorum-confirmed linearizable read when serving an API read.
+pub async fn verify_with_raft_trust_store<S: KvStore>(
+    report: &AuditArchiveVerification,
+    store: &S,
+) -> anyhow::Result<()> {
+    let rows = store
+        .prefix_scan_cf(cf::META, b"auditor_trust_key:")
+        .await?;
+    let mut trusted = std::collections::BTreeMap::new();
+    let mut revoked = std::collections::BTreeSet::new();
+    for (storage_key, bytes) in rows {
+        let key: AuditorTrustKey = serde_json::from_slice(&bytes)?;
+        if key.raft_log_index == 0
+            || storage_key.as_ref() != format!("auditor_trust_key:{}", key.key_id).as_bytes()
+        {
+            anyhow::bail!(
+                "Raft auditor trust record has an invalid identity or missing commit index"
+            );
+        }
+        match key.state {
+            AuditorTrustKeyState::Active => {
+                AuditorTrustKey::validate(&key.key_id, &key.public_key_base64, &key.actor)?;
+                let attestation = report
+                    .independent_attestation
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("independent archive attestation is missing"))?;
+                if key.raft_log_index >= report.raft_log_index
+                    || attestation.attested_at_ms < key.updated_at_ms
+                {
+                    anyhow::bail!(
+                        "auditor key was not active when the archive attestation was issued"
+                    );
+                }
+                trusted.insert(key.key_id, key.public_key_base64);
+            }
+            AuditorTrustKeyState::Revoked => {
+                revoked.insert(key.key_id);
+            }
+            AuditorTrustKeyState::Pending => {}
+        }
+    }
+    let runtime_account = std::env::var("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID")
+        .map_err(|_| anyhow::anyhow!("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID is required"))?;
+    verify_with_trust_store_and_revocations(report, &trusted, &runtime_account, &revoked)
+}
+
+pub async fn valid_or_not_required_with_raft_store<S: KvStore>(
+    report: &AuditArchiveVerification,
+    store: &S,
+) -> bool {
+    !required() || verify_with_raft_trust_store(report, store).await.is_ok()
 }
 
 /// Canonical JSON payload signed by the independent KMS-backed auditor.

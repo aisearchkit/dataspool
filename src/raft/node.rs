@@ -62,6 +62,9 @@ pub(crate) fn normalize_command_timestamp(command: &mut Command) -> Result<()> {
         | Command::RecordCdcCutover { issued_at_ms, .. }
         | Command::RecordCdcPartitionedCutover { issued_at_ms, .. }
         | Command::FailShard { issued_at_ms, .. } => *issued_at_ms = now,
+        Command::RegisterAuditorTrustKey { at_ms, .. }
+        | Command::ActivateAuditorTrustKey { at_ms, .. }
+        | Command::RevokeAuditorTrustKey { at_ms, .. } => *at_ms = now,
         Command::UpdateFederatedMigrationProgress { at_ms, .. } => *at_ms = now,
         Command::RecordFederatedRemoteOperation { operation, .. } => operation.updated_at_ms = now,
         _ => {}
@@ -676,6 +679,66 @@ mod cluster_tests {
             .unwrap();
         assert!(created.success, "{}", created.message);
 
+        // Auditor trust lifecycle is committed once and replicated to every member.
+        use base64::Engine as _;
+        let auditor_public_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        for command in [
+            Command::RegisterAuditorTrustKey {
+                key_id: "process-auditor-key".into(),
+                public_key_base64: auditor_public_key,
+                at_ms: 1,
+                request_id: "raft-register-auditor".into(),
+                actor: "security-admin".into(),
+            },
+            Command::ActivateAuditorTrustKey {
+                key_id: "process-auditor-key".into(),
+                at_ms: 2,
+                request_id: "raft-activate-auditor".into(),
+                actor: "security-admin".into(),
+            },
+            Command::RevokeAuditorTrustKey {
+                key_id: "process-auditor-key".into(),
+                at_ms: 3,
+                request_id: "raft-revoke-auditor".into(),
+                actor: "security-admin".into(),
+            },
+        ] {
+            let response = leader.propose(command).await.unwrap();
+            assert!(response.success, "{}", response.message);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut replicated = true;
+                for store in &stores {
+                    let value = store
+                        .get_cf(
+                            crate::storage::cf::META,
+                            b"auditor_trust_key:process-auditor-key",
+                        )
+                        .await
+                        .unwrap();
+                    let Some(value) = value else {
+                        replicated = false;
+                        break;
+                    };
+                    let key: crate::archive_attestation::AuditorTrustKey =
+                        serde_json::from_slice(&value).unwrap();
+                    if key.state != crate::archive_attestation::AuditorTrustKeyState::Revoked
+                        || key.raft_log_index == 0
+                    {
+                        replicated = false;
+                        break;
+                    }
+                }
+                if replicated {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("auditor revocation must replicate to all Raft members");
+
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let mut replicated = true;
@@ -989,6 +1052,37 @@ mod cluster_tests {
                 node.set_peer_blocked(isolated_id, true).await;
             }
         }
+        // Commit a second auditor lifecycle while one member is isolated, then compact it into a snapshot.
+        let snapshot_key = "snapshot-catchup-auditor".to_string();
+        for command in [
+            Command::RegisterAuditorTrustKey {
+                key_id: snapshot_key.clone(),
+                public_key_base64: base64::engine::general_purpose::STANDARD.encode([5u8; 32]),
+                at_ms: 11,
+                request_id: "snapshot-auditor-register".into(),
+                actor: "security-admin".into(),
+            },
+            Command::ActivateAuditorTrustKey {
+                key_id: snapshot_key.clone(),
+                at_ms: 12,
+                request_id: "snapshot-auditor-activate".into(),
+                actor: "security-admin".into(),
+            },
+            Command::RevokeAuditorTrustKey {
+                key_id: snapshot_key.clone(),
+                at_ms: 13,
+                request_id: "snapshot-auditor-revoke".into(),
+                actor: "security-admin".into(),
+            },
+        ] {
+            let response = worker_node.propose(command).await.unwrap();
+            assert!(response.success, "{}", response.message);
+        }
+        nodes[leader_index]
+            .trigger_snapshot_and_purge()
+            .await
+            .unwrap();
+
         let recovery_task = TaskMeta::new("snapshot-recovery".into(), "{}".into(), "{}".into());
         let recovery_task_id = recovery_task.task_id;
         let recovery_shard = ShardMeta::new(recovery_task_id, 0, "{}".into());
@@ -1006,6 +1100,23 @@ mod cluster_tests {
             .trigger_snapshot_and_purge()
             .await
             .unwrap();
+        for store in &stores {
+            let value = store
+                .get_cf(
+                    crate::storage::cf::META,
+                    b"auditor_trust_key:process-auditor-key",
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let key: crate::archive_attestation::AuditorTrustKey =
+                serde_json::from_slice(&value).unwrap();
+            assert_eq!(
+                key.state,
+                crate::archive_attestation::AuditorTrustKeyState::Revoked,
+                "snapshot must retain terminal revocation"
+            );
+        }
 
         // Remove every inter-member path and verify that the current leader
         // cannot report a quorum-confirmed read. This is distinct from a
@@ -1024,6 +1135,34 @@ mod cluster_tests {
             nodes[leader_index].ensure_quorum().await.is_err(),
             "a fully partitioned Raft group must not report quorum availability"
         );
+        let isolated_write = tokio::time::timeout(
+            Duration::from_secs(5),
+            nodes[leader_index].propose(Command::RegisterAuditorTrustKey {
+                key_id: "partitioned-auditor-key".into(),
+                public_key_base64: base64::engine::general_purpose::STANDARD.encode([8u8; 32]),
+                at_ms: 10,
+                request_id: "partitioned-auditor-register".into(),
+                actor: "security-admin".into(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(isolated_write, Ok(Err(_)) | Err(_)),
+            "a Raft partition without quorum must not commit auditor trust mutations"
+        );
+        for store in &stores {
+            assert!(
+                store
+                    .get_cf(
+                        crate::storage::cf::META,
+                        b"auditor_trust_key:partitioned-auditor-key"
+                    )
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "partitioned auditor key must not appear in any replica"
+            );
+        }
         let isolated_follower_index = (leader_index + 1) % nodes.len();
         assert!(
             nodes[isolated_follower_index]
@@ -1081,6 +1220,21 @@ mod cluster_tests {
         })
         .await
         .expect("partitioned follower did not recover task state from snapshot");
+        let restored_key = stores[isolated_index]
+            .get_cf(
+                crate::storage::cf::META,
+                format!("auditor_trust_key:{snapshot_key}").as_bytes(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let restored_key: crate::archive_attestation::AuditorTrustKey =
+            serde_json::from_slice(&restored_key).unwrap();
+        assert_eq!(
+            restored_key.state,
+            crate::archive_attestation::AuditorTrustKeyState::Revoked,
+            "snapshot install must restore auditor key revocation"
+        );
 
         // Crash the leader. The remaining quorum must elect a new leader and
         // accept writes through a follower client without losing committed state.

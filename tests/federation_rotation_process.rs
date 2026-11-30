@@ -1495,6 +1495,32 @@ async fn run_six_member_child() {
             }
         }
         if !markers
+            .join(format!("{cluster}.auditor-revoked-{member}-{process_id}"))
+            .exists()
+            && let Some(bytes) = store
+                .kv_store()
+                .get_cf(
+                    dataspool::cf::META,
+                    format!("auditor_trust_key:process-auditor-key-{cluster}").as_bytes(),
+                )
+                .await
+                .unwrap()
+        {
+            let key: dataspool::archive_attestation::AuditorTrustKey =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                key.state,
+                dataspool::archive_attestation::AuditorTrustKeyState::Revoked,
+                "restarted Raft process must recover terminal auditor revocation"
+            );
+            assert!(key.raft_log_index > 0);
+            std::fs::write(
+                markers.join(format!("{cluster}.auditor-revoked-{member}-{process_id}")),
+                b"revoked-restored",
+            )
+            .unwrap();
+        }
+        if !markers
             .join(format!("{cluster}.member-{member}-{process_id}.candidate"))
             .exists()
             && let Some(state) = store.get_federated_cluster(peer_id).await.unwrap()
@@ -2318,6 +2344,47 @@ async fn run_six_member_child() {
                 )
                 .unwrap();
                 last_command = command;
+            } else if command == "auditor-lifecycle" {
+                use base64::Engine as _;
+                let key_id = format!("process-auditor-key-{cluster}");
+                let public_key_base64 =
+                    base64::engine::general_purpose::STANDARD.encode([cluster.as_bytes()[0]; 32]);
+                for command in [
+                    Command::RegisterAuditorTrustKey {
+                        key_id: key_id.clone(),
+                        public_key_base64,
+                        at_ms: 1,
+                        request_id: format!("register-{key_id}"),
+                        actor: "process-security-admin".into(),
+                    },
+                    Command::ActivateAuditorTrustKey {
+                        key_id: key_id.clone(),
+                        at_ms: 2,
+                        request_id: format!("activate-{key_id}"),
+                        actor: "process-security-admin".into(),
+                    },
+                    Command::RevokeAuditorTrustKey {
+                        key_id: key_id.clone(),
+                        at_ms: 3,
+                        request_id: format!("revoke-{key_id}"),
+                        actor: "process-security-admin".into(),
+                    },
+                ] {
+                    let result = node
+                        .propose(command)
+                        .await
+                        .expect("commit auditor trust lifecycle through Raft");
+                    assert!(result.success, "{}", result.message);
+                }
+                node.trigger_snapshot_and_purge()
+                    .await
+                    .expect("snapshot committed auditor revocation before leader crash");
+                std::fs::write(
+                    markers.join(format!("{cluster}.auditor-lifecycle-committed")),
+                    b"committed-and-snapshotted",
+                )
+                .unwrap();
+                last_command = command;
             } else if command == "stage" {
                 let now = chrono::Utc::now().timestamp_millis();
                 let old_ca = String::from_utf8(ROTATION_CA.to_vec()).unwrap();
@@ -2471,6 +2538,23 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
     }
 
     for (cluster, _, control, children) in &mut groups {
+        write_control(control, "auditor-lifecycle");
+        wait_for_file(
+            &markers.join(format!("{cluster}.auditor-lifecycle-committed")),
+            children,
+        )
+        .await;
+        for member in 0..3 {
+            let pid = children[member].id();
+            wait_for_file(
+                &markers.join(format!("{cluster}.auditor-revoked-{member}-{pid}")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    for (cluster, _, control, children) in &mut groups {
         write_control(control, "stage");
         wait_for_file(
             &markers.join(format!("{cluster}.stage-committed")),
@@ -2529,6 +2613,11 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
         .await;
         wait_for_file(
             &markers.join(format!("{cluster}.member-{member}-{pid}.candidate")),
+            &mut group.3,
+        )
+        .await;
+        wait_for_file(
+            &markers.join(format!("{cluster}.auditor-revoked-{member}-{pid}")),
             &mut group.3,
         )
         .await;
