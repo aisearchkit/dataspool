@@ -9083,13 +9083,17 @@ mod tests {
             .unwrap();
         assert!(fresh_report.success, "{}", fresh_report.message);
 
+        let candidate_pem =
+            include_str!("../../tests/fixtures/federation-rotation/ca.pem").to_string();
+        let candidate_fingerprint =
+            crate::federation::validate_trust_bundle(&candidate_pem).unwrap();
         let lifecycle_unblocked = restored_state_machine
             .apply_command_at(
                 Command::StageFederatedTrustBundle {
                     cluster_id: "archive-peer".into(),
                     current_fingerprint: "a".repeat(64),
-                    bundle_pem: "candidate-ca-material".into(),
-                    bundle_fingerprint: "f".repeat(64),
+                    bundle_pem: candidate_pem,
+                    bundle_fingerprint: candidate_fingerprint,
                     at_ms: chrono::Utc::now().timestamp_millis(),
                     request_id: "stage-after-dr-restore-verification".into(),
                     actor: "operator".into(),
