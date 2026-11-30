@@ -146,7 +146,7 @@ tests:
       - series: 'dataspool_audit_archive_independent_attestation_valid{source_cluster_id="source",peer_cluster_id="target"}'
         values: '0 0 0 0'
     alert_rule_test:
-      - eval_time: 2m
+      - eval_time: 3m
         alertname: DataspoolIndependentArchiveAttestationInvalid
         exp_alerts:
           - exp_labels:
@@ -154,6 +154,6 @@ tests:
             exp_annotations:
               summary: Independent WORM archive attestation is missing or invalid
               description: >-
-                The independent auditor signature is missing, untrusted, invalid, or does not
-                identify a separate cloud account. Audit pruning and CA lifecycle operations
+                The independent auditor signature is missing, untrusted, invalid, or lacks independent
+                multi-account/provider WORM proof. Audit pruning and CA lifecycle operations
                 must remain blocked until a fresh signed attestation is committed.
