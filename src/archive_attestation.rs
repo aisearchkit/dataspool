@@ -124,13 +124,54 @@ pub fn verify(report: &AuditArchiveVerification) -> anyhow::Result<()> {
             .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
     let runtime_account = std::env::var("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID")
         .map_err(|_| anyhow::anyhow!("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID is required"))?;
-    verify_with_trust_store(report, &trusted, &runtime_account)
+    let revoked = revoked_key_ids(
+        std::env::var("DATASPOOL_AUDIT_ATTESTATION_REVOKED_KEYS")
+            .ok()
+            .as_deref(),
+    )?;
+    verify_with_trust_store_and_revocations(report, &trusted, &runtime_account, &revoked)
+}
+
+fn revoked_key_ids(raw: Option<&str>) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let mut revoked = std::collections::BTreeSet::new();
+    let Some(raw) = raw else {
+        return Ok(revoked);
+    };
+    if raw.len() > 16 * 1024 {
+        anyhow::bail!("independent archive attestation revoked-key list exceeds 16 KiB");
+    }
+    for key_id in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if key_id.len() > 128
+            || !key_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+            })
+        {
+            anyhow::bail!("independent archive attestation revoked-key ID is invalid");
+        }
+        if !revoked.insert(key_id.to_string()) {
+            anyhow::bail!("independent archive attestation revoked-key list contains duplicates");
+        }
+    }
+    Ok(revoked)
 }
 
 fn verify_with_trust_store(
     report: &AuditArchiveVerification,
     trusted: &std::collections::BTreeMap<String, String>,
     runtime_account: &str,
+) -> anyhow::Result<()> {
+    verify_with_trust_store_and_revocations(report, trusted, runtime_account, &Default::default())
+}
+
+fn verify_with_trust_store_and_revocations(
+    report: &AuditArchiveVerification,
+    trusted: &std::collections::BTreeMap<String, String>,
+    runtime_account: &str,
+    revoked: &std::collections::BTreeSet<String>,
 ) -> anyhow::Result<()> {
     let attestation = report
         .independent_attestation
@@ -182,6 +223,9 @@ fn verify_with_trust_store(
             "independent WORM proof must cover at least two cloud accounts or two cloud providers"
         );
     }
+    if revoked.contains(&attestation.key_id) {
+        anyhow::bail!("independent archive attestation signing key ID has been revoked");
+    }
     let public_key = trusted
         .get(&attestation.key_id)
         .ok_or_else(|| anyhow::anyhow!("independent archive attestation key ID is not trusted"))?;
@@ -225,6 +269,11 @@ pub fn validate_configuration() -> anyhow::Result<()> {
             "independent archive attestation trust store must contain valid Ed25519 public keys"
         );
     }
+    revoked_key_ids(
+        std::env::var("DATASPOOL_AUDIT_ATTESTATION_REVOKED_KEYS")
+            .ok()
+            .as_deref(),
+    )?;
     if std::env::var("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID")
         .map_or(true, |value| value.trim().is_empty())
     {
@@ -484,6 +533,38 @@ mod tests {
         tampered.independent_attestation.as_mut().unwrap().signature =
             base64::engine::general_purpose::STANDARD.encode([0u8; 64]);
         assert!(verify_with_trust_store(&tampered, &trusted, "dataspool-account-001").is_err());
+    }
+
+    #[test]
+    fn revoked_attestation_key_is_rejected_even_if_public_key_remains_trusted() {
+        let (report, trusted) = signed_report();
+        let revoked = super::revoked_key_ids(Some("old-key, auditor-2026")).unwrap();
+        assert!(
+            super::verify_with_trust_store_and_revocations(
+                &report,
+                &trusted,
+                "dataspool-account-001",
+                &revoked,
+            )
+            .is_err()
+        );
+        assert!(
+            super::verify_with_trust_store_and_revocations(
+                &report,
+                &trusted,
+                "dataspool-account-001",
+                &Default::default(),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn revoked_key_configuration_rejects_duplicates_and_invalid_ids() {
+        assert!(super::revoked_key_ids(Some("key-a,key-b")).is_ok());
+        assert!(super::revoked_key_ids(Some("key-a,key-a")).is_err());
+        assert!(super::revoked_key_ids(Some("key-a,invalid key")).is_err());
+        assert!(super::revoked_key_ids(Some(&"x".repeat(16 * 1024 + 1))).is_err());
     }
 
     #[test]

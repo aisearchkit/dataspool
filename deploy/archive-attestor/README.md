@@ -40,11 +40,13 @@ DATASPOOL_AUDIT_ATTESTATION_REQUIRED=true
 DATASPOOL_AUDIT_ATTESTOR_URL=https://attestor.example.net/v1/attest
 DATASPOOL_AUDIT_ATTESTOR_BEARER_TOKEN=<same secret as auditor>
 DATASPOOL_AUDIT_ATTESTATION_TRUSTED_KEYS='{"archive-auditor-ed25519-2026":"<base64-raw-32-byte-public-key>"}'
+# Optional emergency denylist; comma-separated key IDs, applied on every Raft member.
+DATASPOOL_AUDIT_ATTESTATION_REVOKED_KEYS=
 DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID=<Dataspool runtime account>
 DATASPOOL_AUDIT_ARCHIVE_MIN_RETENTION_SECS=2592000
 ```
 
-Apply identical trust-store and enforcement configuration to every Raft member before enabling enforcement. Key revocation is performed by removing the key ID from every member's trust store; an attestation signed by a revoked key fails closed.
+Apply identical trust-store and enforcement configuration to every Raft member before enabling enforcement. Rotate keys with an overlap window: publish the new public key alongside the old key on every member, switch the auditor to the new KMS key, verify new attestations, then revoke the old key. Emergency revocation uses `DATASPOOL_AUDIT_ATTESTATION_REVOKED_KEYS` (comma-separated key IDs) on every member; revoked IDs are rejected even while their public keys remain in the trust map. Remove the old public key after the rollback window. A revoked ID must not be reused. Keep the trust map, revoked list, and enforcement flag identical across all Raft members; configuration drift is an operational fault and must block rollout.
 
 ## Fault-injection / recovery drill
 
@@ -54,6 +56,6 @@ Use dedicated disposable AWS/GCP test accounts and buckets only. For each fault,
 2. **Delete a mutable copy / challenge immutable retention:** first attempt to delete a retained GCS generation and require the provider to reject the operation. Then point a disposable test manifest at a missing generation and require the auditor to reject it. Separately point a test manifest at a copy in an unlocked bucket; the auditor must reject the bucket before issuing a proof. A correctly locked GCS bucket cannot be used to demonstrate successful deletion of a retained generation, because retention lock is designed to prevent that deletion.
 3. **Version/generation mismatch:** change one manifest replica URL to an old S3 `versionId` or GCS `generation`; the service must reject the missing/mismatched version or content digest.
 4. **Signature tampering:** alter one signed report claim or one byte of the returned signature; Dataspool `verify()` must reject it.
-5. **Auditor key revocation:** remove the KMS key ID from the Dataspool trusted-key map, then replay a previously valid attestation; Peer ACK, archive pruning, and CA lifecycle unlock must remain blocked.
+5. **Auditor key revocation:** add the KMS key ID to `DATASPOOL_AUDIT_ATTESTATION_REVOKED_KEYS` on every Dataspool member, then replay a previously valid attestation; Peer ACK, archive pruning, and CA lifecycle unlock must remain blocked even if the public key remains present for forensic verification.
 
 Do not perform IAM revocation, object deletion, or irreversible GCS retention locking in production accounts. This repository's CI runs deterministic signature/trust and build checks; a real AWS/GCP drill is only considered complete after the above sequence is run against provisioned cloud accounts and its evidence is retained. No live cloud credentials are embedded in this repository.

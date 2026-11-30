@@ -259,6 +259,7 @@ For backward-compatible rollout, signature enforcement is opt-in and defaults to
     DATASPOOL_AUDIT_ATTESTATION_REQUIRED=true
     DATASPOOL_AUDIT_ATTESTOR_URL=https://archive-auditor.example/v1/attest
     DATASPOOL_AUDIT_ATTESTATION_TRUSTED_KEYS='{"archive-auditor-2026":"<base64-ed25519-public-key>"}'
+    DATASPOOL_AUDIT_ATTESTATION_REVOKED_KEYS=
     DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID=<dataspool-runtime-account-id>
     DATASPOOL_AUDIT_ATTESTOR_BEARER_TOKEN=<secret-if-required>
 
