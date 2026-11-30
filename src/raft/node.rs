@@ -131,6 +131,13 @@ impl RaftNode {
     /// state machine from the bootstrap node. Existing Raft members and nodes
     /// with an applied marker are never cleared.
     pub async fn prepare_join(&self, task_store: &TaskStore<RocksDbStore>) -> Result<usize> {
+        crate::archive_attestation::verify_member_rejoin_attestation(self.node_id).map_err(
+            |error| {
+                DatspoolError::Configuration(format!(
+                    "recovered Raft member identity re-authentication failed: {error}"
+                ))
+            },
+        )?;
         if task_store.raft_applied_state().await?.is_some() {
             return Ok(0);
         }

@@ -1502,6 +1502,7 @@ dependencies = [
  "prost",
  "prost-types",
  "reqwest",
+ "ring",
  "rocksdb",
  "rustls",
  "rustls-pemfile",

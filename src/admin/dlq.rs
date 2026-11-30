@@ -2339,7 +2339,7 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     };
-    body.push_str("# HELP dataspool_audit_archive_verification_status Latest WORM archive verification status by source and peer (1=verified)\n# TYPE dataspool_audit_archive_verification_status gauge\n# HELP dataspool_audit_archive_verification_age_seconds Age of the latest WORM verification result\n# TYPE dataspool_audit_archive_verification_age_seconds gauge\n# HELP dataspool_audit_archive_verification_duration_seconds Duration of the latest WORM object verification\n# TYPE dataspool_audit_archive_verification_duration_seconds gauge\n# HELP dataspool_audit_archive_objects_checked Number of objects checked in the latest verification\n# TYPE dataspool_audit_archive_objects_checked gauge\n# HELP dataspool_audit_archive_bytes_checked Bytes read during the latest verification\n# TYPE dataspool_audit_archive_bytes_checked gauge\n# HELP dataspool_audit_archive_missing_objects Missing objects found in the latest verification\n# TYPE dataspool_audit_archive_missing_objects gauge\n# HELP dataspool_audit_archive_tampered_objects Altered or non-compliance-locked objects found in the latest verification\n# TYPE dataspool_audit_archive_tampered_objects gauge\n# HELP dataspool_audit_archive_verification_failures Number of peer archive verifications currently failing\n# TYPE dataspool_audit_archive_verification_failures gauge\n# HELP dataspool_audit_archive_verification_stale Number of peer verifications older than 24 hours\n# TYPE dataspool_audit_archive_verification_stale gauge\n# HELP dataspool_audit_archive_capacity_bytes Total archived bytes covered by the latest successful verification per peer\n# TYPE dataspool_audit_archive_capacity_bytes gauge\n");
+    body.push_str("# HELP dataspool_audit_archive_verification_status Latest WORM archive verification status by source and peer (1=verified)\n# TYPE dataspool_audit_archive_verification_status gauge\n# HELP dataspool_audit_archive_verification_age_seconds Age of the latest WORM verification result\n# TYPE dataspool_audit_archive_verification_age_seconds gauge\n# HELP dataspool_audit_archive_verification_duration_seconds Duration of the latest WORM object verification\n# TYPE dataspool_audit_archive_verification_duration_seconds gauge\n# HELP dataspool_audit_archive_objects_checked Number of objects checked in the latest verification\n# TYPE dataspool_audit_archive_objects_checked gauge\n# HELP dataspool_audit_archive_bytes_checked Bytes read during the latest verification\n# TYPE dataspool_audit_archive_bytes_checked gauge\n# HELP dataspool_audit_archive_missing_objects Missing objects found in the latest verification\n# TYPE dataspool_audit_archive_missing_objects gauge\n# HELP dataspool_audit_archive_tampered_objects Altered or non-compliance-locked objects found in the latest verification\n# TYPE dataspool_audit_archive_tampered_objects gauge\n# HELP dataspool_audit_archive_verification_failures Number of peer archive verifications currently failing\n# TYPE dataspool_audit_archive_verification_failures gauge\n# HELP dataspool_audit_archive_verification_stale Number of peer verifications older than 24 hours\n# TYPE dataspool_audit_archive_verification_stale gauge\n# HELP dataspool_audit_archive_capacity_bytes Total archived bytes covered by the latest successful verification per peer\n# TYPE dataspool_audit_archive_capacity_bytes gauge\n# HELP dataspool_audit_archive_independent_attestation_valid Whether the latest archive report has a valid independent Ed25519 attestation\n# TYPE dataspool_audit_archive_independent_attestation_valid gauge\n# HELP dataspool_audit_attestation_required Whether independent archive attestation is enforced by this process\n# TYPE dataspool_audit_attestation_required gauge\n");
     let mut archive_failures = 0u64;
     let mut archive_stale = 0u64;
     let mut archive_verified_bytes = 0u64;
@@ -2348,6 +2348,7 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
         let peer = prometheus_label(&report.peer_cluster_id);
         let verified = i32::from(
             report.status == "verified"
+                && crate::archive_attestation::valid_or_not_required(report)
                 && report.objects_checked > 0
                 && report.immutable_objects == report.objects_checked
                 && report.missing_objects == 0
@@ -2356,6 +2357,10 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
                 && report.error.is_none(),
         );
         let age = now_ms.saturating_sub(report.verified_at_ms).max(0) as f64 / 1000.0;
+        let attestation_valid = i32::from(
+            report.independent_attestation.is_some()
+                && crate::archive_attestation::verify(report).is_ok(),
+        );
         if verified == 0 {
             archive_failures = archive_failures.saturating_add(1);
         }
@@ -2365,9 +2370,10 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
         if verified == 1 && age <= 86_400.0 {
             archive_verified_bytes = archive_verified_bytes.saturating_add(report.bytes_checked);
         }
-        body.push_str(&format!("dataspool_audit_archive_verification_status{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {verified}\ndataspool_audit_archive_verification_age_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {age:.3}\ndataspool_audit_archive_verification_duration_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {:.3}\ndataspool_audit_archive_objects_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_bytes_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_missing_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_tampered_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\n", report.duration_ms as f64 / 1000.0, report.objects_checked, report.bytes_checked, report.missing_objects, report.tampered_objects));
+        body.push_str(&format!("dataspool_audit_archive_verification_status{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {verified}\ndataspool_audit_archive_verification_age_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {age:.3}\ndataspool_audit_archive_verification_duration_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {:.3}\ndataspool_audit_archive_objects_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_bytes_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_missing_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_tampered_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_independent_attestation_valid{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\n", report.duration_ms as f64 / 1000.0, report.objects_checked, report.bytes_checked, report.missing_objects, report.tampered_objects, attestation_valid));
     }
-    body.push_str(&format!("dataspool_audit_archive_verification_failures {archive_failures}\ndataspool_audit_archive_capacity_bytes {archive_verified_bytes}\n"));
+    let attestation_required = i32::from(crate::archive_attestation::required());
+    body.push_str(&format!("dataspool_audit_archive_verification_failures {archive_failures}\ndataspool_audit_archive_capacity_bytes {archive_verified_bytes}\ndataspool_audit_attestation_required {attestation_required}\n"));
     let retention_policies = match state.tasks.list_audit_retention_policies().await {
         Ok(policies) => policies,
         Err(error) => {
@@ -2409,6 +2415,7 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
                      checkpoint: &Option<crate::task::AuditArchiveCheckpoint>| {
             matches!((report, checkpoint), (Some(report), Some(checkpoint))
                 if report.status == "verified"
+                    && crate::archive_attestation::valid_or_not_required(report)
                     && report.verified_at_ms >= now_ms.saturating_sub(86_400_000)
                     && report.through_log_index == checkpoint.through_log_index
                     && report.sha256 == checkpoint.sha256

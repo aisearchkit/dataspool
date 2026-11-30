@@ -181,6 +181,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                         && ack.acknowledged_at_ms >= chrono::Utc::now().timestamp_millis().saturating_sub(24 * 60 * 60 * 1000)
                         && ack.actor == format!("federation-peer:{}", policy.peer_cluster_id)
                         && verification.status == "verified"
+                        && crate::archive_attestation::valid_or_not_required(verification)
                         && verification.source_cluster_id == policy.local_cluster_id
                         && verification.peer_cluster_id == policy.peer_cluster_id
                         && verification.through_log_index == checkpoint.through_log_index
@@ -2113,6 +2114,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 && ack.peer_raft_log_index > 0
                 && ack.actor == format!("federation-peer:{peer_cluster_id}")
                 && value.status == "verified"
+                && crate::archive_attestation::valid_or_not_required(value)
                 && value.source_cluster_id == local_cluster_id
                 && value.peer_cluster_id == peer_cluster_id
                 && value.through_log_index == checkpoint.through_log_index
@@ -2616,6 +2618,18 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "verification report does not match the current Raft archive checkpoint".into(),
             );
         }
+        if report.status == "verified"
+            && crate::archive_attestation::required()
+            && let Err(error) = crate::archive_attestation::verify(&report)
+        {
+            report.status = "failed".into();
+            report.error = Some(
+                format!("independent archive attestation rejected: {error}")
+                    .chars()
+                    .take(1024)
+                    .collect(),
+            );
+        }
         if report.status == "failed" && report.error.is_none() {
             report.error =
                 Some("external WORM archive verification failed without a diagnostic".into());
@@ -2801,6 +2815,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 && ack.acknowledged_at_ms >= now_ms.saturating_sub(24 * 60 * 60 * 1000);
             let archive_ready = matches!(verification, Some(ref value)
                 if value.status == "verified"
+                    && crate::archive_attestation::valid_or_not_required(value)
                     && value.source_cluster_id == source_cluster_id
                     && value.peer_cluster_id == policy.peer_cluster_id
                     && value.through_log_index == checkpoint.through_log_index
@@ -8503,6 +8518,7 @@ mod tests {
                         error: None,
                         request_id: String::new(),
                         raft_log_index: 0,
+                        independent_attestation: None,
                     }),
                     request_id: "archive-verification-1".into(),
                     actor: "system:audit-archive-verifier".into(),
@@ -8703,6 +8719,7 @@ mod tests {
                         error: None,
                         request_id: String::new(),
                         raft_log_index: 0,
+                        independent_attestation: None,
                     }),
                     request_id: "archive-verification-2".into(),
                     actor: "system:audit-archive-verifier".into(),
@@ -9073,6 +9090,7 @@ mod tests {
                         error: None,
                         request_id: String::new(),
                         raft_log_index: 0,
+                        independent_attestation: None,
                     }),
                     request_id: "dr-fresh-worm-verification".into(),
                     actor: "system:audit-archive-verifier".into(),
@@ -9686,6 +9704,7 @@ mod tests {
                     error: None,
                     request_id: format!("verification-{peer}"),
                     raft_log_index: 8,
+                    independent_attestation: None,
                 };
                 store
                     .save_control_batch(
@@ -9816,6 +9835,7 @@ mod tests {
                         error: None,
                         request_id: String::new(),
                         raft_log_index: 0,
+                        independent_attestation: None,
                     }),
                     request_id: "verify-rebound-manifest".into(),
                     actor: "system:audit-archive-verifier".into(),

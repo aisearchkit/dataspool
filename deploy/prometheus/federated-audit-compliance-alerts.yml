@@ -136,3 +136,15 @@ groups:
             longer matches the current checkpoint. Automatic watermark coordination is blocked;
             check peer reachability, peer-side object verification and Raft quorum.
           runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification
+
+      - alert: DataspoolIndependentArchiveAttestationInvalid
+        expr: dataspool_audit_attestation_required == 1 and dataspool_audit_archive_independent_attestation_valid == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Independent WORM archive attestation is missing or invalid
+          description: >-
+            The independent auditor signature is missing, untrusted, invalid, or lacks independent
+            multi-account/provider WORM proof. Audit pruning and CA lifecycle operations
+            must remain blocked until a fresh signed attestation is committed.

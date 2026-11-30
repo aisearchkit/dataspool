@@ -93,6 +93,8 @@ pub struct AuditArchiveVerification {
     pub error: Option<String>,
     pub request_id: String,
     pub raft_log_index: u64,
+    #[serde(default)]
+    pub independent_attestation: Option<crate::archive_attestation::IndependentArchiveAttestation>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

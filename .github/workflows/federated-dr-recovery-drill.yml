@@ -29,6 +29,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify independent WORM signatures and member identity re-authentication
+        run: cargo test --all-features --lib archive_attestation::tests -- --nocapture
+
       - name: Restore backup with independent retirement anchor and verify CA lifecycle unlock
         run: >-
           cargo test --all-features --lib

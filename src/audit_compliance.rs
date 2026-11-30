@@ -229,6 +229,7 @@ pub async fn verify_manifest(
         error: None,
         request_id: uuid::Uuid::new_v4().to_string(),
         raft_log_index: 0,
+        independent_attestation: None,
     };
     let result = async {
         if report.watermark_regressed {
@@ -299,6 +300,11 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
     bearer_token: Option<String>,
     shutdown: CancellationToken,
 ) {
+    if let Err(error) = crate::archive_attestation::validate_configuration() {
+        warn!(%error, "independent archive attestation configuration is invalid; archive verification remains fail-closed");
+    }
+    let attestation_endpoint = std::env::var("DATASPOOL_AUDIT_ATTESTOR_URL").ok();
+    let attestation_token = std::env::var("DATASPOOL_AUDIT_ATTESTOR_BEARER_TOKEN").ok();
     let interval = interval.max(Duration::from_secs(60));
     // Poll leadership independently from the verification interval so a newly
     // elected leader does not wait up to an hour for the next archive cycle.
@@ -347,6 +353,30 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
                 };
                 if let Ok(mut report) = verification {
                     report.peer_cluster_id = policy.peer_cluster_id.clone();
+                    if crate::archive_attestation::required() && report.status == "verified" {
+                        let attested = match attestation_endpoint.as_deref() {
+                            Some(endpoint) => {
+                                crate::archive_attestation::request_attestation(
+                                    &mut report,
+                                    endpoint,
+                                    attestation_token.as_deref(),
+                                )
+                                .await
+                            }
+                            None => Err(anyhow::anyhow!(
+                                "DATASPOOL_AUDIT_ATTESTOR_URL is not configured"
+                            )),
+                        };
+                        if let Err(error) = attested {
+                            report.status = "failed".into();
+                            report.error = Some(
+                                format!("independent archive attestation unavailable: {error}")
+                                    .chars()
+                                    .take(1024)
+                                    .collect(),
+                            );
+                        }
+                    }
                     let request_id = format!("archive-verify:{}", uuid::Uuid::new_v4());
                     let committed = tokio::select! {
                         _ = shutdown.cancelled() => return,
@@ -394,6 +424,30 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
                 };
                 if let Ok(mut report) = verification {
                     report.peer_cluster_id = local_cluster_id.clone();
+                    if crate::archive_attestation::required() && report.status == "verified" {
+                        let attested = match attestation_endpoint.as_deref() {
+                            Some(endpoint) => {
+                                crate::archive_attestation::request_attestation(
+                                    &mut report,
+                                    endpoint,
+                                    attestation_token.as_deref(),
+                                )
+                                .await
+                            }
+                            None => Err(anyhow::anyhow!(
+                                "DATASPOOL_AUDIT_ATTESTOR_URL is not configured"
+                            )),
+                        };
+                        if let Err(error) = attested {
+                            report.status = "failed".into();
+                            report.error = Some(
+                                format!("independent archive attestation unavailable: {error}")
+                                    .chars()
+                                    .take(1024)
+                                    .collect(),
+                            );
+                        }
+                    }
                     let request_id = format!("archive-verify:{}", uuid::Uuid::new_v4());
                     let committed = tokio::select! {
                         _ = shutdown.cancelled() => return,
