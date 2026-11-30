@@ -2308,8 +2308,8 @@ async fn bilateral_trust_rotation_coordinator_proves_new_leaves_and_activates_bo
     let target_through = target_events.last().unwrap().log_index;
     let source_digest = archive_digest(&source_events);
     let target_digest = archive_digest(&target_events);
-    let source_manifest = "worm://e2e/source/manifest-1";
-    let target_manifest = "worm://e2e/target/manifest-1";
+    let source_manifest = "https://archive.example/e2e/source/manifest-1.json?versionId=source-v1";
+    let target_manifest = "https://archive.example/e2e/target/manifest-1.json?versionId=target-v1";
     let source_checkpoint = source
         .node(source_leader)
         .propose(Command::RecordAuditArchiveCheckpoint {
@@ -2373,6 +2373,73 @@ async fn bilateral_trust_rotation_coordinator_proves_new_leaves_and_activates_bo
         source_imported_target.success,
         "{}",
         source_imported_target.message
+    );
+
+    // Each receiving cluster independently verifies the remote WORM manifest
+    // before it is allowed to attest to the source over mTLS.
+    let target_verified_source = target
+        .node(target_leader)
+        .propose(Command::RecordAuditArchiveVerification {
+            report: Box::new(crate::task::AuditArchiveVerification {
+                source_cluster_id: "source".into(),
+                peer_cluster_id: "target".into(),
+                through_log_index: source_through,
+                manifest_id: source_manifest.into(),
+                sha256: source_digest.clone(),
+                verified_at_ms: chrono::Utc::now().timestamp_millis(),
+                duration_ms: 11,
+                status: "verified".into(),
+                objects_checked: 1,
+                bytes_checked: 1024,
+                missing_objects: 0,
+                tampered_objects: 0,
+                immutable_objects: 1,
+                watermark_regressed: false,
+                error: None,
+                request_id: String::new(),
+                raft_log_index: 0,
+            }),
+            request_id: "target-verifies-source-archive".into(),
+            actor: "system:audit-archive-verifier".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        target_verified_source.success,
+        "{}",
+        target_verified_source.message
+    );
+    let source_verified_target = source
+        .node(source_leader)
+        .propose(Command::RecordAuditArchiveVerification {
+            report: Box::new(crate::task::AuditArchiveVerification {
+                source_cluster_id: "target".into(),
+                peer_cluster_id: "source".into(),
+                through_log_index: target_through,
+                manifest_id: target_manifest.into(),
+                sha256: target_digest.clone(),
+                verified_at_ms: chrono::Utc::now().timestamp_millis(),
+                duration_ms: 13,
+                status: "verified".into(),
+                objects_checked: 1,
+                bytes_checked: 2048,
+                missing_objects: 0,
+                tampered_objects: 0,
+                immutable_objects: 1,
+                watermark_regressed: false,
+                error: None,
+                request_id: String::new(),
+                raft_log_index: 0,
+            }),
+            request_id: "source-verifies-target-archive".into(),
+            actor: "system:audit-archive-verifier".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        source_verified_target.success,
+        "{}",
+        source_verified_target.message
     );
 
     let source_ack = target_coordinator

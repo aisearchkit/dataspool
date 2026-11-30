@@ -310,6 +310,7 @@ async fn main() -> Result<()> {
 
     let mut federation_task = None;
     let mut trust_rotation_task = None;
+    let mut audit_verification_task = None;
     if let (Some(config), Some(raft), Ok(local_cluster_id)) = (
         config.as_ref().filter(|value| value.server.tls.enabled),
         raft_node.as_ref(),
@@ -333,6 +334,28 @@ async fn main() -> Result<()> {
             private_key_file.clone(),
         ));
         api = api.with_trust_rotation_coordinator(coordinator.clone());
+        let verify_interval = std::env::var("DATASPOOL_AUDIT_ARCHIVE_VERIFY_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(3600);
+        let archive_token = std::env::var("DATASPOOL_AUDIT_ARCHIVE_BEARER_TOKEN").ok();
+        let verify_tasks = tasks.clone();
+        let verify_raft = Arc::new(raft.clone());
+        let verify_cluster = local_cluster_id.clone();
+        let verify_coordinator = coordinator.clone();
+        let verify_shutdown = shutdown.clone();
+        audit_verification_task = Some(tokio::spawn(async move {
+            dataspool::audit_compliance::run_until_cancelled(
+                verify_tasks,
+                verify_raft,
+                verify_cluster,
+                verify_coordinator,
+                std::time::Duration::from_secs(verify_interval),
+                archive_token,
+                verify_shutdown,
+            )
+            .await
+        }));
         let rotation_shutdown = shutdown.clone();
         trust_rotation_task = Some(tokio::spawn(async move {
             coordinator.run_until_cancelled(rotation_shutdown).await
@@ -383,6 +406,11 @@ async fn main() -> Result<()> {
     if let Some(federation) = federation_task {
         federation.await.map_err(|e| {
             DatspoolError::Internal(format!("Federation reconciler task failed: {e}"))
+        })?;
+    }
+    if let Some(verifier) = audit_verification_task {
+        verifier.await.map_err(|e| {
+            DatspoolError::Internal(format!("Audit archive verifier task failed: {e}"))
         })?;
     }
     if let Some(rotation) = trust_rotation_task {

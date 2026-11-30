@@ -26,6 +26,7 @@
 
 pub mod admin;
 pub mod agent;
+pub mod audit_compliance;
 pub mod comms;
 pub mod config;
 pub mod drivers;

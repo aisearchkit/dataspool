@@ -80,7 +80,11 @@ jobs:
           docker run --rm --entrypoint /bin/promtool -v "$PWD:/work" prom/prometheus:v3.5.0 \
             check rules /work/deploy/prometheus/federation-trust-rotation-alerts.yml
           docker run --rm --entrypoint /bin/promtool -v "$PWD:/work" prom/prometheus:v3.5.0 \
+            check rules /work/deploy/prometheus/federated-audit-compliance-alerts.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD:/work" prom/prometheus:v3.5.0 \
             test rules /work/deploy/prometheus/federation-trust-rotation-alerts.test.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD:/work" prom/prometheus:v3.5.0 \
+            test rules /work/deploy/prometheus/federated-audit-compliance-alerts.test.yml
       - name: Run federated CA lifecycle process-crash integration
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}

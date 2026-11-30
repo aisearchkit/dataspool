@@ -1,0 +1,139 @@
+rule_files:
+  - federated-audit-compliance-alerts.yml
+evaluation_interval: 30s
+
+tests:
+  - name: tampered or missing WORM object pages
+    interval: 30s
+    input_series:
+      - series: 'dataspool_audit_archive_verification_status{source_cluster_id="source",peer_cluster_id="target"}'
+        values: '0+0x4'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DataspoolAuditArchiveIntegrityFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: dataspool
+              component: audit-archive
+              source_cluster_id: source
+              peer_cluster_id: target
+            exp_annotations:
+              summary: External WORM audit archive verification failed
+              description: >-
+                The external manifest or one or more archive objects are missing, altered, or not
+                protected by an active S3 Object Lock COMPLIANCE retention period. Audit pruning and
+                CA lifecycle operations remain blocked. Restore the exact immutable object set and
+                rerun verification; never overwrite a committed manifest URL.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification
+
+  - name: stale archive verification warns
+    interval: 30s
+    input_series:
+      - series: 'dataspool_audit_archive_verification_age_seconds{source_cluster_id="source",peer_cluster_id="target"}'
+        values: '90000+0x12'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DataspoolAuditArchiveVerificationStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: dataspool
+              component: audit-archive
+              source_cluster_id: source
+              peer_cluster_id: target
+            exp_annotations:
+              summary: External WORM archive verification is older than 24 hours
+              description: >-
+                The latest object-level verification is stale. The CA lifecycle gate will reject
+                further changes until every configured peer archive has a fresh successful result.
+                Check the leader verifier and external archive endpoint.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification
+
+  - name: missing peer verification is critical
+    interval: 30s
+    input_series:
+      - series: 'dataspool_audit_archive_verification_missing'
+        values: '1+0x12'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DataspoolAuditArchiveVerificationMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: dataspool
+              component: audit-archive
+            exp_annotations:
+              summary: A configured peer has no external archive verification
+              description: >-
+                At least one enabled peer retention policy has no committed object-level verification.
+                Do not enable pruning or perform CA lifecycle operations until both sides verify the
+                same checkpoint and the mTLS acknowledgement is committed.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification
+
+  - name: unarchived backlog warns
+    interval: 30s
+    input_series:
+      - series: 'dataspool_audit_archive_unarchived_oldest_seconds'
+        values: '4000+0x12'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DataspoolAuditArchiveUnarchivedAuditBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: dataspool
+              component: audit-archive
+            exp_annotations:
+              summary: Business audit events are waiting for bilateral WORM verification
+              description: >-
+                The oldest business audit event is not covered by successful fresh verifications from
+                every configured peer. Check archive collection, checkpoint advancement, and mTLS
+                peer coordination.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification
+
+  - name: disaster recovery unlock wait alerts
+    interval: 30s
+    input_series:
+      - series: 'dataspool_dr_recovery_pending_unlock'
+        values: '1+0x12'
+      - series: 'dataspool_dr_recovery_pending_unlock_age_seconds'
+        values: '4000+0x12'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DataspoolDisasterRecoveryAwaitingArchiveVerification
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: dataspool
+              component: disaster-recovery
+            exp_annotations:
+              summary: Restored cluster is still waiting for fresh archive verification
+              description: >-
+                The cluster restored from an external retirement anchor but has not completed fresh
+                bilateral WORM verification and CA lifecycle unlock within one hour. Confirm peer
+                checkpoint replication, object-lock metadata, and mTLS re-attestation.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification
+
+  - name: stale peer archive acknowledgement is critical
+    interval: 30s
+    input_series:
+      - series: 'dataspool_audit_archive_peer_ack_fresh{source_cluster_id="source",peer_cluster_id="target"}'
+        values: '0+0x12'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DataspoolAuditArchivePeerAcknowledgementStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: dataspool
+              component: audit-archive
+              source_cluster_id: source
+              peer_cluster_id: target
+            exp_annotations:
+              summary: Peer has not freshly acknowledged the verified WORM archive
+              description: >-
+                The peer archive verification is missing or stale, or the mTLS acknowledgement no
+                longer matches the current checkpoint. Automatic watermark coordination is blocked;
+                check peer reachability, peer-side object verification and Raft quorum.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification

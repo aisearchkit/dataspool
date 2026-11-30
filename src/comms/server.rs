@@ -1769,7 +1769,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             || req.request_id.trim().is_empty()
             || req.request_id.len() > 128
             || req.manifest_id.trim().is_empty()
-            || req.manifest_id.len() > 512
+            || req.manifest_id.len() > 2048
             || req.sha256.len() != 64
             || !req.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         {

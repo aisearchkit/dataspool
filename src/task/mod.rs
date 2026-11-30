@@ -14,6 +14,7 @@ pub mod store;
 pub use meta::{NodeTaskAggregate, ShardCheckpoint, TaskAggregate, TaskMeta, TaskPriority};
 pub use shard::{ShardGenerator, ShardMeta, ShardingStrategy};
 pub use store::{
-    AuditArchiveCheckpoint, AuditEvent, AuditRetentionPolicy, NodeLoadMetric, OperationalMetrics,
+    AuditArchiveCheckpoint, AuditArchiveManifest, AuditArchiveObject, AuditArchiveVerification,
+    AuditEvent, AuditRetentionPolicy, DisasterRecoveryMetrics, NodeLoadMetric, OperationalMetrics,
     PeerAuditArchiveAck, RetirementRestoreAnchor, SlaAlert, TaskStore, TaskStoreSnapshot,
 };

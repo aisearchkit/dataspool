@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::Command;
 use crate::error::{DatspoolError, Result};
@@ -100,7 +100,31 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         log_index: u64,
     ) -> Result<CommandResponse> {
         let previous_index = self.applied_log_index.replace(log_index);
+        let lifecycle_command = matches!(
+            &cmd,
+            Command::StageFederatedTrustBundle { .. }
+                | Command::ActivateFederatedTrustBundle { .. }
+                | Command::RetireFederatedTrustBundle { .. }
+                | Command::AbortFederatedTrustBundle { .. }
+                | Command::CreateFederatedTrustRotation { .. }
+                | Command::AdvanceFederatedTrustRotation { .. }
+                | Command::StageFederatedCertificateRotation { .. }
+                | Command::CompleteFederatedCertificateRotation { .. }
+                | Command::AbortFederatedCertificateRotation { .. }
+                | Command::RollbackFederatedCertificateRotation { .. }
+        );
         let result = self.apply_command_inner(cmd).await;
+        if lifecycle_command
+            && matches!(result, Ok(ref response) if response.success)
+            && let Err(error) = self
+                .task_store
+                .record_disaster_recovery_unlocked(chrono::Utc::now().timestamp_millis())
+                .await
+        {
+            // Observability persistence must never roll back or fail a command
+            // that has already been committed and applied by Raft.
+            warn!(%error, "failed to persist disaster-recovery CA-unlock metric");
+        }
         self.applied_log_index = previous_index;
         result
     }
@@ -140,12 +164,36 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     .task_store
                     .latest_audit_index_requiring_archive()
                     .await?;
-                let ready = matches!((&checkpoint, &acknowledgement), (Some(checkpoint), Some(ack))
-                    if checkpoint.through_log_index == ack.through_log_index
+                let verification = self
+                    .task_store
+                    .get_audit_archive_verification(
+                        &policy.local_cluster_id,
+                        &policy.peer_cluster_id,
+                    )
+                    .await?;
+                let ready = matches!((&checkpoint, &acknowledgement, &verification), (Some(checkpoint), Some(ack), Some(verification))
+                    if ack.source_cluster_id == policy.local_cluster_id
+                        && ack.peer_cluster_id == policy.peer_cluster_id
+                        && checkpoint.through_log_index == ack.through_log_index
                         && checkpoint.sha256 == ack.sha256
                         && checkpoint.manifest_id == ack.manifest_id
                         && ack.peer_raft_log_index > 0
+                        && ack.acknowledged_at_ms >= chrono::Utc::now().timestamp_millis().saturating_sub(24 * 60 * 60 * 1000)
                         && ack.actor == format!("federation-peer:{}", policy.peer_cluster_id)
+                        && verification.status == "verified"
+                        && verification.source_cluster_id == policy.local_cluster_id
+                        && verification.peer_cluster_id == policy.peer_cluster_id
+                        && verification.through_log_index == checkpoint.through_log_index
+                        && verification.manifest_id == checkpoint.manifest_id
+                        && crate::audit_compliance::is_pinned_https_manifest_id(&checkpoint.manifest_id)
+                        && verification.sha256 == checkpoint.sha256
+                        && verification.immutable_objects > 0
+                        && verification.immutable_objects == verification.objects_checked
+                        && verification.missing_objects == 0
+                        && verification.tampered_objects == 0
+                        && !verification.watermark_regressed
+                        && verification.error.is_none()
+                        && verification.verified_at_ms >= chrono::Utc::now().timestamp_millis().saturating_sub(24 * 60 * 60 * 1000)
                         && latest_required.is_none_or(|index| checkpoint.through_log_index >= index));
                 if !ready {
                     return Ok(rejected(
@@ -706,6 +754,14 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     actor,
                 )
                 .await
+            }
+            Command::RecordAuditArchiveVerification {
+                report,
+                request_id,
+                actor,
+            } => {
+                self.apply_audit_archive_verification(*report, request_id, actor)
+                    .await
             }
             Command::PruneAuditEvents {
                 source_cluster_id,
@@ -2044,6 +2100,38 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             Some(value) => value,
             None => return Ok(rejected("peer archive acknowledgement is missing")),
         };
+        let verification = self
+            .task_store
+            .get_audit_archive_verification(&local_cluster_id, &peer_cluster_id)
+            .await?;
+        if !matches!(verification, Some(ref value)
+            if ack.source_cluster_id == local_cluster_id
+                && ack.peer_cluster_id == peer_cluster_id
+                && ack.through_log_index == checkpoint.through_log_index
+                && ack.sha256 == checkpoint.sha256
+                && ack.manifest_id == checkpoint.manifest_id
+                && ack.peer_raft_log_index > 0
+                && ack.actor == format!("federation-peer:{peer_cluster_id}")
+                && value.status == "verified"
+                && value.source_cluster_id == local_cluster_id
+                && value.peer_cluster_id == peer_cluster_id
+                && value.through_log_index == checkpoint.through_log_index
+                && value.manifest_id == checkpoint.manifest_id
+                && crate::audit_compliance::is_pinned_https_manifest_id(&checkpoint.manifest_id)
+                && value.sha256 == checkpoint.sha256
+                && value.verified_at_ms >= chrono::Utc::now().timestamp_millis().saturating_sub(24 * 60 * 60 * 1000)
+                && ack.acknowledged_at_ms >= chrono::Utc::now().timestamp_millis().saturating_sub(24 * 60 * 60 * 1000)
+                && value.immutable_objects > 0
+                && value.immutable_objects == value.objects_checked
+                && value.missing_objects == 0
+                && value.tampered_objects == 0
+                && !value.watermark_regressed
+                && value.error.is_none())
+        {
+            return Ok(rejected(
+                "fresh successful external WORM verification is required before enabling audit retention",
+            ));
+        }
         let latest_required = self
             .task_store
             .latest_audit_index_requiring_archive()
@@ -2092,14 +2180,17 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 checkpoint.through_log_index
             )),
         };
+        let policy_key = format!("audit_archive:policy:{local_cluster_id}:{peer_cluster_id}");
+        let policy_bytes = serde_json::to_vec(&policy)?;
+        let proof_update = self
+            .task_store
+            .build_audit_archive_proof_anchor_update(&policy_key, &policy_bytes)
+            .await?;
         self.task_store
             .save_control_batch(
                 &request_id,
                 &payload,
-                vec![(
-                    format!("audit_archive:policy:{local_cluster_id}:{peer_cluster_id}"),
-                    serde_json::to_vec(&policy)?,
-                )],
+                vec![(policy_key, policy_bytes), proof_update],
                 Some(event),
             )
             .await?;
@@ -2127,7 +2218,8 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             || actor.trim().is_empty()
             || actor.len() > 256
             || manifest_id.trim().is_empty()
-            || manifest_id.len() > 512
+            || manifest_id.len() > 2048
+            || !crate::audit_compliance::is_pinned_https_manifest_id(&manifest_id)
             || sha256.len() != 64
             || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -2168,10 +2260,31 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         if let Some(previous) = &previous
             && through_log_index == previous.through_log_index
         {
-            if sha256 != previous.sha256 || manifest_id != previous.manifest_id {
+            if sha256 != previous.sha256 {
                 return Ok(rejected(
-                    "same audit archive watermark cannot be rebound to another digest or manifest",
+                    "same audit archive watermark cannot be rebound to another digest",
                 ));
+            }
+            if manifest_id != previous.manifest_id {
+                let verified_reports = self.task_store.list_audit_archive_verifications().await?;
+                let peer_acks = self.task_store.list_peer_audit_archive_acks().await?;
+                let previously_attested = verified_reports.iter().any(|report| {
+                    report.source_cluster_id == source_cluster_id
+                        && report.status == "verified"
+                        && report.through_log_index == previous.through_log_index
+                        && report.sha256 == previous.sha256
+                        && report.manifest_id == previous.manifest_id
+                }) || peer_acks.iter().any(|ack| {
+                    ack.source_cluster_id == source_cluster_id
+                        && ack.through_log_index == previous.through_log_index
+                        && ack.sha256 == previous.sha256
+                        && ack.manifest_id == previous.manifest_id
+                });
+                if previously_attested {
+                    return Ok(rejected(
+                        "a previously verified or peer-acknowledged archive watermark cannot be rebound to another manifest",
+                    ));
+                }
             }
         } else if !is_peer_stream {
             let archive_events: Vec<_> = self
@@ -2237,14 +2350,25 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             outcome: "committed".into(),
             details: Some(format!("manifest={manifest_id};sha256={sha256}")),
         };
+        let checkpoint_key = format!("audit_archive:checkpoint:{source_cluster_id}");
+        let checkpoint_bytes = serde_json::to_vec(&checkpoint)?;
+        let anchor_update = self
+            .task_store
+            .build_audit_archive_watermark_anchor_update(&checkpoint_key, through_log_index)
+            .await?;
+        let proof_update = self
+            .task_store
+            .build_audit_archive_proof_anchor_update(&checkpoint_key, &checkpoint_bytes)
+            .await?;
         self.task_store
             .save_control_batch(
                 &request_id,
                 &payload,
-                vec![(
-                    format!("audit_archive:checkpoint:{source_cluster_id}"),
-                    serde_json::to_vec(&checkpoint)?,
-                )],
+                vec![
+                    (checkpoint_key, checkpoint_bytes),
+                    anchor_update,
+                    proof_update,
+                ],
                 Some(event),
             )
             .await?;
@@ -2280,7 +2404,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             || actor.trim().is_empty()
             || actor.len() > 256
             || manifest_id.trim().is_empty()
-            || manifest_id.len() > 512
+            || manifest_id.len() > 2048
             || sha256.len() != 64
             || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -2336,6 +2460,16 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     "peer archive acknowledgement cannot move backwards",
                 ));
             }
+            if through_log_index == previous.through_log_index
+                && peer_raft_log_index < previous.peer_raft_log_index
+            {
+                return Ok(rejected("peer Raft proof index cannot move backwards"));
+            }
+            if at_ms < previous.acknowledged_at_ms {
+                return Ok(rejected(
+                    "peer archive acknowledgement timestamp cannot move backwards",
+                ));
+            }
             if through_log_index > previous.through_log_index
                 && peer_raft_log_index <= previous.peer_raft_log_index
             {
@@ -2348,6 +2482,19 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             {
                 return Ok(rejected(
                     "same peer archive watermark cannot be rebound to another digest or manifest",
+                ));
+            }
+            const PEER_ACK_REFRESH_AFTER_MS: i64 = 12 * 60 * 60 * 1000;
+            if through_log_index == previous.through_log_index
+                && peer_raft_log_index == previous.peer_raft_log_index
+                && at_ms.saturating_sub(previous.acknowledged_at_ms) < PEER_ACK_REFRESH_AFTER_MS
+            {
+                self.task_store
+                    .save_control_batch(&request_id, &payload, Vec::new(), None)
+                    .await?;
+                return Ok(accepted(
+                    "Peer archive acknowledgement is still current",
+                    serde_json::to_value(previous)?,
                 ));
             }
         }
@@ -2379,17 +2526,187 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             outcome: "committed".into(),
             details: Some(format!("manifest={manifest_id};sha256={sha256}")),
         };
+        let ack_bytes = serde_json::to_vec(&ack)?;
+        let anchor_update = self
+            .task_store
+            .build_audit_archive_watermark_anchor_update(&key, through_log_index)
+            .await?;
+        let proof_update = self
+            .task_store
+            .build_audit_archive_proof_anchor_update(&key, &ack_bytes)
+            .await?;
         self.task_store
             .save_control_batch(
                 &request_id,
                 &payload,
-                vec![(key, serde_json::to_vec(&ack)?)],
+                vec![(key, ack_bytes), anchor_update, proof_update],
                 Some(event),
             )
             .await?;
         Ok(accepted(
             "Peer archive acknowledgement committed",
             serde_json::to_value(ack)?,
+        ))
+    }
+
+    async fn apply_audit_archive_verification(
+        &self,
+        mut report: crate::task::AuditArchiveVerification,
+        request_id: String,
+        actor: String,
+    ) -> Result<CommandResponse> {
+        if report.source_cluster_id.trim().is_empty()
+            || report.source_cluster_id.len() > 128
+            || report.peer_cluster_id.trim().is_empty()
+            || report.peer_cluster_id.len() > 128
+            || report.source_cluster_id == report.peer_cluster_id
+            || report.manifest_id.trim().is_empty()
+            || report.manifest_id.len() > 2048
+            || (report.status == "verified"
+                && !crate::audit_compliance::is_pinned_https_manifest_id(&report.manifest_id))
+            || report.sha256.len() != 64
+            || !report.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || report.objects_checked > 10_000
+            || report.missing_objects > 10_000
+            || report.tampered_objects > 10_000
+            || report.immutable_objects > report.objects_checked
+            || request_id.trim().is_empty()
+            || request_id.len() > 128
+            || actor != "system:audit-archive-verifier"
+            || !matches!(report.status.as_str(), "verified" | "failed")
+            || report
+                .error
+                .as_ref()
+                .is_some_and(|value| value.len() > 1024)
+        {
+            return Ok(rejected("invalid audit archive verification report"));
+        }
+        let mut idempotency_report = report.clone();
+        idempotency_report.request_id.clear();
+        idempotency_report.raft_log_index = 0;
+        let report_digest = sha2::Sha256::digest(serde_json::to_vec(&idempotency_report)?);
+        let report_digest = report_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let payload = format!("audit-archive-verification:{report_digest}");
+        if let Some(existing) = self.task_store.get_control_request(&request_id).await? {
+            return if existing == payload {
+                Ok(accepted(
+                    "Audit archive verification already committed",
+                    serde_json::json!({"request_id": request_id}),
+                ))
+            } else {
+                Ok(rejected(
+                    "request_id was already used with a different verification payload",
+                ))
+            };
+        }
+        let checkpoint = self
+            .task_store
+            .get_audit_archive_checkpoint(&report.source_cluster_id)
+            .await?;
+        if !matches!(checkpoint, Some(ref value)
+            if value.through_log_index == report.through_log_index
+                && value.manifest_id == report.manifest_id
+                && value.sha256 == report.sha256)
+        {
+            report.status = "failed".into();
+            report.error = Some(
+                "verification report does not match the current Raft archive checkpoint".into(),
+            );
+        }
+        if report.status == "failed" && report.error.is_none() {
+            report.error =
+                Some("external WORM archive verification failed without a diagnostic".into());
+        }
+        if report.status == "verified"
+            && (report.watermark_regressed
+                || report.objects_checked == 0
+                || report.immutable_objects != report.objects_checked
+                || report.missing_objects != 0
+                || report.tampered_objects != 0
+                || report.error.is_some()
+                || report.verified_at_ms
+                    > chrono::Utc::now()
+                        .timestamp_millis()
+                        .saturating_add(5 * 60 * 1000))
+        {
+            report.status = "failed".into();
+            report.error = Some(
+                "verification success claims incomplete integrity or WORM Object Lock proof".into(),
+            );
+        }
+        if let Some(previous) = self
+            .task_store
+            .get_audit_archive_verification(&report.source_cluster_id, &report.peer_cluster_id)
+            .await?
+        {
+            if report.verified_at_ms < previous.verified_at_ms {
+                return Ok(rejected(
+                    "archive verification timestamp cannot move backwards",
+                ));
+            }
+            if report.through_log_index < previous.through_log_index {
+                report.status = "failed".into();
+                report.watermark_regressed = true;
+                report.error = Some(
+                    "verification watermark regressed behind the last committed verification"
+                        .into(),
+                );
+            }
+        }
+        let Some(log_index) = self.applied_log_index else {
+            return Ok(rejected(
+                "archive verification requires a committed Raft log index",
+            ));
+        };
+        report.raft_log_index = log_index;
+        report.request_id = request_id.clone();
+        let event = crate::task::AuditEvent {
+            log_index,
+            actor,
+            request_id: request_id.clone(),
+            action: "audit.archive_verification".into(),
+            resource_id: format!("{}:{}", report.source_cluster_id, report.peer_cluster_id),
+            from_state: "unverified".into(),
+            to_state: report.status.clone(),
+            occurred_at_ms: report.verified_at_ms,
+            outcome: if report.status == "verified" {
+                "committed"
+            } else {
+                "failed"
+            }
+            .into(),
+            details: Some(format!(
+                "watermark={};manifest_id={};sha256={};objects={};bytes={};missing={};tampered={};immutable={};duration_ms={};error={}",
+                report.through_log_index,
+                report.manifest_id,
+                report.sha256,
+                report.objects_checked,
+                report.bytes_checked,
+                report.missing_objects,
+                report.tampered_objects,
+                report.immutable_objects,
+                report.duration_ms,
+                report.error.as_deref().unwrap_or("none")
+            )),
+        };
+        let key = format!(
+            "audit_archive:verification:{}:{}",
+            report.source_cluster_id, report.peer_cluster_id
+        );
+        self.task_store
+            .save_control_batch(
+                &request_id,
+                &payload,
+                vec![(key, serde_json::to_vec(&report)?)],
+                Some(event),
+            )
+            .await?;
+        Ok(accepted(
+            "Audit archive verification result committed",
+            serde_json::to_value(report)?,
         ))
     }
 
@@ -2426,53 +2743,96 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ))
             };
         }
-        let checkpoint = match self
+        let policies = self
             .task_store
-            .get_audit_archive_checkpoint(&source_cluster_id)
+            .list_audit_retention_policies()
             .await?
-        {
-            Some(value) => value,
-            None => {
-                return Ok(rejected(
-                    "audit archive checkpoint is missing; refusing prune",
-                ));
-            }
-        };
-        let ack = match self
-            .task_store
-            .get_peer_audit_archive_ack(&source_cluster_id, &peer_cluster_id)
-            .await?
-        {
-            Some(value) => value,
-            None => {
-                return Ok(rejected(
-                    "peer archive acknowledgement is missing; refusing prune",
-                ));
-            }
-        };
-        if checkpoint.through_log_index < through_log_index
-            || ack.through_log_index < through_log_index
-            || checkpoint.through_log_index != ack.through_log_index
-            || checkpoint.sha256 != ack.sha256
-            || checkpoint.manifest_id != ack.manifest_id
-            || ack.peer_raft_log_index == 0
-            || ack.actor != format!("federation-peer:{peer_cluster_id}")
+            .into_iter()
+            .filter(|policy| policy.local_cluster_id == source_cluster_id)
+            .collect::<Vec<_>>();
+        if policies.is_empty()
+            || !policies
+                .iter()
+                .any(|policy| policy.peer_cluster_id == peer_cluster_id)
         {
             return Ok(rejected(
-                "bilateral archive watermarks, manifest digest, or peer Raft proof do not match; refusing prune",
+                "bilateral audit retention policy is not enabled for the requested cluster pair; refusing prune",
             ));
         }
-        match self
-            .task_store
-            .get_audit_retention_policy(&source_cluster_id, &peer_cluster_id)
-            .await?
-        {
-            Some(_) => {}
-            None => {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut safe_through_log_index = u64::MAX;
+        let mut selected_checkpoint = None;
+        for policy in &policies {
+            let checkpoint = match self
+                .task_store
+                .get_audit_archive_checkpoint(&source_cluster_id)
+                .await?
+            {
+                Some(value) => value,
+                None => {
+                    return Ok(rejected(
+                        "local audit archive checkpoint is missing; refusing prune",
+                    ));
+                }
+            };
+            let ack = match self
+                .task_store
+                .get_peer_audit_archive_ack(&source_cluster_id, &policy.peer_cluster_id)
+                .await?
+            {
+                Some(value) => value,
+                None => {
+                    return Ok(rejected(
+                        "at least one configured peer archive acknowledgement is missing; refusing multi-peer prune",
+                    ));
+                }
+            };
+            let verification = self
+                .task_store
+                .get_audit_archive_verification(&source_cluster_id, &policy.peer_cluster_id)
+                .await?;
+            let peer_ready = ack.source_cluster_id == source_cluster_id
+                && ack.peer_cluster_id == policy.peer_cluster_id
+                && ack.actor == format!("federation-peer:{}", policy.peer_cluster_id)
+                && ack.through_log_index == checkpoint.through_log_index
+                && ack.sha256 == checkpoint.sha256
+                && ack.manifest_id == checkpoint.manifest_id
+                && ack.peer_raft_log_index > 0
+                && ack.acknowledged_at_ms >= now_ms.saturating_sub(24 * 60 * 60 * 1000);
+            let archive_ready = matches!(verification, Some(ref value)
+                if value.status == "verified"
+                    && value.source_cluster_id == source_cluster_id
+                    && value.peer_cluster_id == policy.peer_cluster_id
+                    && value.through_log_index == checkpoint.through_log_index
+                    && value.manifest_id == checkpoint.manifest_id
+                    && crate::audit_compliance::is_pinned_https_manifest_id(&checkpoint.manifest_id)
+                    && value.sha256 == checkpoint.sha256
+                    && value.immutable_objects > 0
+                    && value.immutable_objects == value.objects_checked
+                    && value.missing_objects == 0
+                    && value.tampered_objects == 0
+                    && !value.watermark_regressed
+                    && value.error.is_none()
+                    && value.verified_at_ms >= now_ms.saturating_sub(24 * 60 * 60 * 1000));
+            if !peer_ready || !archive_ready {
                 return Ok(rejected(
-                    "bilateral audit retention policy is not enabled for this cluster pair; refusing prune",
+                    "at least one configured peer lacks a fresh matching WORM verification and mTLS acknowledgement; refusing multi-peer prune",
                 ));
             }
+            safe_through_log_index = safe_through_log_index.min(checkpoint.through_log_index);
+            if policy.peer_cluster_id == peer_cluster_id {
+                selected_checkpoint = Some(checkpoint);
+            }
+        }
+        let Some(checkpoint) = selected_checkpoint else {
+            return Ok(rejected(
+                "requested peer archive proof is missing; refusing prune",
+            ));
+        };
+        if through_log_index > safe_through_log_index {
+            return Ok(rejected(
+                "requested prune watermark exceeds the minimum bilateral peer watermark; refusing prune",
+            ));
         }
         let Some(log_index) = self.applied_log_index else {
             return Ok(rejected(
@@ -2490,7 +2850,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             occurred_at_ms: at_ms,
             outcome: "committed".into(),
             details: Some(format!(
-                "peer={peer_cluster_id};manifest={}",
+                "peer={peer_cluster_id};manifest={};safe_through_log_index={safe_through_log_index}",
                 checkpoint.manifest_id
             )),
         };
@@ -2500,7 +2860,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             .await?;
         Ok(accepted(
             "Archived audit events pruned",
-            serde_json::json!({"through_log_index": through_log_index, "removed_events": removed, "idempotency_records_retained": true}),
+            serde_json::json!({"through_log_index": through_log_index, "safe_through_log_index": safe_through_log_index, "peer_count": policies.len(), "removed_events": removed, "idempotency_records_retained": true}),
         ))
     }
 
@@ -7961,6 +8321,9 @@ mod tests {
                 .retired_trust_bundle_fingerprints
                 .contains(&"b".repeat(64))
         );
+        // This backup includes the retired CA fingerprint but predates every
+        // archive checkpoint, so only the independent watermark anchor can reject it.
+        let stale_watermark_backup = store.export_snapshot().await.unwrap();
 
         let events = store.list_all_audit_events().await.unwrap();
         let through_log_index = events.last().unwrap().log_index;
@@ -7980,7 +8343,8 @@ mod tests {
                     source_cluster_id: "archive-peer".into(),
                     through_log_index: 500,
                     sha256: "c".repeat(64),
-                    manifest_id: "peer-worm-manifest-0001".into(),
+                    manifest_id: "https://archive.example/manifests/peer.json?versionId=peer-v1"
+                        .into(),
                     at_ms: 1_700_000_000_000,
                     request_id: "archive-peer-stream-checkpoint".into(),
                     actor: "approver".into(),
@@ -8008,7 +8372,7 @@ mod tests {
             source_cluster_id: "archive-local".into(),
             through_log_index,
             sha256: sha256.clone(),
-            manifest_id: "worm-manifest-0001".into(),
+            manifest_id: "https://archive.example/manifests/local-1.json?versionId=local-v1".into(),
             at_ms: 1_700_000_000_000,
             request_id: "archive-checkpoint-1".into(),
             actor: "approver".into(),
@@ -8041,9 +8405,9 @@ mod tests {
             peer_cluster_id: "archive-peer".into(),
             through_log_index,
             sha256: sha256.clone(),
-            manifest_id: "worm-manifest-0001".into(),
+            manifest_id: "https://archive.example/manifests/local-1.json?versionId=local-v1".into(),
             peer_raft_log_index: 77,
-            at_ms: 1_700_000_000_001,
+            at_ms: chrono::Utc::now().timestamp_millis(),
             request_id: "archive-peer-ack-1".into(),
             actor: "federation-peer:archive-peer".into(),
         };
@@ -8111,7 +8475,58 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(enabled.success, "{}", enabled.message);
+        assert!(!enabled.success);
+        assert!(enabled.message.contains("external WORM verification"));
+        let verified = sm
+            .apply_command_at(
+                Command::RecordAuditArchiveVerification {
+                    report: Box::new(crate::task::AuditArchiveVerification {
+                        source_cluster_id: "archive-local".into(),
+                        peer_cluster_id: "archive-peer".into(),
+                        through_log_index,
+                        manifest_id:
+                            "https://archive.example/manifests/local-1.json?versionId=local-v1"
+                                .into(),
+                        sha256: sha256.clone(),
+                        verified_at_ms: chrono::Utc::now().timestamp_millis(),
+                        duration_ms: 37,
+                        status: "verified".into(),
+                        objects_checked: 2,
+                        bytes_checked: 4096,
+                        missing_objects: 0,
+                        tampered_objects: 0,
+                        immutable_objects: 2,
+                        watermark_regressed: false,
+                        error: None,
+                        request_id: String::new(),
+                        raft_log_index: 0,
+                    }),
+                    request_id: "archive-verification-1".into(),
+                    actor: "system:audit-archive-verifier".into(),
+                },
+                21,
+            )
+            .await
+            .unwrap();
+        assert!(verified.success, "{}", verified.message);
+        let enabled_after_verification = sm
+            .apply_command_at(
+                Command::EnableBilateralAuditRetention {
+                    local_cluster_id: "archive-local".into(),
+                    peer_cluster_id: "archive-peer".into(),
+                    at_ms: 1_700_000_000_002,
+                    request_id: "archive-policy-enable-after-verification".into(),
+                    actor: "approver".into(),
+                },
+                22,
+            )
+            .await
+            .unwrap();
+        assert!(
+            enabled_after_verification.success,
+            "{}",
+            enabled_after_verification.message
+        );
 
         let pruned = sm
             .apply_command_at(
@@ -8123,7 +8538,7 @@ mod tests {
                     request_id: "archive-prune-committed".into(),
                     actor: "approver".into(),
                 },
-                21,
+                23,
             )
             .await
             .unwrap();
@@ -8170,12 +8585,13 @@ mod tests {
                     source_cluster_id: "archive-local".into(),
                     through_log_index: next_through,
                     sha256: next_sha256,
-                    manifest_id: "worm-manifest-0002".into(),
+                    manifest_id:
+                        "https://archive.example/manifests/local-2.json?versionId=local-v2".into(),
                     at_ms: 1_700_000_000_003,
                     request_id: "archive-checkpoint-2".into(),
                     actor: "approver".into(),
                 },
-                22,
+                24,
             )
             .await
             .unwrap();
@@ -8193,7 +8609,7 @@ mod tests {
                     request_id: "archive-prune-committed".into(),
                     actor: "approver".into(),
                 },
-                23,
+                25,
             )
             .await
             .unwrap();
@@ -8214,7 +8630,7 @@ mod tests {
                     request_id: "stage-blocked-by-stale-peer-ack".into(),
                     actor: "operator".into(),
                 },
-                24,
+                26,
             )
             .await
             .unwrap();
@@ -8230,20 +8646,70 @@ mod tests {
                     source_cluster_id: "archive-local".into(),
                     peer_cluster_id: "archive-peer".into(),
                     through_log_index: refreshed_checkpoint.through_log_index,
-                    sha256: refreshed_checkpoint.sha256,
-                    manifest_id: refreshed_checkpoint.manifest_id,
+                    sha256: refreshed_checkpoint.sha256.clone(),
+                    manifest_id: refreshed_checkpoint.manifest_id.clone(),
                     peer_raft_log_index: 78,
-                    at_ms: 1_700_000_000_004,
+                    at_ms: chrono::Utc::now().timestamp_millis(),
                     request_id: "archive-peer-ack-2".into(),
                     actor: "federation-peer:archive-peer".into(),
                 },
-                25,
+                27,
             )
             .await
             .unwrap();
         assert!(refreshed_ack.success, "{}", refreshed_ack.message);
-
-        let stale_restore = store.replace_snapshot(stale_backup).await;
+        let stale_verification_blocked = sm
+            .apply_command_at(
+                Command::StageFederatedTrustBundle {
+                    cluster_id: "archive-peer".into(),
+                    current_fingerprint: "a".repeat(64),
+                    bundle_pem: "candidate-ca-material".into(),
+                    bundle_fingerprint: "e".repeat(64),
+                    at_ms: 1_700_000_000_005,
+                    request_id: "stage-blocked-by-stale-verification".into(),
+                    actor: "operator".into(),
+                },
+                28,
+            )
+            .await
+            .unwrap();
+        assert!(!stale_verification_blocked.success);
+        assert!(
+            stale_verification_blocked
+                .message
+                .contains("bilateral audit archive proof")
+        );
+        let verified_again = sm
+            .apply_command_at(
+                Command::RecordAuditArchiveVerification {
+                    report: Box::new(crate::task::AuditArchiveVerification {
+                        source_cluster_id: "archive-local".into(),
+                        peer_cluster_id: "archive-peer".into(),
+                        through_log_index: refreshed_checkpoint.through_log_index,
+                        manifest_id: refreshed_checkpoint.manifest_id.clone(),
+                        sha256: refreshed_checkpoint.sha256.clone(),
+                        verified_at_ms: chrono::Utc::now().timestamp_millis(),
+                        duration_ms: 42,
+                        status: "verified".into(),
+                        objects_checked: 3,
+                        bytes_checked: 8192,
+                        missing_objects: 0,
+                        tampered_objects: 0,
+                        immutable_objects: 3,
+                        watermark_regressed: false,
+                        error: None,
+                        request_id: String::new(),
+                        raft_log_index: 0,
+                    }),
+                    request_id: "archive-verification-2".into(),
+                    actor: "system:audit-archive-verifier".into(),
+                },
+                29,
+            )
+            .await
+            .unwrap();
+        assert!(verified_again.success, "{}", verified_again.message);
+        let stale_restore = store.replace_snapshot(stale_backup.clone()).await;
         assert!(
             stale_restore
                 .unwrap_err()
@@ -8261,9 +8727,274 @@ mod tests {
         );
 
         let snapshot = store.export_snapshot().await.unwrap();
+        let anchor = store.export_retirement_restore_anchor().await.unwrap();
+        assert_eq!(anchor.version, 3);
+        assert!(
+            anchor
+                .audit_archive_watermarks
+                .contains_key("audit_archive:checkpoint:archive-local")
+        );
+        assert!(
+            anchor
+                .audit_archive_watermarks
+                .contains_key("audit_archive:checkpoint:archive-peer")
+        );
+        assert!(
+            anchor
+                .audit_archive_watermarks
+                .contains_key("audit_archive:peer_ack:archive-local:archive-peer")
+        );
+        assert!(
+            anchor
+                .audit_archive_proofs
+                .contains_key("audit_archive:checkpoint:archive-local")
+        );
+        assert!(
+            anchor
+                .audit_archive_proofs
+                .contains_key("audit_archive:checkpoint:archive-peer")
+        );
+        assert!(
+            anchor
+                .audit_archive_proofs
+                .contains_key("audit_archive:peer_ack:archive-local:archive-peer")
+        );
+        assert!(
+            anchor
+                .audit_archive_proofs
+                .contains_key("audit_archive:policy:archive-local:archive-peer")
+        );
         let restore_dir = tempdir().unwrap();
-        let restored = TaskStore::new(RocksDbStore::open(restore_dir.path()).unwrap());
-        restored.replace_snapshot(snapshot.clone()).await.unwrap();
+        let anchor_path = restore_dir.path().join("retirement-anchor.json");
+        let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+        std::fs::write(&anchor_path, &anchor_bytes).unwrap();
+        let anchor_outer_digest = sha2::Sha256::digest(&anchor_bytes);
+        let anchor_outer_sha256 = anchor_outer_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut forged_anchor = anchor.clone();
+        forged_anchor
+            .audit_archive_watermarks
+            .insert("audit_archive:checkpoint:archive-local".into(), 0);
+        let forged_canonical = serde_json::to_vec(&(
+            forged_anchor.clusters.clone(),
+            forged_anchor.audit_archive_watermarks.clone(),
+            forged_anchor.audit_archive_proofs.clone(),
+        ))
+        .unwrap();
+        let forged_digest = sha2::Sha256::digest(forged_canonical);
+        forged_anchor.sha256 = forged_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let forged_dir = tempdir().unwrap();
+        let forged_path = forged_dir.path().join("forged-anchor.json");
+        std::fs::write(&forged_path, serde_json::to_vec(&forged_anchor).unwrap()).unwrap();
+        let forged_restore_store =
+            TaskStore::new(RocksDbStore::open(forged_dir.path().join("forged-db")).unwrap());
+        let forged_restore = forged_restore_store
+            .replace_snapshot_with_external_anchor(
+                stale_watermark_backup.clone(),
+                &forged_path,
+                &anchor_outer_sha256,
+            )
+            .await;
+        assert!(
+            forged_restore
+                .unwrap_err()
+                .to_string()
+                .contains("external retirement anchor file SHA-256")
+        );
+
+        // A full-cluster replacement has no local RocksDB anchor. The independent
+        // external anchor must reject the old but internally valid backup.
+        let stale_dr_dir = tempdir().unwrap();
+        let stale_dr = TaskStore::new(RocksDbStore::open(stale_dr_dir.path()).unwrap());
+        let stale_dr_restore = stale_dr
+            .replace_snapshot_with_external_anchor(
+                stale_backup.clone(),
+                &anchor_path,
+                &anchor_outer_sha256,
+            )
+            .await;
+        assert!(
+            stale_dr_restore
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot rollback would remove a previously retired CA fingerprint")
+        );
+
+        let stale_watermark_dir = tempdir().unwrap();
+        let stale_watermark_store =
+            TaskStore::new(RocksDbStore::open(stale_watermark_dir.path()).unwrap());
+        let stale_watermark_restore = stale_watermark_store
+            .replace_snapshot_with_external_anchor(
+                stale_watermark_backup,
+                &anchor_path,
+                &anchor_outer_sha256,
+            )
+            .await;
+        assert!(
+            stale_watermark_restore
+                .unwrap_err()
+                .to_string()
+                .contains("audit archive watermark backwards")
+        );
+
+        let mut substituted_snapshot = snapshot.clone();
+        let checkpoint_index = substituted_snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| key.as_slice() == b"audit_archive:checkpoint:archive-local")
+            .unwrap();
+        let mut substituted_checkpoint: crate::task::AuditArchiveCheckpoint =
+            serde_json::from_slice(&substituted_snapshot.metadata[checkpoint_index].1).unwrap();
+        substituted_checkpoint.manifest_id =
+            "https://archive.example/manifests/substituted.json?versionId=substituted-v1".into();
+        let substituted_manifest_id = substituted_checkpoint.manifest_id.clone();
+        substituted_snapshot.metadata[checkpoint_index].1 =
+            serde_json::to_vec(&substituted_checkpoint).unwrap();
+        let ack_index = substituted_snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| {
+                key.as_slice() == b"audit_archive:peer_ack:archive-local:archive-peer"
+            })
+            .unwrap();
+        let mut substituted_ack: crate::task::PeerAuditArchiveAck =
+            serde_json::from_slice(&substituted_snapshot.metadata[ack_index].1).unwrap();
+        substituted_ack.manifest_id = substituted_manifest_id;
+        substituted_snapshot.metadata[ack_index].1 = serde_json::to_vec(&substituted_ack).unwrap();
+        let mut substituted_retention_state: Vec<_> = substituted_snapshot
+            .metadata
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"audit_archive:"))
+            .cloned()
+            .collect();
+        substituted_retention_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let substituted_digest =
+            sha2::Sha256::digest(serde_json::to_vec(&substituted_retention_state).unwrap());
+        let substituted_manifest_index = substituted_snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| key.as_slice() == b"system:retirement_manifest")
+            .unwrap();
+        let mut substituted_manifest: serde_json::Value =
+            serde_json::from_slice(&substituted_snapshot.metadata[substituted_manifest_index].1)
+                .unwrap();
+        substituted_manifest["audit_retention_sha256"] = serde_json::Value::String(
+            substituted_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        );
+        substituted_snapshot.metadata[substituted_manifest_index].1 =
+            serde_json::to_vec(&substituted_manifest).unwrap();
+        let substituted_dir = tempdir().unwrap();
+        let substituted_store = TaskStore::new(RocksDbStore::open(substituted_dir.path()).unwrap());
+        let substituted_restore = substituted_store
+            .replace_snapshot_with_external_anchor(
+                substituted_snapshot,
+                &anchor_path,
+                &anchor_outer_sha256,
+            )
+            .await;
+        assert!(
+            substituted_restore
+                .unwrap_err()
+                .to_string()
+                .contains("proof changed at the same watermark")
+        );
+
+        let mut policy_removed_snapshot = snapshot.clone();
+        policy_removed_snapshot.metadata.retain(|(key, _)| {
+            key.as_slice() != b"audit_archive:policy:archive-local:archive-peer"
+        });
+        let mut policy_retention_state: Vec<_> = policy_removed_snapshot
+            .metadata
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"audit_archive:"))
+            .cloned()
+            .collect();
+        policy_retention_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let policy_digest =
+            sha2::Sha256::digest(serde_json::to_vec(&policy_retention_state).unwrap());
+        let policy_manifest_index = policy_removed_snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| key.as_slice() == b"system:retirement_manifest")
+            .unwrap();
+        let mut policy_manifest: serde_json::Value =
+            serde_json::from_slice(&policy_removed_snapshot.metadata[policy_manifest_index].1)
+                .unwrap();
+        policy_manifest["audit_retention_sha256"] = serde_json::Value::String(
+            policy_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        );
+        policy_manifest["audit_retention_enabled"] = serde_json::Value::Bool(false);
+        policy_removed_snapshot.metadata[policy_manifest_index].1 =
+            serde_json::to_vec(&policy_manifest).unwrap();
+        let policy_removed_dir = tempdir().unwrap();
+        let policy_removed_store =
+            TaskStore::new(RocksDbStore::open(policy_removed_dir.path()).unwrap());
+        let policy_removed_restore = policy_removed_store
+            .replace_snapshot_with_external_anchor(
+                policy_removed_snapshot,
+                &anchor_path,
+                &anchor_outer_sha256,
+            )
+            .await;
+        assert!(
+            policy_removed_restore
+                .unwrap_err()
+                .to_string()
+                .contains("externally anchored audit retention policy")
+        );
+
+        // Simulate a valid legacy backup created before Phase 2.9.7 stored
+        // object-level verification reports. It may restore, but stays quarantined.
+        let mut legacy_snapshot = snapshot.clone();
+        legacy_snapshot
+            .metadata
+            .retain(|(key, _)| !key.starts_with(b"audit_archive:verification:"));
+        let mut legacy_retention_state: Vec<_> = legacy_snapshot
+            .metadata
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"audit_archive:"))
+            .cloned()
+            .collect();
+        legacy_retention_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let legacy_digest =
+            sha2::Sha256::digest(serde_json::to_vec(&legacy_retention_state).unwrap());
+        let legacy_manifest_index = legacy_snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| key.as_slice() == b"system:retirement_manifest")
+            .unwrap();
+        let mut legacy_manifest: serde_json::Value =
+            serde_json::from_slice(&legacy_snapshot.metadata[legacy_manifest_index].1).unwrap();
+        legacy_manifest["audit_retention_sha256"] = serde_json::Value::String(
+            legacy_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        );
+        legacy_snapshot.metadata[legacy_manifest_index].1 =
+            serde_json::to_vec(&legacy_manifest).unwrap();
+
+        let restored_db = RocksDbStore::open(restore_dir.path().join("restored-db")).unwrap();
+        let restored = TaskStore::new(restored_db.clone());
+        restored
+            .replace_snapshot_with_external_anchor(
+                legacy_snapshot,
+                &anchor_path,
+                &anchor_outer_sha256,
+            )
+            .await
+            .unwrap();
         assert!(
             restored
                 .get_audit_retention_policy("archive-local", "archive-peer")
@@ -8280,6 +9011,105 @@ mod tests {
             restored_peer
                 .retired_trust_bundle_fingerprints
                 .contains(&"b".repeat(64))
+        );
+        let dr_pending = restored
+            .get_disaster_recovery_metrics()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dr_pending.lifecycle_unlocked_at_ms.is_none());
+
+        // After the external archive has been re-verified and the peer ACK is
+        // current in the restored snapshot, CA lifecycle writes can safely resume.
+        let mut restored_state_machine = MetaStateMachine::new(restored_db);
+        let lifecycle_still_blocked = restored_state_machine
+            .apply_command_at(
+                Command::StageFederatedTrustBundle {
+                    cluster_id: "archive-peer".into(),
+                    current_fingerprint: "a".repeat(64),
+                    bundle_pem: "candidate-ca-material".into(),
+                    bundle_fingerprint: "f".repeat(64),
+                    at_ms: chrono::Utc::now().timestamp_millis(),
+                    request_id: "stage-before-dr-reverification".into(),
+                    actor: "operator".into(),
+                },
+                30,
+            )
+            .await
+            .unwrap();
+        assert!(!lifecycle_still_blocked.success);
+        assert!(
+            lifecycle_still_blocked
+                .message
+                .contains("bilateral audit archive proof")
+        );
+
+        let restored_checkpoint = restored
+            .get_audit_archive_checkpoint("archive-local")
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh_report = restored_state_machine
+            .apply_command_at(
+                Command::RecordAuditArchiveVerification {
+                    report: Box::new(crate::task::AuditArchiveVerification {
+                        source_cluster_id: "archive-local".into(),
+                        peer_cluster_id: "archive-peer".into(),
+                        through_log_index: restored_checkpoint.through_log_index,
+                        manifest_id: restored_checkpoint.manifest_id,
+                        sha256: restored_checkpoint.sha256,
+                        verified_at_ms: chrono::Utc::now().timestamp_millis(),
+                        duration_ms: 7,
+                        status: "verified".into(),
+                        objects_checked: 1,
+                        bytes_checked: 1024,
+                        missing_objects: 0,
+                        tampered_objects: 0,
+                        immutable_objects: 1,
+                        watermark_regressed: false,
+                        error: None,
+                        request_id: String::new(),
+                        raft_log_index: 0,
+                    }),
+                    request_id: "dr-fresh-worm-verification".into(),
+                    actor: "system:audit-archive-verifier".into(),
+                },
+                31,
+            )
+            .await
+            .unwrap();
+        assert!(fresh_report.success, "{}", fresh_report.message);
+
+        let lifecycle_unblocked = restored_state_machine
+            .apply_command_at(
+                Command::StageFederatedTrustBundle {
+                    cluster_id: "archive-peer".into(),
+                    current_fingerprint: "a".repeat(64),
+                    bundle_pem: "candidate-ca-material".into(),
+                    bundle_fingerprint: "f".repeat(64),
+                    at_ms: chrono::Utc::now().timestamp_millis(),
+                    request_id: "stage-after-dr-restore-verification".into(),
+                    actor: "operator".into(),
+                },
+                32,
+            )
+            .await
+            .unwrap();
+        assert!(
+            lifecycle_unblocked.success,
+            "{}",
+            lifecycle_unblocked.message
+        );
+        let dr_metrics = restored
+            .get_disaster_recovery_metrics()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dr_metrics.restore_completed_at_ms > 0);
+        assert!(
+            dr_metrics
+                .lifecycle_unlocked_at_ms
+                .is_some_and(|at| at >= dr_metrics.restore_completed_at_ms)
         );
 
         let mut tampered = snapshot;
@@ -8327,7 +9157,7 @@ mod tests {
                     request_id: "archive-gated-ca-stage".into(),
                     actor: "operator".into(),
                 },
-                27,
+                28,
             )
             .await
             .unwrap();
@@ -8760,5 +9590,227 @@ mod tests {
         assert_eq!(restored.bytes_processed, 8192);
         assert_eq!(restored.retry_count, 1);
         assert_eq!(store.operational_metrics().await.unwrap().retries_total, 1);
+    }
+
+    #[tokio::test]
+    async fn audit_pruning_waits_for_every_configured_peer_watermark() {
+        let dir = tempdir().unwrap();
+        let db = RocksDbStore::open(dir.path()).unwrap();
+        let store = TaskStore::new(db.clone());
+        let mut sm = MetaStateMachine::new(db);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let sha256 = "a".repeat(64);
+        let manifest_id =
+            "https://archive.example/manifests/local.json?versionId=manifest-v1".to_string();
+        store
+            .save_audit_archive_checkpoint(&crate::task::AuditArchiveCheckpoint {
+                source_cluster_id: "local".into(),
+                through_log_index: 10,
+                sha256: sha256.clone(),
+                manifest_id: manifest_id.clone(),
+                recorded_at_ms: now_ms,
+                actor: "operator".into(),
+                raft_log_index: 5,
+            })
+            .await
+            .unwrap();
+        let policies = ["peer-a", "peer-b"].map(|peer| crate::task::AuditRetentionPolicy {
+            local_cluster_id: "local".into(),
+            peer_cluster_id: peer.into(),
+            enabled_at_ms: now_ms,
+            enabled_by: "operator".into(),
+            raft_log_index: 6,
+        });
+        store
+            .save_control_batch(
+                "seed-peer-policies",
+                "peer-policies",
+                policies
+                    .iter()
+                    .map(|policy| {
+                        (
+                            format!(
+                                "audit_archive:policy:{}:{}",
+                                policy.local_cluster_id, policy.peer_cluster_id
+                            ),
+                            serde_json::to_vec(policy).unwrap(),
+                        )
+                    })
+                    .collect(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let seed_peer_proof = |peer: String| {
+            let store = store.clone();
+            let sha256 = sha256.clone();
+            let manifest_id = manifest_id.clone();
+            async move {
+                store
+                    .save_peer_audit_archive_ack(&crate::task::PeerAuditArchiveAck {
+                        source_cluster_id: "local".into(),
+                        peer_cluster_id: peer.clone(),
+                        through_log_index: 10,
+                        sha256: sha256.clone(),
+                        manifest_id: manifest_id.clone(),
+                        peer_raft_log_index: 5,
+                        acknowledged_at_ms: now_ms,
+                        actor: format!("federation-peer:{peer}"),
+                        raft_log_index: 7,
+                    })
+                    .await
+                    .unwrap();
+                let report = crate::task::AuditArchiveVerification {
+                    source_cluster_id: "local".into(),
+                    peer_cluster_id: peer.clone(),
+                    through_log_index: 10,
+                    manifest_id,
+                    sha256,
+                    verified_at_ms: now_ms,
+                    duration_ms: 1,
+                    status: "verified".into(),
+                    objects_checked: 1,
+                    bytes_checked: 100,
+                    missing_objects: 0,
+                    tampered_objects: 0,
+                    immutable_objects: 1,
+                    watermark_regressed: false,
+                    error: None,
+                    request_id: format!("verification-{peer}"),
+                    raft_log_index: 8,
+                };
+                store
+                    .save_control_batch(
+                        &format!("seed-report-{peer}"),
+                        "verified",
+                        vec![(
+                            format!("audit_archive:verification:local:{peer}"),
+                            serde_json::to_vec(&report).unwrap(),
+                        )],
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        seed_peer_proof("peer-a".into()).await;
+        let blocked = sm
+            .apply_command_at(
+                Command::PruneAuditEvents {
+                    source_cluster_id: "local".into(),
+                    peer_cluster_id: "peer-a".into(),
+                    through_log_index: 10,
+                    at_ms: now_ms,
+                    request_id: "multi-peer-prune-blocked".into(),
+                    actor: "operator".into(),
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(!blocked.success);
+        assert!(blocked.message.contains("multi-peer prune"));
+
+        seed_peer_proof("peer-b".into()).await;
+        let pruned = sm
+            .apply_command_at(
+                Command::PruneAuditEvents {
+                    source_cluster_id: "local".into(),
+                    peer_cluster_id: "peer-a".into(),
+                    through_log_index: 10,
+                    at_ms: now_ms + 1,
+                    request_id: "multi-peer-prune-ready".into(),
+                    actor: "operator".into(),
+                },
+                21,
+            )
+            .await
+            .unwrap();
+        assert!(pruned.success, "{}", pruned.message);
+        assert_eq!(pruned.data.as_ref().unwrap()["peer_count"], 2);
+        assert_eq!(pruned.data.as_ref().unwrap()["safe_through_log_index"], 10);
+    }
+
+    #[tokio::test]
+    async fn legacy_archive_manifest_can_be_rebound_only_before_verification_or_peer_ack() {
+        let dir = tempdir().unwrap();
+        let db = RocksDbStore::open(dir.path()).unwrap();
+        let store = TaskStore::new(db.clone());
+        let mut sm = MetaStateMachine::new(db);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let sha256 = "b".repeat(64);
+        let manifest_v1 = "https://archive.example/manifests/legacy.json?versionId=legacy-v1";
+        store
+            .save_audit_archive_checkpoint(&crate::task::AuditArchiveCheckpoint {
+                source_cluster_id: "local".into(),
+                through_log_index: 10,
+                sha256: sha256.clone(),
+                manifest_id: manifest_v1.into(),
+                recorded_at_ms: now_ms,
+                actor: "operator".into(),
+                raft_log_index: 5,
+            })
+            .await
+            .unwrap();
+
+        let rebound = sm
+            .apply_command_at(
+                Command::RecordAuditArchiveCheckpoint {
+                    source_cluster_id: "local".into(),
+                    through_log_index: 10,
+                    sha256: sha256.clone(),
+                    manifest_id:
+                        "https://archive.example/manifests/pinned.json?versionId=pinned-v2".into(),
+                    at_ms: now_ms + 1,
+                    request_id: "rebind-unverified-legacy-manifest".into(),
+                    actor: "operator".into(),
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(rebound.success, "{}", rebound.message);
+
+        let report = sm
+            .apply_command_at(
+                Command::RecordAuditArchiveVerification {
+                    report: Box::new(crate::task::AuditArchiveVerification {
+                        source_cluster_id: "local".into(),
+                        peer_cluster_id: "peer".into(),
+                        through_log_index: 10,
+                        manifest_id:
+                            "https://archive.example/manifests/pinned.json?versionId=pinned-v2"
+                                .into(),
+                        sha256: sha256.clone(),
+                        verified_at_ms: now_ms + 2,
+                        duration_ms: 1,
+                        status: "verified".into(),
+                        objects_checked: 1,
+                        bytes_checked: 10,
+                        missing_objects: 0,
+                        tampered_objects: 0,
+                        immutable_objects: 1,
+                        watermark_regressed: false,
+                        error: None,
+                        request_id: String::new(),
+                        raft_log_index: 0,
+                    }),
+                    request_id: "verify-rebound-manifest".into(),
+                    actor: "system:audit-archive-verifier".into(),
+                },
+                21,
+            )
+            .await
+            .unwrap();
+        assert!(report.success, "{}", report.message);
+
+        let forbidden = sm.apply_command_at(Command::RecordAuditArchiveCheckpoint {
+            source_cluster_id: "local".into(), through_log_index: 10, sha256,
+            manifest_id: "https://archive.example/manifests/another.json?versionId=another-v3".into(),
+            at_ms: now_ms + 3, request_id: "rebind-already-verified-manifest".into(), actor: "operator".into(),
+        }, 22).await.unwrap();
+        assert!(!forbidden.success);
+        assert!(forbidden.message.contains("previously verified"));
     }
 }

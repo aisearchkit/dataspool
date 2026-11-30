@@ -1,0 +1,47 @@
+name: Federated DR Recovery Drill
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 9 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: federated-dr-recovery-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CXXFLAGS: -include cstdint
+
+jobs:
+  external-anchor-and-cluster-rejoin:
+    name: External anchor restore, CA unlock, and Raft member rejoin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang libclang-dev llvm-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Restore backup with independent retirement anchor and verify CA lifecycle unlock
+        run: >-
+          cargo test --all-features --lib
+          bilateral_audit_archive_gates_pruning_and_survives_backup_restore -- --nocapture
+
+      - name: Kill and rejoin leaders across two three-member Raft clusters
+        run: >-
+          cargo test --all-features --test federation_rotation_process
+          federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_raft_leaders
+          -- --nocapture --test-threads=1
+
+      - name: Recover bilateral certificate lifecycle after independent process SIGKILL
+        run: >-
+          cargo test --all-features --test federation_rotation_process
+          federated_certificate_rotation_recovers_after_sigkill_across_both_raft_processes
+          -- --nocapture --test-threads=1

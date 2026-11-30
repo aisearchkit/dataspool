@@ -165,31 +165,31 @@ Commit the local checkpoint only after the WORM object and manifest are durable:
 
     curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
       -H 'Content-Type: application/json' \
-      -d '{"source_cluster_id":"cluster-a","through_log_index":12345,"sha256":"<D_new>","manifest_id":"worm://bucket/cluster-a/manifest-12345","request_id":"archive-checkpoint-12345"}' \
+      -d '{"source_cluster_id":"cluster-a","through_log_index":12345,"sha256":"<D_new>","manifest_id":"https://archive.example/manifests/cluster-a/manifest-12345.json?versionId=<manifest-version-id>","request_id":"archive-checkpoint-12345"}' \
       http://127.0.0.1:8080/api/v1/audit/retention/checkpoint
 
 For the peer proof, the receiving cluster first commits its own checkpoint with `source_cluster_id` set to the exporting peer's ID (this is a different Raft index space). Then, on the receiving cluster, submit the peer attestation:
 
     curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
       -H 'Content-Type: application/json' \
-      -d '{"source_cluster_id":"cluster-a","through_log_index":12345,"sha256":"<D_new>","manifest_id":"worm://bucket/cluster-a/manifest-12345","request_id":"peer-ack-cluster-a-12345"}' \
+      -d '{"source_cluster_id":"cluster-a","through_log_index":12345,"sha256":"<D_new>","manifest_id":"https://archive.example/manifests/cluster-a/manifest-12345.json?versionId=<manifest-version-id>","request_id":"peer-ack-cluster-a-12345"}' \
       http://127.0.0.1:8080/api/v1/audit/retention/peer-ack
 
-The peer coordinator verifies that its own committed checkpoint matches the requested watermark, digest and manifest, then calls the source cluster's `TaskService.AcknowledgeAuditArchive` RPC over mTLS. The source verifies the registered mTLS peer identity and commits the acknowledgement in its own Raft log, retaining the peer's committed Raft index as evidence. `FederatedTrustRotationCoordinator::acknowledge_peer_audit_archive` and `GrpcClient::acknowledge_remote_audit_archive` implement this flow. Repeat in the opposite direction; each cluster must have its own local checkpoint and peer-mTLS acknowledgement before enabling retention:
+The receiving cluster's scheduled verifier independently checks the imported source checkpoint's WORM manifest and every object. After the report is committed in Raft, it calls the source cluster's `TaskService.AcknowledgeAuditArchive` RPC over pinned mTLS. The source verifies the registered mTLS peer identity and commits the acknowledgement in its own Raft log, retaining the peer's committed Raft index as evidence. `FederatedTrustRotationCoordinator::acknowledge_peer_audit_archive` and `GrpcClient::acknowledge_remote_audit_archive` implement this flow. The manual peer-ack endpoint remains available for controlled recovery, but it refuses to attest unless the local object-level verification is fresh and matches the imported checkpoint. Repeat in the opposite direction; each cluster must have its own local checkpoint and peer-mTLS acknowledgement before enabling retention:
 
     curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
       -H 'Content-Type: application/json' \
       -d '{"local_cluster_id":"cluster-a","peer_cluster_id":"cluster-b","request_id":"enable-audit-retention-a-b"}' \
       http://127.0.0.1:8080/api/v1/audit/retention/enable
 
-Once enabled, prune only through a watermark covered by the exact matching local checkpoint and peer acknowledgement:
+Once enabled, prune only through a watermark covered by every configured peer's exact matching local checkpoint, fresh WORM verification and mTLS acknowledgement. The effective prune limit is the minimum peer watermark; one fast peer cannot authorize deletion ahead of a slower peer:
 
     curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
       -H 'Content-Type: application/json' \
       -d '{"source_cluster_id":"cluster-a","peer_cluster_id":"cluster-b","through_log_index":12345,"request_id":"prune-audit-through-12345"}' \
       http://127.0.0.1:8080/api/v1/audit/retention/prune
 
-`GET /api/v1/audit/retention/{source_cluster_id}?peer_cluster_id=...` reports the checkpoint, peer acknowledgement and matching policy; omitting `peer_cluster_id` returns all policies for that source cluster. A missing or mismatched proof blocks pruning. After policy enablement, any new business audit event beyond the checkpoint also blocks CA Stage/Activate/Retire/Rollback until both sides advance and acknowledge the archive watermark. Checkpoint/ack/prune bookkeeping events are themselves retained in Raft metadata and do not create an infinite archive-watermark loop. The peer acknowledgement is an explicit statement by the authenticated mTLS peer that it has durably stored the same WORM manifest; the external archive collector remains responsible for WORM/object-lock enforcement and manifest verification.
+`GET /api/v1/audit/retention/{source_cluster_id}?peer_cluster_id=...` reports the local checkpoint, imported peer checkpoints, peer ACKs, retention policies and verification reports. Supplying `peer_cluster_id` narrows the policy/ACK view; omitting it returns every configured peer for that source cluster. `GET /api/v1/audit/retention/verifications` returns the durable verification history. A missing or mismatched proof blocks pruning. With multiple configured peers, a prune request is accepted only when every peer has a fresh matching local WORM verification and mTLS acknowledgement; the effective prune watermark is bounded by the minimum peer watermark, never by the fastest peer. After policy enablement, any new business audit event beyond the checkpoint also blocks CA Stage/Activate/Retire/Rollback until both sides advance, verify and acknowledge the archive watermark. Checkpoint/ack/prune bookkeeping events are themselves retained in Raft metadata and do not create an infinite archive-watermark loop. The external collector remains responsible for uploading archive objects, applying S3 Object Lock Compliance, and publishing the immutable manifest; Dataspool independently verifies the manifest, object digests, sizes and lock metadata before accepting the peer acknowledgement.
 
 Example page/export loop:
 
@@ -202,22 +202,62 @@ Run the export independently against both clusters; the two Raft log-index space
 
 `DlqApi::new_with_operator_roles` accepts `(actor, role, token)` credentials. Supported roles are `auditor` (GET only), `operator` (routine mutations but no safety approvals), `approver` (read access plus activation authorization, retirement, and manual handoff), and `admin` (all operations). Tokens remain server-side secrets; actor and role are resolved from the bearer credential, never from caller headers. Use distinct credentials and identities for operator and approver duties; the legacy `new_with_operators` constructor deliberately maps credentials to `admin` for backward compatibility and therefore does not enforce separation of duties. Manual handoff remains audit-only: it cannot modify phase, CA material, expiry, or bypass bilateral quorum. Approval is attributed to the authenticated approver and is revision-bound by the coordinator. For regulated environments, require an external change-management approval before issuing the approver credential; the service does not claim to implement an external ticketing system.
 
+### Audit archive compliance and automated verification
+
+Phase 2.9.7 adds a leader-elected verifier. Every configured peer retention policy is checked on the leader at the configured interval (default 3,600 seconds, minimum 60 seconds). The verifier reads the checkpoint's immutable manifest URL, checks the manifest's own S3 Object Lock metadata, validates its source cluster, watermark and cumulative audit digest, then downloads every listed object and checks exact byte length and SHA-256. Both the manifest and every object must return `x-amz-object-lock-mode: COMPLIANCE` and an `x-amz-object-lock-retain-until-date` at least 30 days in the future by default. Set `DATASPOOL_AUDIT_ARCHIVE_MIN_RETENTION_SECS` to enforce a longer minimum. The configured HTTPS archive origin is a trusted component and must pass through actual S3 `GetObject` Object Lock headers; Dataspool validates those response headers but does not independently query the AWS control plane or prove that a gateway did not fabricate them. Use a directly trusted S3-compatible endpoint or independently audit the gateway's AWS IAM/API path. Governance mode is not accepted. Object URLs must share the manifest origin; redirects, URL-embedded credentials, non-HTTPS remote URLs, oversized manifests/objects and cross-origin object references are rejected.
+
+The manifest JSON contract is:
+
+    {
+      "version": 1,
+      "source_cluster_id": "cluster-a",
+      "through_log_index": 12345,
+      "sha256": "<cumulative-audit-chain-sha256>",
+      "objects": [
+        {
+          "url": "https://archive.example/objects/cluster-a/segment-12345.jsonl?versionId=<object-version-id>",
+          "sha256": "<object-sha256>",
+          "size_bytes": 123456,
+          "immutable": true
+        }
+      ]
+    }
+
+`manifest_id` in the Raft checkpoint must be the HTTPS URL of this manifest and must include exactly one non-null S3 `versionId` query parameter. Every object URL in the manifest must also pin exactly one non-null `versionId`. This is essential: Object Lock protects an object version but does not prevent a writer from creating a newer version at the same key; pinning the version prevents a later manifest/object version from silently replacing the one committed in Raft. A GET of the pinned manifest and each pinned object must expose the active Object Lock response headers. Optional archive gateway bearer authentication is configured with `DATASPOOL_AUDIT_ARCHIVE_BEARER_TOKEN`; do not embed credentials in URLs. `DATASPOOL_AUDIT_ARCHIVE_VERIFY_INTERVAL_SECS` controls the interval. The verifier runs only on the current Raft leader, records each result with `RecordAuditArchiveVerification` as a Raft command and emits an `audit.archive_verification` event. The report retains object count, verified bytes, missing/tampered count and elapsed time. The GET endpoint `/api/v1/audit/retention/verifications` returns the durable reports.
+
+The receiver also verifies the remote peer's checkpointed stream from its own storage. Only after that independent object-level verification succeeds does it automatically call the peer coordinator over pinned mTLS to advance the source cluster's peer acknowledgement. This makes ACK replay safe and repeatable. The verifier runs hourly by default, while an unchanged ACK is refreshed only after 12 hours; the lifecycle freshness gate is 24 hours, leaving recovery margin without rewriting the ACK and external anchor on every scan. The external collector remains responsible for uploading the next archive segment and committing its checkpoint through `POST /api/v1/audit/retention/checkpoint`; Dataspool never invents or advances a watermark beyond a durable manifest supplied by that collector.
+
+Retention enablement, pruning and CA lifecycle writes all require a matching checkpoint, a recent mTLS peer acknowledgement, and a successful object-level verification for every configured peer. A missing object, altered digest/size, absent Compliance lock, stale report, watermark regression or unverified peer leaves the system fail-closed. Snapshot restore verifies checkpoint/ACK records against the external version-3 proof anchor. A legacy backup may lack object-level verification reports; it can be restored into quarantine, but CA lifecycle operations remain blocked until the scheduled verifier commits a fresh result after recovery. A legacy checkpoint whose manifest URL is not HTTPS/version-pinned will fail verification. It may be migrated to a new pinned manifest at the same watermark only if that old watermark has never been successfully verified or peer-acknowledged; otherwise publish a new checkpoint at a higher committed audit watermark and obtain fresh peer ACKs.
+
+A dedicated weekly/manual GitHub Actions drill is defined in `.github/workflows/federated-dr-recovery-drill.yml`. It restores a backup using an independently exported retirement anchor, verifies that CA lifecycle writes remain gated until fresh WORM proof exists, then runs the two three-member Raft leader-kill/rejoin scenario and the independent-process bilateral certificate recovery scenario. Trigger it manually before production recovery exercises and after changes to snapshot, Raft membership, or trust-retirement code.
+
+The retirement anchor endpoint now exports retired CA fingerprints, monotonic audit archive watermarks, and SHA-256 proof digests of each committed checkpoint, peer-ACK and enabled retention-policy record. Its canonical SHA-256 covers all three maps; this detects same-watermark manifest/record substitution, retention-policy removal and watermark rollback. Each Raft checkpoint/ACK commit advances the local non-snapshot watermark and record-proof anchors atomically with the replicated metadata; enabling a retention policy similarly anchors its exact peer-pair record. Export and retain the version-3 anchor in an independent WORM location after each archive checkpoint/peer-ACK advancement; full-cluster restore rejects any backup whose checkpoint or peer-ACK watermark is missing or lower than that anchor, even when the CA retirement fingerprints themselves are unchanged. A legacy version-1 and version-2 anchors are accepted only for snapshots without audit-retention policies; they are not sufficient for full-cluster DR of an audit-retention-enabled cluster. The repository script `scripts/export-federated-retirement-anchor.sh` fetches the version-3 anchor, validates its shape, writes it under a unique digest-based S3 key with Object Lock COMPLIANCE, requires a non-null S3 VersionId (bucket versioning must be enabled), and verifies the exact stored version with `HeadObject`. Run it from an external CronJob after each archive checkpoint, peer-ACK or retention-policy advancement (or at a shorter interval), using a dedicated auditor token and an IAM role scoped to the independent anchor bucket. Keep the returned bucket/key pointer in the recovery inventory. During restore, download that exact versioned object to `DATASPOOL_RETIREMENT_ANCHOR_FILE` (for example, `aws s3api get-object --bucket <bucket> --key <key> --version-id <version_id> /etc/dataspool/retirement-anchor.json`) and set `DATASPOOL_RETIREMENT_ANCHOR_SHA256` to the digest returned by the exporter, sourced from the independent recovery inventory. The restore path verifies this outer file digest before parsing the anchor's internal canonical digest. `DATASPOOL_DISASTER_RECOVERY=true` requires both the file and expected SHA-256. After the initial full-cluster restore is complete, unset `DATASPOOL_DISASTER_RECOVERY`, `DATASPOOL_RETIREMENT_ANCHOR_FILE` and `DATASPOOL_RETIREMENT_ANCHOR_SHA256` on the running cluster. The local non-snapshot anchors then protect ordinary Raft snapshot installs and member rejoin, while the independent WORM copy remains the source for the next full-cluster DR.
+
+The following environment variables are optional (defaults shown):
+
+    DATASPOOL_AUDIT_ARCHIVE_VERIFY_INTERVAL_SECS=3600
+    DATASPOOL_AUDIT_ARCHIVE_MIN_RETENTION_SECS=2592000
+    DATASPOOL_AUDIT_ARCHIVE_BEARER_TOKEN=<secret-if-required>
+    DATASPOOL_DISASTER_RECOVERY=true
+    DATASPOOL_RETIREMENT_ANCHOR_FILE=/etc/dataspool/retirement-anchor.json
+    DATASPOOL_RETIREMENT_ANCHOR_SHA256=<sha256-from-independent-recovery-inventory>
+
+Prometheus metrics include `dataspool_audit_archive_verification_status`, `..._age_seconds`, `..._duration_seconds`, `..._objects_checked`, `..._bytes_checked`, `..._missing_objects`, `..._tampered_objects`, `..._verification_missing`, `..._peer_ack_fresh`, `..._capacity_bytes`, `..._unarchived_oldest_seconds`, `..._prune_delay_seconds`, and `dataspool_dr_recovery_restore_duration_seconds`, `dataspool_dr_recovery_pending_unlock_age_seconds`, `dataspool_dr_recovery_unlock_duration_seconds`. The DR metrics measure external-anchor snapshot installation through the first successful CA lifecycle write after fresh bilateral verification. Alert rules are in `deploy/prometheus/federated-audit-compliance-alerts.yml`; validate and test them with:
+
+    promtool check rules deploy/prometheus/federated-audit-compliance-alerts.yml
+    promtool test rules deploy/prometheus/federated-audit-compliance-alerts.test.yml
+
 ### CA retirement invariant
 
 Every successful local CA retirement adds the retired CA SHA-256 fingerprint to `FederatedCluster.retired_trust_bundle_fingerprints` before clearing the previous PEM/fingerprint/expiry. The tombstone is durable Raft application metadata, is included in snapshots and backup exports, and is never removed by log compaction. Staging rejects any candidate whose fingerprint appears in this tombstone list. Do not restore only the active CA fields or manually edit the registry: restore the complete Raft snapshot and its application metadata. During a backup/restore drill, verify that the retired fingerprint is present on every replica and that a Stage request using the retired CA is rejected after snapshot installation. The tombstone is monotonic. Snapshot exports carry a digest manifest for CA retirement tombstones and audit-retention metadata; installation refuses altered manifests, missing policy proofs, or business audit events newer than the bilateral archive watermark. Each existing node also retains a local restore anchor outside portable snapshots, so an internally consistent older backup cannot erase tombstones already observed by that node.
 
-For full-cluster disaster recovery, export the independent restore anchor and store it separately from the Raft snapshot in immutable backup storage:
-
-    curl -fsS -H "Authorization: Bearer $DATASPOOL_AUDITOR_TOKEN" \
-      http://127.0.0.1:8080/api/v1/federation/retirement-anchor \
-      > /secure-backup/dataspool-retirement-anchor.json
-
-Before restoring into a replacement cluster after all local RocksDB anchors have been lost, install the latest trusted anchor on every node and set:
+For full-cluster disaster recovery, export the independent restore anchor with `scripts/export-federated-retirement-anchor.sh` and store the returned S3 bucket/key/version ID plus SHA-256 in a recovery inventory separate from the Raft snapshot. Before restoring into a replacement cluster after all local RocksDB anchors have been lost, download that exact WORM-locked version to every node and set:
 
     DATASPOOL_DISASTER_RECOVERY=true
     DATASPOOL_RETIREMENT_ANCHOR_FILE=/etc/dataspool/retirement-anchor.json
+    DATASPOOL_RETIREMENT_ANCHOR_SHA256=<sha256-from-independent-recovery-inventory>
 
-Snapshot installation verifies the anchor checksum and refuses any snapshot that omits a fingerprint in that independent anchor. Disaster-recovery mode fails closed if the anchor file is missing. Do not allow restored nodes to rejoin voting membership until the external anchor and snapshot agree.
+Snapshot installation verifies the raw file SHA-256 against the independent inventory, verifies the anchor's internal version-3 canonical checksum, and refuses any snapshot that omits a retired fingerprint or moves an audit checkpoint/peer-ACK watermark backwards. Disaster-recovery mode fails closed if the file or expected digest is missing. Do not allow restored nodes to rejoin voting membership until the external anchor and snapshot agree.
 
 ### Fault drills
 
@@ -227,6 +267,7 @@ The alert rules now separately detect local quorum loss, peer gRPC unreachabilit
 2. Block the mTLS peer route while keeping the local cluster healthy. Confirm `peer_reachable=0`, the PeerUnreachable alert fires, and no stale peer snapshot is treated as quorum-confirmed.
 3. Keep peer gRPC reachable but isolate its Raft majority. Confirm `peer_reachable=1`, `peer_quorum_available=0`, and the PeerRaftQuorumLost alert fires.
 4. Hold the outage beyond the manual-intervention threshold. Confirm the manual-intervention metric/alert, reject operator-role handoff, accept only the separately authenticated approver role, and verify the committed actor/request ID/revision in Raft audit.
-5. Heal the partition, kill and replace leaders repeatedly on both clusters, replay the same recovery request ID and compare the two audit streams. The request must remain idempotent, lifecycle revision and absolute expiry must not drift, and neither cluster may retire CA material unilaterally.
+5. Publish a test manifest referencing a missing object or an object version without active Compliance retention, and replay a lower archive watermark. Confirm failed verification is committed to the audit stream, the corresponding alerts fire, and pruning/CA lifecycle writes remain blocked.
+6. Heal the partition, kill and replace leaders repeatedly on both clusters, replay the same recovery request ID and compare the two audit streams. The request must remain idempotent, lifecycle revision and absolute expiry must not drift, and neither cluster may retire CA material unilaterally.
 
 The nightly federation chaos workflow already runs the six-process, two-three-member SIGKILL/leader-change rotation scenario with deterministic replay seeds and 90-day artifacts. Use `workflow_dispatch` to increase seeds/rounds for a release drill. Prometheus rule validation is `promtool check rules deploy/prometheus/federation-trust-rotation-alerts.yml`; load the rules only after this check succeeds.

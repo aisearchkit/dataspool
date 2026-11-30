@@ -1282,7 +1282,7 @@ impl FederatedTrustRotationCoordinator {
             || sha256.len() != 64
             || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             || manifest_id.trim().is_empty()
-            || manifest_id.len() > 512
+            || manifest_id.len() > 2048
             || request_id.trim().is_empty()
             || request_id.len() > 128
         {
@@ -1313,6 +1313,36 @@ impl FederatedTrustRotationCoordinator {
             return Err(crate::DatspoolError::Configuration(
                 "peer archive checkpoint does not match the requested source watermark, digest, and manifest".into(),
             ));
+        }
+        let verification = self
+            .store
+            .get_audit_archive_verification(source_cluster_id, &self.local_cluster_id)
+            .await?
+            .ok_or_else(|| {
+                crate::DatspoolError::Configuration(
+                    "peer has not completed external WORM verification for this source archive"
+                        .into(),
+                )
+            })?;
+        if verification.status != "verified"
+            || !crate::audit_compliance::is_pinned_https_manifest_id(&peer_checkpoint.manifest_id)
+            || verification.source_cluster_id != source_cluster_id
+            || verification.peer_cluster_id != self.local_cluster_id
+            || verification.through_log_index != peer_checkpoint.through_log_index
+            || verification.manifest_id != peer_checkpoint.manifest_id
+            || verification.sha256 != peer_checkpoint.sha256
+            || verification.verified_at_ms
+                < chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(24 * 60 * 60 * 1000)
+            || verification.immutable_objects == 0
+            || verification.immutable_objects != verification.objects_checked
+            || verification.missing_objects != 0
+            || verification.tampered_objects != 0
+            || verification.watermark_regressed
+            || verification.error.is_some()
+        {
+            return Err(crate::DatspoolError::Configuration("peer WORM verification is failed, stale, or does not match the source archive checkpoint".into()));
         }
         let peer_raft_log_index = peer_checkpoint.raft_log_index;
         let mut client = self.connect_peer_by_id(source_cluster_id).await?;

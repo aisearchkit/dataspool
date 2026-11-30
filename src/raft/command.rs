@@ -352,6 +352,12 @@ pub enum Command {
         request_id: String,
         actor: String,
     },
+    /// Commit the result of an external WORM archive integrity verification.
+    RecordAuditArchiveVerification {
+        report: Box<crate::task::AuditArchiveVerification>,
+        request_id: String,
+        actor: String,
+    },
     /// Prune archived audit payloads only after the local checkpoint and peer acknowledgement match.
     PruneAuditEvents {
         source_cluster_id: String,
@@ -609,6 +615,12 @@ impl Command {
             } => {
                 format!(
                     "AcknowledgePeerAuditArchive({source_cluster_id}, peer={peer_cluster_id}, through={through_log_index})"
+                )
+            }
+            Command::RecordAuditArchiveVerification { report, .. } => {
+                format!(
+                    "RecordAuditArchiveVerification({}, peer={}, status={})",
+                    report.source_cluster_id, report.peer_cluster_id, report.status
                 )
             }
             Command::PruneAuditEvents {

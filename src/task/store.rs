@@ -60,7 +60,56 @@ pub struct PeerAuditArchiveAck {
 pub struct RetirementRestoreAnchor {
     pub version: u32,
     pub clusters: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub audit_archive_watermarks: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub audit_archive_proofs: std::collections::BTreeMap<String, String>,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DisasterRecoveryMetrics {
+    pub restore_completed_at_ms: i64,
+    pub restore_duration_ms: u64,
+    pub lifecycle_unlocked_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AuditArchiveVerification {
+    pub source_cluster_id: String,
+    pub peer_cluster_id: String,
+    pub through_log_index: u64,
+    pub manifest_id: String,
+    pub sha256: String,
+    pub verified_at_ms: i64,
+    pub duration_ms: u64,
+    pub status: String,
+    pub objects_checked: u64,
+    pub bytes_checked: u64,
+    pub missing_objects: u64,
+    pub tampered_objects: u64,
+    pub immutable_objects: u64,
+    pub watermark_regressed: bool,
+    pub error: Option<String>,
+    pub request_id: String,
+    pub raft_log_index: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AuditArchiveObject {
+    pub url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub immutable: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AuditArchiveManifest {
+    pub version: u32,
+    pub source_cluster_id: String,
+    pub through_log_index: u64,
+    pub sha256: String,
+    pub objects: Vec<AuditArchiveObject>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -447,10 +496,102 @@ impl<S: KvStore> TaskStore<S> {
             fingerprints.sort();
             fingerprints.dedup();
         }
-        let digest = sha2::Sha256::digest(serde_json::to_vec(&clusters)?);
+        let mut audit_archive_watermarks: std::collections::BTreeMap<String, u64> = self
+            .store
+            .get_cf(cf::META, b"system:audit_archive_restore_anchor")
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let mut audit_archive_proofs: std::collections::BTreeMap<String, String> = self
+            .store
+            .get_cf(cf::META, b"system:audit_archive_restore_proofs")
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        for prefix in [
+            b"audit_archive:checkpoint:".as_slice(),
+            b"audit_archive:peer_ack:".as_slice(),
+        ] {
+            for (key, value) in self.store.prefix_scan_cf(cf::META, prefix).await? {
+                let key = String::from_utf8_lossy(&key).into_owned();
+                let watermark = if prefix == b"audit_archive:checkpoint:" {
+                    serde_json::from_slice::<AuditArchiveCheckpoint>(&value)?.through_log_index
+                } else {
+                    serde_json::from_slice::<PeerAuditArchiveAck>(&value)?.through_log_index
+                };
+                let current_watermark = audit_archive_watermarks.get(&key).copied().unwrap_or(0);
+                let digest = sha2::Sha256::digest(&value);
+                let digest = digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                if watermark > current_watermark {
+                    audit_archive_watermarks.insert(key.clone(), watermark);
+                    audit_archive_proofs.insert(key, digest);
+                } else if watermark == current_watermark {
+                    if let Some(previous_digest) = audit_archive_proofs.get(&key) {
+                        if previous_digest != &digest {
+                            return Err(crate::error::DatspoolError::Configuration(format!(
+                                "local audit archive proof anchor does not match the committed record for {key}"
+                            )));
+                        }
+                    } else {
+                        audit_archive_proofs.insert(key, digest);
+                    }
+                }
+            }
+        }
+        for (key, value) in self
+            .store
+            .prefix_scan_cf(cf::META, b"audit_archive:policy:")
+            .await?
+        {
+            let key = String::from_utf8_lossy(&key).into_owned();
+            let digest = sha2::Sha256::digest(&value);
+            let digest = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if let Some(previous) = audit_archive_proofs.get(&key) {
+                if previous != &digest {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "local audit retention policy proof anchor does not match the committed record for {key}"
+                    )));
+                }
+            } else {
+                audit_archive_proofs.insert(key, digest);
+            }
+        }
+        if audit_archive_watermarks
+            .keys()
+            .any(|key| !audit_archive_proofs.contains_key(key))
+        {
+            return Err(crate::error::DatspoolError::Configuration(
+                "local audit archive watermark anchor is missing its checkpoint/ACK proof digest"
+                    .into(),
+            ));
+        }
+        if audit_archive_proofs.keys().any(|key| {
+            !audit_archive_watermarks.contains_key(key) && !key.starts_with("audit_archive:policy:")
+        }) {
+            return Err(crate::error::DatspoolError::Configuration(
+                "local audit archive proof anchor contains an orphaned checkpoint/ACK digest"
+                    .into(),
+            ));
+        }
+        let canonical = serde_json::to_vec(&(
+            clusters.clone(),
+            audit_archive_watermarks.clone(),
+            audit_archive_proofs.clone(),
+        ))?;
+        let digest = sha2::Sha256::digest(canonical);
         Ok(RetirementRestoreAnchor {
-            version: 1,
+            version: 3,
             clusters,
+            audit_archive_watermarks,
+            audit_archive_proofs,
             sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
         })
     }
@@ -483,6 +624,150 @@ impl<S: KvStore> TaskStore<S> {
         Ok(policies)
     }
 
+    pub async fn get_disaster_recovery_metrics(&self) -> Result<Option<DisasterRecoveryMetrics>> {
+        let Some(completed) = self
+            .store
+            .get_cf(cf::META, b"system:dr_restore_completed_at_ms")
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(duration) = self
+            .store
+            .get_cf(cf::META, b"system:dr_restore_duration_ms")
+            .await?
+        else {
+            return Ok(None);
+        };
+        let restore_completed_at_ms = serde_json::from_slice(&completed)?;
+        let restore_duration_ms = serde_json::from_slice(&duration)?;
+        let lifecycle_unlocked_at_ms = self
+            .store
+            .get_cf(cf::META, b"system:dr_lifecycle_unlocked_at_ms")
+            .await?
+            .map(|value| serde_json::from_slice(&value))
+            .transpose()?;
+        Ok(Some(DisasterRecoveryMetrics {
+            restore_completed_at_ms,
+            restore_duration_ms,
+            lifecycle_unlocked_at_ms,
+        }))
+    }
+
+    pub async fn record_disaster_recovery_unlocked(&self, at_ms: i64) -> Result<()> {
+        if self
+            .store
+            .get_cf(cf::META, b"system:dr_restore_completed_at_ms")
+            .await?
+            .is_some()
+            && self
+                .store
+                .get_cf(cf::META, b"system:dr_lifecycle_unlocked_at_ms")
+                .await?
+                .is_none()
+        {
+            self.store
+                .put_cf(
+                    cf::META,
+                    b"system:dr_lifecycle_unlocked_at_ms",
+                    &serde_json::to_vec(&at_ms)?,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_audit_archive_verification(
+        &self,
+        source_cluster_id: &str,
+        peer_cluster_id: &str,
+    ) -> Result<Option<AuditArchiveVerification>> {
+        let key = format!("audit_archive:verification:{source_cluster_id}:{peer_cluster_id}");
+        self.store
+            .get_cf(cf::META, key.as_bytes())
+            .await?
+            .map(|value| serde_json::from_slice(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub async fn list_audit_archive_verifications(&self) -> Result<Vec<AuditArchiveVerification>> {
+        let mut reports = self
+            .store
+            .prefix_scan_cf(cf::META, b"audit_archive:verification:")
+            .await?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_slice(&value))
+            .collect::<std::result::Result<Vec<AuditArchiveVerification>, _>>()?;
+        reports.sort_by(|a, b| {
+            (&a.source_cluster_id, &a.peer_cluster_id)
+                .cmp(&(&b.source_cluster_id, &b.peer_cluster_id))
+        });
+        Ok(reports)
+    }
+
+    pub async fn build_audit_archive_watermark_anchor_update(
+        &self,
+        watermark_key: &str,
+        watermark: u64,
+    ) -> Result<(String, Vec<u8>)> {
+        let mut anchors: std::collections::BTreeMap<String, u64> = self
+            .store
+            .get_cf(cf::META, b"system:audit_archive_restore_anchor")
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        anchors
+            .entry(watermark_key.to_string())
+            .and_modify(|current| *current = (*current).max(watermark))
+            .or_insert(watermark);
+        Ok((
+            "system:audit_archive_restore_anchor".into(),
+            serde_json::to_vec(&anchors)?,
+        ))
+    }
+
+    pub async fn build_audit_archive_proof_anchor_update(
+        &self,
+        proof_key: &str,
+        record: &[u8],
+    ) -> Result<(String, Vec<u8>)> {
+        let mut proofs: std::collections::BTreeMap<String, String> = self
+            .store
+            .get_cf(cf::META, b"system:audit_archive_restore_proofs")
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let digest = sha2::Sha256::digest(record);
+        proofs.insert(
+            proof_key.to_string(),
+            digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        );
+        Ok((
+            "system:audit_archive_restore_proofs".into(),
+            serde_json::to_vec(&proofs)?,
+        ))
+    }
+
+    pub async fn list_audit_archive_checkpoints(&self) -> Result<Vec<AuditArchiveCheckpoint>> {
+        self.store
+            .prefix_scan_cf(cf::META, b"audit_archive:checkpoint:")
+            .await?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_slice(&value).map_err(Into::into))
+            .collect()
+    }
+
+    pub async fn list_peer_audit_archive_acks(&self) -> Result<Vec<PeerAuditArchiveAck>> {
+        self.store
+            .prefix_scan_cf(cf::META, b"audit_archive:peer_ack:")
+            .await?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_slice(&value).map_err(Into::into))
+            .collect()
+    }
+
     pub async fn get_audit_archive_checkpoint(
         &self,
         source_cluster_id: &str,
@@ -513,9 +798,31 @@ impl<S: KvStore> TaskStore<S> {
         checkpoint: &AuditArchiveCheckpoint,
     ) -> Result<()> {
         let key = format!("audit_archive:checkpoint:{}", checkpoint.source_cluster_id);
-        self.store
-            .put_cf(cf::META, key.as_bytes(), &serde_json::to_vec(checkpoint)?)
+        if let Some(previous) = self
+            .get_audit_archive_checkpoint(&checkpoint.source_cluster_id)
+            .await?
+            && (checkpoint.through_log_index < previous.through_log_index
+                || (checkpoint.through_log_index == previous.through_log_index
+                    && (checkpoint.sha256 != previous.sha256
+                        || checkpoint.manifest_id != previous.manifest_id)))
+        {
+            return Err(crate::error::DatspoolError::Configuration(
+                "audit archive checkpoint cannot move backwards or rebind an existing watermark"
+                    .into(),
+            ));
+        }
+        let checkpoint_bytes = serde_json::to_vec(checkpoint)?;
+        let anchor_update = self
+            .build_audit_archive_watermark_anchor_update(&key, checkpoint.through_log_index)
             .await?;
+        let proof_update = self
+            .build_audit_archive_proof_anchor_update(&key, &checkpoint_bytes)
+            .await?;
+        let mut batch = crate::storage::WriteBatch::new();
+        batch.put_cf(cf::META, key.into_bytes(), checkpoint_bytes);
+        batch.put_cf(cf::META, anchor_update.0.into_bytes(), anchor_update.1);
+        batch.put_cf(cf::META, proof_update.0.into_bytes(), proof_update.1);
+        self.store.write_batch(batch).await?;
         Ok(())
     }
 
@@ -524,9 +831,27 @@ impl<S: KvStore> TaskStore<S> {
             "audit_archive:peer_ack:{}:{}",
             ack.source_cluster_id, ack.peer_cluster_id
         );
-        self.store
-            .put_cf(cf::META, key.as_bytes(), &serde_json::to_vec(ack)?)
+        if let Some(previous) = self
+            .get_peer_audit_archive_ack(&ack.source_cluster_id, &ack.peer_cluster_id)
+            .await?
+            && (ack.through_log_index < previous.through_log_index
+                || (ack.through_log_index == previous.through_log_index
+                    && (ack.sha256 != previous.sha256 || ack.manifest_id != previous.manifest_id)))
+        {
+            return Err(crate::error::DatspoolError::Configuration("peer archive acknowledgement cannot move backwards or rebind an existing watermark".into()));
+        }
+        let ack_bytes = serde_json::to_vec(ack)?;
+        let anchor_update = self
+            .build_audit_archive_watermark_anchor_update(&key, ack.through_log_index)
             .await?;
+        let proof_update = self
+            .build_audit_archive_proof_anchor_update(&key, &ack_bytes)
+            .await?;
+        let mut batch = crate::storage::WriteBatch::new();
+        batch.put_cf(cf::META, key.into_bytes(), ack_bytes);
+        batch.put_cf(cf::META, anchor_update.0.into_bytes(), anchor_update.1);
+        batch.put_cf(cf::META, proof_update.0.into_bytes(), proof_update.1);
+        self.store.write_batch(batch).await?;
         Ok(())
     }
 
@@ -1205,7 +1530,11 @@ impl<S: KvStore> TaskStore<S> {
             .prefix_scan_cf(crate::storage::cf::META, b"")
             .await?
             .into_iter()
-            .filter(|(key, _)| key.as_ref() != b"system:retirement_restore_anchor")
+            .filter(|(key, _)| {
+                key.as_ref() != b"system:retirement_restore_anchor"
+                    && key.as_ref() != b"system:audit_archive_restore_anchor"
+                    && key.as_ref() != b"system:audit_archive_restore_proofs"
+            })
             .map(|(k, v)| (k.to_vec(), v.to_vec()))
             .collect();
         let mut retirement_state = Vec::<(String, Vec<String>)>::new();
@@ -1277,15 +1606,54 @@ impl<S: KvStore> TaskStore<S> {
 
     /// Atomically replace replicated application data from an installed Raft snapshot.
     pub async fn replace_snapshot(&self, snapshot: TaskStoreSnapshot) -> Result<()> {
+        let external_anchor_path =
+            std::env::var_os("DATASPOOL_RETIREMENT_ANCHOR_FILE").map(std::path::PathBuf::from);
+        let disaster_recovery = std::env::var("DATASPOOL_DISASTER_RECOVERY")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
+        let expected_anchor_sha256 = std::env::var("DATASPOOL_RETIREMENT_ANCHOR_SHA256").ok();
+        self.replace_snapshot_inner(
+            snapshot,
+            external_anchor_path,
+            expected_anchor_sha256,
+            disaster_recovery,
+        )
+        .await
+    }
+
+    /// Explicit full-cluster DR restore path. The independently exported anchor
+    /// is supplied by the recovery orchestrator rather than inherited from env.
+    pub async fn replace_snapshot_with_external_anchor(
+        &self,
+        snapshot: TaskStoreSnapshot,
+        anchor_path: &std::path::Path,
+        expected_sha256: &str,
+    ) -> Result<()> {
+        self.replace_snapshot_inner(
+            snapshot,
+            Some(anchor_path.to_path_buf()),
+            Some(expected_sha256.to_string()),
+            true,
+        )
+        .await
+    }
+
+    async fn replace_snapshot_inner(
+        &self,
+        snapshot: TaskStoreSnapshot,
+        external_anchor_path: Option<std::path::PathBuf>,
+        expected_anchor_sha256: Option<String>,
+        disaster_recovery: bool,
+    ) -> Result<()> {
+        let restore_started = std::time::Instant::now();
         // A portable snapshot proves its own integrity, but that alone cannot detect
         // restoration of an older, internally-consistent backup. Keep a monotonic
         // retirement anchor in local metadata and deliberately exclude it from snapshots.
-        let external_anchor_path = std::env::var_os("DATASPOOL_RETIREMENT_ANCHOR_FILE");
-        if external_anchor_path.is_none()
-            && std::env::var("DATASPOOL_DISASTER_RECOVERY")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
+        if disaster_recovery && (external_anchor_path.is_none() || expected_anchor_sha256.is_none())
         {
-            return Err(crate::error::DatspoolError::Configuration("DATASPOOL_DISASTER_RECOVERY requires DATASPOOL_RETIREMENT_ANCHOR_FILE; refusing restore without the independently retained CA retirement anchor".into()));
+            return Err(crate::error::DatspoolError::Configuration("DATASPOOL_DISASTER_RECOVERY requires DATASPOOL_RETIREMENT_ANCHOR_FILE and DATASPOOL_RETIREMENT_ANCHOR_SHA256; refusing restore without an independently authenticated retirement anchor".into()));
+        }
+        if external_anchor_path.is_some() && expected_anchor_sha256.is_none() {
+            return Err(crate::error::DatspoolError::Configuration("DATASPOOL_RETIREMENT_ANCHOR_SHA256 is required whenever an external retirement anchor file is supplied".into()));
         }
         let mut local_retirement_anchor: std::collections::BTreeMap<String, Vec<String>> =
             if let Some(bytes) = self
@@ -1322,6 +1690,26 @@ impl<S: KvStore> TaskStore<S> {
             fingerprints.sort();
             fingerprints.dedup();
         }
+        let mut local_archive_watermarks: std::collections::BTreeMap<String, u64> = self
+            .store
+            .get_cf(
+                crate::storage::cf::META,
+                b"system:audit_archive_restore_anchor",
+            )
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let mut local_archive_proofs: std::collections::BTreeMap<String, String> = self
+            .store
+            .get_cf(
+                crate::storage::cf::META,
+                b"system:audit_archive_restore_proofs",
+            )
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
 
         let mut retirement_state = Vec::<(String, Vec<String>)>::new();
         let mut manifest_bytes = None;
@@ -1357,6 +1745,64 @@ impl<S: KvStore> TaskStore<S> {
             {
                 return Err(crate::error::DatspoolError::Configuration(format!(
                     "snapshot rollback would remove a previously retired CA fingerprint for cluster {cluster_id}; refusing restore"
+                )));
+            }
+        }
+        let mut incoming_archive_watermarks = std::collections::BTreeMap::<String, u64>::new();
+        let mut incoming_archive_proofs = std::collections::BTreeMap::<String, String>::new();
+        for (key, value) in &snapshot.metadata {
+            if key.starts_with(b"audit_archive:checkpoint:") {
+                let checkpoint: AuditArchiveCheckpoint = serde_json::from_slice(value)?;
+                let key = String::from_utf8_lossy(key).into_owned();
+                incoming_archive_watermarks.insert(key.clone(), checkpoint.through_log_index);
+                let digest = sha2::Sha256::digest(value);
+                incoming_archive_proofs.insert(
+                    key,
+                    digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+                );
+            } else if key.starts_with(b"audit_archive:peer_ack:") {
+                let ack: PeerAuditArchiveAck = serde_json::from_slice(value)?;
+                let key = String::from_utf8_lossy(key).into_owned();
+                incoming_archive_watermarks.insert(key.clone(), ack.through_log_index);
+                let digest = sha2::Sha256::digest(value);
+                incoming_archive_proofs.insert(
+                    key,
+                    digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+                );
+            } else if key.starts_with(b"audit_archive:policy:") {
+                let _: AuditRetentionPolicy = serde_json::from_slice(value)?;
+                let key = String::from_utf8_lossy(key).into_owned();
+                let digest = sha2::Sha256::digest(value);
+                incoming_archive_proofs.insert(
+                    key,
+                    digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+                );
+            }
+        }
+        for (key, proof) in local_archive_proofs
+            .iter()
+            .filter(|(key, _)| key.starts_with("audit_archive:policy:"))
+        {
+            if incoming_archive_proofs.get(key) != Some(proof) {
+                return Err(crate::error::DatspoolError::Configuration(format!(
+                    "snapshot is missing or changed a committed audit retention policy {key}; refusing restore"
+                )));
+            }
+        }
+        for (key, required_watermark) in &local_archive_watermarks {
+            let incoming_watermark = incoming_archive_watermarks.get(key);
+            if incoming_watermark.is_none_or(|watermark| watermark < required_watermark) {
+                return Err(crate::error::DatspoolError::Configuration(format!(
+                    "snapshot rollback would move audit archive watermark backwards for {key}; refusing restore"
+                )));
+            }
+            if incoming_watermark == Some(required_watermark)
+                && local_archive_proofs
+                    .get(key)
+                    .is_some_and(|proof| incoming_archive_proofs.get(key) != Some(proof))
+            {
+                return Err(crate::error::DatspoolError::Configuration(format!(
+                    "snapshot archive checkpoint/ACK proof changed at the same watermark for {key}; refusing restore"
                 )));
             }
         }
@@ -1441,8 +1887,21 @@ impl<S: KvStore> TaskStore<S> {
                 )
             })?;
             let ack_bytes = metadata_value(format!("audit_archive:peer_ack:{}:{}", policy.local_cluster_id, policy.peer_cluster_id).as_bytes()).ok_or_else(|| crate::error::DatspoolError::Configuration("backup is missing the bilateral peer archive acknowledgement; refusing restore".into()))?;
+            let verification_bytes = metadata_value(
+                format!(
+                    "audit_archive:verification:{}:{}",
+                    policy.local_cluster_id, policy.peer_cluster_id
+                )
+                .as_bytes(),
+            );
             let checkpoint: AuditArchiveCheckpoint = serde_json::from_slice(checkpoint_bytes)?;
             let ack: PeerAuditArchiveAck = serde_json::from_slice(ack_bytes)?;
+            // Older snapshots may predate periodic object-level verification.
+            // They can be restored into quarantine; the CA gate remains closed
+            // until the scheduled verifier commits a fresh matching report.
+            if let Some(bytes) = verification_bytes {
+                let _: AuditArchiveVerification = serde_json::from_slice(bytes)?;
+            }
             let latest_required = snapshot
                 .metadata
                 .iter()
@@ -1475,17 +1934,139 @@ impl<S: KvStore> TaskStore<S> {
                     path.to_string_lossy()
                 ))
             })?;
+            let expected_outer_sha = expected_anchor_sha256.as_deref().unwrap_or_default();
+            if expected_outer_sha.len() != 64
+                || !expected_outer_sha
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "DATASPOOL_RETIREMENT_ANCHOR_SHA256 must be a 64-character hexadecimal SHA-256"
+                        .into(),
+                ));
+            }
+            let actual_outer_sha = sha2::Sha256::digest(&bytes);
+            let actual_outer_sha = actual_outer_sha
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if !actual_outer_sha.eq_ignore_ascii_case(expected_outer_sha) {
+                return Err(crate::error::DatspoolError::Configuration("external retirement anchor file SHA-256 does not match the independently recorded recovery inventory digest".into()));
+            }
             let anchor: RetirementRestoreAnchor = serde_json::from_slice(&bytes)?;
-            let digest = sha2::Sha256::digest(serde_json::to_vec(&anchor.clusters)?);
+            let retention_enabled = snapshot
+                .metadata
+                .iter()
+                .any(|(key, _)| key.starts_with(b"audit_archive:policy:"));
+            let canonical = if anchor.version == 3 {
+                serde_json::to_vec(&(
+                    anchor.clusters.clone(),
+                    anchor.audit_archive_watermarks.clone(),
+                    anchor.audit_archive_proofs.clone(),
+                ))?
+            } else if anchor.version == 2 && !retention_enabled {
+                serde_json::to_vec(&(
+                    anchor.clusters.clone(),
+                    anchor.audit_archive_watermarks.clone(),
+                ))?
+            } else if anchor.version == 1 && !retention_enabled {
+                serde_json::to_vec(&anchor.clusters)?
+            } else {
+                return Err(crate::error::DatspoolError::Configuration("external retirement anchor lacks version-3 checkpoint/ACK proof digests required for audit-retention disaster recovery".into()));
+            };
+            let digest = sha2::Sha256::digest(canonical);
             let expected = digest
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
-            if anchor.version != 1 || anchor.sha256 != expected {
+            if anchor.sha256 != expected {
                 return Err(crate::error::DatspoolError::Configuration(
-                    "external CA retirement anchor checksum/version mismatch; refusing restore"
-                        .into(),
+                    "external retirement anchor checksum mismatch; refusing restore".into(),
                 ));
+            }
+            if anchor.version == 3
+                && (anchor
+                    .audit_archive_watermarks
+                    .keys()
+                    .any(|key| !anchor.audit_archive_proofs.contains_key(key))
+                    || anchor.audit_archive_proofs.keys().any(|key| {
+                        !anchor.audit_archive_watermarks.contains_key(key)
+                            && !key.starts_with("audit_archive:policy:")
+                    }))
+            {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "external retirement anchor watermark/proof maps are incomplete; refusing restore".into(),
+                ));
+            }
+            if anchor.version == 3 {
+                for (_, value) in snapshot
+                    .metadata
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(b"audit_archive:policy:"))
+                {
+                    let policy: AuditRetentionPolicy = serde_json::from_slice(value)?;
+                    for key in [
+                        format!("audit_archive:checkpoint:{}", policy.local_cluster_id),
+                        format!(
+                            "audit_archive:peer_ack:{}:{}",
+                            policy.local_cluster_id, policy.peer_cluster_id
+                        ),
+                    ] {
+                        if !anchor.audit_archive_watermarks.contains_key(&key)
+                            || !anchor.audit_archive_proofs.contains_key(&key)
+                        {
+                            return Err(crate::error::DatspoolError::Configuration(format!(
+                                "external retirement anchor is missing bilateral audit archive watermark/proof {key}; refusing restore"
+                            )));
+                        }
+                    }
+                    let policy_key = format!(
+                        "audit_archive:policy:{}:{}",
+                        policy.local_cluster_id, policy.peer_cluster_id
+                    );
+                    if !anchor.audit_archive_proofs.contains_key(&policy_key) {
+                        return Err(crate::error::DatspoolError::Configuration(format!(
+                            "external retirement anchor is missing audit retention policy proof {policy_key}; refusing restore"
+                        )));
+                    }
+                }
+            }
+            for (key, proof) in anchor
+                .audit_archive_proofs
+                .iter()
+                .filter(|(key, _)| key.starts_with("audit_archive:policy:"))
+            {
+                if local_archive_proofs
+                    .get(key)
+                    .is_some_and(|local_proof| local_proof != proof)
+                {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "external and local audit retention policy proofs disagree for {key}; refusing restore"
+                    )));
+                }
+                local_archive_proofs.insert(key.clone(), proof.clone());
+            }
+            for (key, watermark) in &anchor.audit_archive_watermarks {
+                let local_watermark = local_archive_watermarks.get(key).copied().unwrap_or(0);
+                if *watermark > local_watermark {
+                    local_archive_watermarks.insert(key.clone(), *watermark);
+                    if let Some(proof) = anchor.audit_archive_proofs.get(key) {
+                        local_archive_proofs.insert(key.clone(), proof.clone());
+                    }
+                } else if *watermark == local_watermark {
+                    if let (Some(local_proof), Some(external_proof)) = (
+                        local_archive_proofs.get(key),
+                        anchor.audit_archive_proofs.get(key),
+                    ) {
+                        if local_proof != external_proof {
+                            return Err(crate::error::DatspoolError::Configuration(format!(
+                                "external and local audit archive proof anchors disagree for {key}; refusing restore"
+                            )));
+                        }
+                    } else if let Some(external_proof) = anchor.audit_archive_proofs.get(key) {
+                        local_archive_proofs.insert(key.clone(), external_proof.clone());
+                    }
+                }
             }
             for (cluster_id, fingerprints) in anchor.clusters {
                 let entry = local_retirement_anchor.entry(cluster_id).or_default();
@@ -1507,6 +2088,51 @@ impl<S: KvStore> TaskStore<S> {
                     )));
                 }
             }
+            for (key, required_watermark) in &local_archive_watermarks {
+                let incoming_watermark = incoming_archive_watermarks.get(key);
+                if incoming_watermark.is_none_or(|watermark| watermark < required_watermark) {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "snapshot rollback would move an audit archive watermark backwards for {key}; refusing restore"
+                    )));
+                }
+                if incoming_watermark == Some(required_watermark)
+                    && local_archive_proofs
+                        .get(key)
+                        .is_some_and(|proof| incoming_archive_proofs.get(key) != Some(proof))
+                {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "snapshot archive checkpoint/ACK proof changed at the same watermark for {key}; refusing restore"
+                    )));
+                }
+            }
+            for (key, proof) in local_archive_proofs
+                .iter()
+                .filter(|(key, _)| key.starts_with("audit_archive:policy:"))
+            {
+                if incoming_archive_proofs.get(key) != Some(proof) {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "snapshot is missing or changed externally anchored audit retention policy {key}; refusing restore"
+                    )));
+                }
+            }
+        }
+        for (key, proof) in incoming_archive_proofs
+            .iter()
+            .filter(|(key, _)| key.starts_with("audit_archive:policy:"))
+        {
+            local_archive_proofs.insert(key.clone(), proof.clone());
+        }
+        for (key, watermark) in incoming_archive_watermarks {
+            let previous = local_archive_watermarks.get(&key).copied().unwrap_or(0);
+            if (watermark > previous || !local_archive_proofs.contains_key(&key))
+                && let Some(proof) = incoming_archive_proofs.get(&key)
+            {
+                local_archive_proofs.insert(key.clone(), proof.clone());
+            }
+            local_archive_watermarks
+                .entry(key)
+                .and_modify(|current| *current = (*current).max(watermark))
+                .or_insert(watermark);
         }
         let mut batch = crate::storage::WriteBatch::new();
         for column_family in [
@@ -1545,6 +2171,40 @@ impl<S: KvStore> TaskStore<S> {
                 crate::storage::cf::META,
                 b"system:retirement_restore_anchor".to_vec(),
                 serde_json::to_vec(&local_retirement_anchor)?,
+            );
+        }
+        if !local_archive_watermarks.is_empty() {
+            batch.put_cf(
+                crate::storage::cf::META,
+                b"system:audit_archive_restore_anchor".to_vec(),
+                serde_json::to_vec(&local_archive_watermarks)?,
+            );
+        }
+        if !local_archive_proofs.is_empty() {
+            batch.put_cf(
+                crate::storage::cf::META,
+                b"system:audit_archive_restore_proofs".to_vec(),
+                serde_json::to_vec(&local_archive_proofs)?,
+            );
+        }
+        if disaster_recovery {
+            // A previous restore's unlock timestamp must never survive a new
+            // disaster-recovery install; fresh bilateral proof is required again.
+            batch.delete_cf(
+                crate::storage::cf::META,
+                b"system:dr_lifecycle_unlocked_at_ms".to_vec(),
+            );
+            let completed_at_ms = chrono::Utc::now().timestamp_millis();
+            let duration_ms = restore_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            batch.put_cf(
+                crate::storage::cf::META,
+                b"system:dr_restore_completed_at_ms".to_vec(),
+                serde_json::to_vec(&completed_at_ms)?,
+            );
+            batch.put_cf(
+                crate::storage::cf::META,
+                b"system:dr_restore_duration_ms".to_vec(),
+                serde_json::to_vec(&duration_ms)?,
             );
         }
         self.store.write_batch(batch).await?;

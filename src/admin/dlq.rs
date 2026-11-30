@@ -169,6 +169,10 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 get(get_audit_retention_state),
             )
             .route(
+                "/api/v1/audit/retention/verifications",
+                get(list_audit_archive_verifications),
+            )
+            .route(
                 "/api/v1/audit/retention/checkpoint",
                 post(record_audit_archive_checkpoint),
             )
@@ -398,6 +402,12 @@ async fn get_audit_retention_state<S: KvStore + Clone>(
     } else {
         None
     };
+    let all_checkpoints = match state.tasks.list_audit_archive_checkpoints().await {
+        Ok(values) => values,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
     let policies = match state.tasks.list_audit_retention_policies().await {
         Ok(values) => values
             .into_iter()
@@ -412,7 +422,64 @@ async fn get_audit_retention_state<S: KvStore + Clone>(
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     };
-    Json(serde_json::json!({"checkpoint": checkpoint, "peer_ack": peer_ack, "policies": policies, "pruning_requires_exact_watermark_digest_and_manifest_match": true})).into_response()
+    let peer_checkpoints = all_checkpoints
+        .into_iter()
+        .filter(|checkpoint| {
+            policies
+                .iter()
+                .any(|policy| policy.peer_cluster_id == checkpoint.source_cluster_id)
+        })
+        .collect::<Vec<_>>();
+    let all_peer_acks = match state.tasks.list_peer_audit_archive_acks().await {
+        Ok(values) => values,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    let peer_acks = all_peer_acks
+        .into_iter()
+        .filter(|ack| {
+            ack.source_cluster_id == source_cluster_id
+                && query
+                    .get("peer_cluster_id")
+                    .is_none_or(|peer| ack.peer_cluster_id == *peer)
+        })
+        .collect::<Vec<_>>();
+    let verifications = match state.tasks.list_audit_archive_verifications().await {
+        Ok(reports) => reports
+            .into_iter()
+            .filter(|report| {
+                report.source_cluster_id == source_cluster_id
+                    && query
+                        .get("peer_cluster_id")
+                        .is_none_or(|peer| report.peer_cluster_id == *peer)
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    let legacy_policy = policies.first().cloned();
+    Json(serde_json::json!({
+        "checkpoint": checkpoint,
+        "peer_checkpoints": peer_checkpoints,
+        "peer_ack": peer_ack,
+        "peer_acks": peer_acks,
+        "policy": legacy_policy,
+        "policies": policies,
+        "verifications": verifications,
+        "pruning_requires_exact_watermark_digest_and_manifest_match": true
+    }))
+    .into_response()
+}
+
+async fn list_audit_archive_verifications<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+) -> Response {
+    match state.tasks.list_audit_archive_verifications().await {
+        Ok(reports) => Json(serde_json::json!({"verifications": reports})).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }
 
 async fn record_audit_archive_checkpoint<S: KvStore + Clone>(
@@ -2265,6 +2332,194 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
             let remaining = deadline.saturating_sub(now_ms).max(0) as f64 / 1000.0;
             body.push_str(&format!("dataspool_federation_trust_rotation_overlap_remaining_seconds{{rotation_id=\"{label}\",phase=\"{phase}\"}} {remaining:.3}\n"));
         }
+    }
+    let archive_reports = match state.tasks.list_audit_archive_verifications().await {
+        Ok(reports) => reports,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    body.push_str("# HELP dataspool_audit_archive_verification_status Latest WORM archive verification status by source and peer (1=verified)\n# TYPE dataspool_audit_archive_verification_status gauge\n# HELP dataspool_audit_archive_verification_age_seconds Age of the latest WORM verification result\n# TYPE dataspool_audit_archive_verification_age_seconds gauge\n# HELP dataspool_audit_archive_verification_duration_seconds Duration of the latest WORM object verification\n# TYPE dataspool_audit_archive_verification_duration_seconds gauge\n# HELP dataspool_audit_archive_objects_checked Number of objects checked in the latest verification\n# TYPE dataspool_audit_archive_objects_checked gauge\n# HELP dataspool_audit_archive_bytes_checked Bytes read during the latest verification\n# TYPE dataspool_audit_archive_bytes_checked gauge\n# HELP dataspool_audit_archive_missing_objects Missing objects found in the latest verification\n# TYPE dataspool_audit_archive_missing_objects gauge\n# HELP dataspool_audit_archive_tampered_objects Altered or non-compliance-locked objects found in the latest verification\n# TYPE dataspool_audit_archive_tampered_objects gauge\n# HELP dataspool_audit_archive_verification_failures Number of peer archive verifications currently failing\n# TYPE dataspool_audit_archive_verification_failures gauge\n# HELP dataspool_audit_archive_verification_stale Number of peer verifications older than 24 hours\n# TYPE dataspool_audit_archive_verification_stale gauge\n# HELP dataspool_audit_archive_capacity_bytes Total archived bytes covered by the latest successful verification per peer\n# TYPE dataspool_audit_archive_capacity_bytes gauge\n");
+    let mut archive_failures = 0u64;
+    let mut archive_stale = 0u64;
+    let mut archive_verified_bytes = 0u64;
+    for report in &archive_reports {
+        let source = prometheus_label(&report.source_cluster_id);
+        let peer = prometheus_label(&report.peer_cluster_id);
+        let verified = i32::from(
+            report.status == "verified"
+                && report.objects_checked > 0
+                && report.immutable_objects == report.objects_checked
+                && report.missing_objects == 0
+                && report.tampered_objects == 0
+                && !report.watermark_regressed
+                && report.error.is_none(),
+        );
+        let age = now_ms.saturating_sub(report.verified_at_ms).max(0) as f64 / 1000.0;
+        if verified == 0 {
+            archive_failures = archive_failures.saturating_add(1);
+        }
+        if age > 86_400.0 {
+            archive_stale = archive_stale.saturating_add(1);
+        }
+        if verified == 1 && age <= 86_400.0 {
+            archive_verified_bytes = archive_verified_bytes.saturating_add(report.bytes_checked);
+        }
+        body.push_str(&format!("dataspool_audit_archive_verification_status{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {verified}\ndataspool_audit_archive_verification_age_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {age:.3}\ndataspool_audit_archive_verification_duration_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {:.3}\ndataspool_audit_archive_objects_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_bytes_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_missing_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_tampered_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\n", report.duration_ms as f64 / 1000.0, report.objects_checked, report.bytes_checked, report.missing_objects, report.tampered_objects));
+    }
+    body.push_str(&format!("dataspool_audit_archive_verification_failures {archive_failures}\ndataspool_audit_archive_capacity_bytes {archive_verified_bytes}\n"));
+    let retention_policies = match state.tasks.list_audit_retention_policies().await {
+        Ok(policies) => policies,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    let mut missing_verifications = 0u64;
+    let mut eligible_watermark = std::collections::BTreeMap::<String, u64>::new();
+    let mut peer_watermarks = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    body.push_str("# HELP dataspool_audit_archive_peer_ack_fresh Whether the current checkpoint has a fresh authenticated peer acknowledgement\n# TYPE dataspool_audit_archive_peer_ack_fresh gauge\n");
+    for policy in &retention_policies {
+        let local_checkpoint = state
+            .tasks
+            .get_audit_archive_checkpoint(&policy.local_cluster_id)
+            .await
+            .ok()
+            .flatten();
+        let remote_checkpoint = state
+            .tasks
+            .get_audit_archive_checkpoint(&policy.peer_cluster_id)
+            .await
+            .ok()
+            .flatten();
+        let ack = state
+            .tasks
+            .get_peer_audit_archive_ack(&policy.local_cluster_id, &policy.peer_cluster_id)
+            .await
+            .ok()
+            .flatten();
+        let local_report = archive_reports.iter().find(|report| {
+            report.source_cluster_id == policy.local_cluster_id
+                && report.peer_cluster_id == policy.peer_cluster_id
+        });
+        let remote_report = archive_reports.iter().find(|report| {
+            report.source_cluster_id == policy.peer_cluster_id
+                && report.peer_cluster_id == policy.local_cluster_id
+        });
+        let fresh = |report: Option<&crate::task::AuditArchiveVerification>,
+                     checkpoint: &Option<crate::task::AuditArchiveCheckpoint>| {
+            matches!((report, checkpoint), (Some(report), Some(checkpoint))
+                if report.status == "verified"
+                    && report.verified_at_ms >= now_ms.saturating_sub(86_400_000)
+                    && report.through_log_index == checkpoint.through_log_index
+                    && report.sha256 == checkpoint.sha256
+                    && report.manifest_id == checkpoint.manifest_id
+                    && crate::audit_compliance::is_pinned_https_manifest_id(&checkpoint.manifest_id)
+                    && report.immutable_objects > 0
+                    && report.immutable_objects == report.objects_checked
+                    && report.missing_objects == 0 && report.tampered_objects == 0)
+        };
+        let local_ready = fresh(local_report, &local_checkpoint);
+        let remote_ready = fresh(remote_report, &remote_checkpoint);
+        let ack_ready = matches!((&local_checkpoint, &ack), (Some(checkpoint), Some(ack))
+            if ack.through_log_index == checkpoint.through_log_index
+                && ack.sha256 == checkpoint.sha256 && ack.manifest_id == checkpoint.manifest_id
+                && ack.acknowledged_at_ms >= now_ms.saturating_sub(86_400_000)
+                && ack.actor == format!("federation-peer:{}", policy.peer_cluster_id));
+        let source = prometheus_label(&policy.local_cluster_id);
+        let peer = prometheus_label(&policy.peer_cluster_id);
+        body.push_str(&format!("dataspool_audit_archive_peer_ack_fresh{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\n", i32::from(ack_ready)));
+        if !local_ready {
+            missing_verifications = missing_verifications.saturating_add(1);
+            if local_report.is_none() {
+                body.push_str(&format!("dataspool_audit_archive_verification_status{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} 0\ndataspool_audit_archive_verification_age_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} 1e12\n"));
+            }
+        }
+        if !remote_ready {
+            missing_verifications = missing_verifications.saturating_add(1);
+            if remote_report.is_none() {
+                let remote_source = prometheus_label(&policy.peer_cluster_id);
+                let local_peer = prometheus_label(&policy.local_cluster_id);
+                body.push_str(&format!("dataspool_audit_archive_verification_status{{source_cluster_id=\"{remote_source}\",peer_cluster_id=\"{local_peer}\"}} 0\ndataspool_audit_archive_verification_age_seconds{{source_cluster_id=\"{remote_source}\",peer_cluster_id=\"{local_peer}\"}} 1e12\n"));
+            }
+        }
+        if !ack_ready {
+            missing_verifications = missing_verifications.saturating_add(1);
+        }
+        if local_ready
+            && remote_ready
+            && ack_ready
+            && let Some(checkpoint) = local_checkpoint
+        {
+            peer_watermarks
+                .entry(policy.local_cluster_id.clone())
+                .or_default()
+                .push(checkpoint.through_log_index);
+        }
+    }
+    for (source, watermarks) in peer_watermarks {
+        let policy_count = retention_policies
+            .iter()
+            .filter(|policy| policy.local_cluster_id == source)
+            .count();
+        if watermarks.len() == policy_count && policy_count > 0 {
+            eligible_watermark.insert(source, *watermarks.iter().min().unwrap());
+        }
+    }
+    body.push_str(&format!("# HELP dataspool_audit_archive_verification_missing Number of missing, stale or unacknowledged bilateral archive proofs\n# TYPE dataspool_audit_archive_verification_missing gauge\ndataspool_audit_archive_verification_missing {missing_verifications}\n"));
+    let local_cluster_id = std::env::var("DATASPOOL_FEDERATION_CLUSTER_ID")
+        .ok()
+        .or_else(|| {
+            retention_policies
+                .first()
+                .map(|policy| policy.local_cluster_id.clone())
+        })
+        .unwrap_or_default();
+    let (unarchived_age, prune_delay) = if retention_policies.is_empty() {
+        (0.0, 0.0)
+    } else {
+        match state.tasks.list_all_audit_events().await {
+            Ok(events) => {
+                let mut unarchived = 0.0f64;
+                let mut pending_prune = 0.0f64;
+                for event in events
+                    .iter()
+                    .filter(|event| !event.action.starts_with("audit."))
+                {
+                    let age = now_ms.saturating_sub(event.occurred_at_ms).max(0) as f64 / 1000.0;
+                    if eligible_watermark
+                        .get(&local_cluster_id)
+                        .is_none_or(|watermark| event.log_index > *watermark)
+                    {
+                        unarchived = unarchived.max(age);
+                    } else {
+                        pending_prune = pending_prune.max(age);
+                    }
+                }
+                (unarchived, pending_prune)
+            }
+            Err(_) => (0.0, 0.0),
+        }
+    };
+    body.push_str(&format!("# HELP dataspool_audit_archive_unarchived_oldest_seconds Age of the oldest business audit event not covered by all peer archive verifications\n# TYPE dataspool_audit_archive_unarchived_oldest_seconds gauge\ndataspool_audit_archive_unarchived_oldest_seconds {unarchived_age:.3}\n# HELP dataspool_audit_archive_prune_delay_seconds Age of the oldest already-archived audit event still awaiting Raft pruning\n# TYPE dataspool_audit_archive_prune_delay_seconds gauge\ndataspool_audit_archive_prune_delay_seconds {prune_delay:.3}\n"));
+    if let Some(dr) = match state.tasks.get_disaster_recovery_metrics().await {
+        Ok(value) => value,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    } {
+        let restore_duration = dr.restore_duration_ms as f64 / 1000.0;
+        let unlock_duration = dr
+            .lifecycle_unlocked_at_ms
+            .map(|at| at.saturating_sub(dr.restore_completed_at_ms).max(0) as f64 / 1000.0)
+            .unwrap_or(0.0);
+        let unlocked = i32::from(dr.lifecycle_unlocked_at_ms.is_some());
+        let pending_unlock_age = if unlocked == 0 {
+            now_ms.saturating_sub(dr.restore_completed_at_ms).max(0) as f64 / 1000.0
+        } else {
+            0.0
+        };
+        body.push_str("# HELP dataspool_dr_recovery_restore_duration_seconds Duration of the last external-anchor snapshot restore\n# TYPE dataspool_dr_recovery_restore_duration_seconds gauge\n# HELP dataspool_dr_recovery_unlock_duration_seconds Time from DR restore completion until the first permitted CA lifecycle write\n# TYPE dataspool_dr_recovery_unlock_duration_seconds gauge\n# HELP dataspool_dr_recovery_pending_unlock Whether a restored cluster is still waiting for fresh bilateral archive verification before CA lifecycle unlock\n# TYPE dataspool_dr_recovery_pending_unlock gauge\n# HELP dataspool_dr_recovery_pending_unlock_age_seconds Age of the current DR recovery wait for external archive verification and CA lifecycle unlock\n# TYPE dataspool_dr_recovery_pending_unlock_age_seconds gauge\n");
+        body.push_str(&format!("dataspool_dr_recovery_restore_duration_seconds {restore_duration:.3}\ndataspool_dr_recovery_unlock_duration_seconds {unlock_duration:.3}\ndataspool_dr_recovery_pending_unlock {}\ndataspool_dr_recovery_pending_unlock_age_seconds {pending_unlock_age:.3}\n", 1 - unlocked));
     }
     for node in &metrics.node_load {
         let label = node
