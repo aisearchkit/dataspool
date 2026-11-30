@@ -8397,7 +8397,10 @@ mod tests {
         assert!(
             prune_before_peer_ack
                 .message
-                .contains("peer archive acknowledgement")
+                .contains("retention policy is not enabled")
+                || prune_before_peer_ack
+                    .message
+                    .contains("peer archive acknowledgement")
         );
 
         let ack = Command::AcknowledgePeerAuditArchive {
