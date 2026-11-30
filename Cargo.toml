@@ -64,6 +64,8 @@ num_cpus = "1.16"
 hostname = "0.4"
 tempfile = "3.12"
 dashmap = "6.1.0"
+aws-sdk-sts = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-s3 = { version = "1.123.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 aws-config = "1.8.14"
 parquet = "57.3.0"
@@ -72,6 +74,7 @@ arrow = "57.3.0"
 # HTTP client for search engine APIs (ES/OpenSearch compatible)
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 url = "2.5"
+percent-encoding = "2.3"
 base64 = "0.22.1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "mysql", "postgres", "json"] }
 

@@ -99,10 +99,15 @@ pub struct AuditArchiveVerification {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct AuditArchiveObject {
+    /// Primary immutable object URL (used by the Dataspool archive verifier).
     pub url: String,
     pub sha256: String,
     pub size_bytes: u64,
     pub immutable: bool,
+    /// Additional independently stored copies. The independent auditor requires
+    /// one pinned AWS S3 version and one pinned GCS generation per object.
+    #[serde(default)]
+    pub replica_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

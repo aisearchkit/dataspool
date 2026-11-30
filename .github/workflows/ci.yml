@@ -15,6 +15,7 @@ on:
       - 'tests/**'
       - 'config/**'
       - 'deploy/compose/**'
+      - 'deploy/archive-attestor/**'
       - 'deploy/prometheus/**'
       - 'docs/operations/federated-trust-rotation.md'
       - 'docs/operations/dlq-admin-api.md'
@@ -37,6 +38,7 @@ on:
       - 'tests/**'
       - 'config/**'
       - 'deploy/compose/**'
+      - 'deploy/archive-attestor/**'
       - 'deploy/prometheus/**'
       - 'docs/operations/federated-trust-rotation.md'
       - 'docs/operations/dlq-admin-api.md'
@@ -107,6 +109,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang libclang-dev llvm-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Compile standalone independent archive auditor
+        run: cargo check --locked --bin archive-attestor
       - name: Run library and binary unit tests
         run: cargo test --lib --bins --all-features
       - name: Run PostgreSQL transactional Outbox integration

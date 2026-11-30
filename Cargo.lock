@@ -497,6 +497,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-kms"
+version = "1.133.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4b7155f6147d4f78cb4600e142de8cf390818f3b49d12d7a815f08e9cd24577"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-s3"
 version = "1.161.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1486,7 +1509,9 @@ dependencies = [
  "arrow",
  "async-trait",
  "aws-config",
+ "aws-sdk-kms",
  "aws-sdk-s3",
+ "aws-sdk-sts",
  "axum 0.8.9",
  "base64 0.22.1",
  "bytes",
@@ -1499,6 +1524,7 @@ dependencies = [
  "openraft",
  "parking_lot",
  "parquet",
+ "percent-encoding",
  "prost",
  "prost-types",
  "reqwest",

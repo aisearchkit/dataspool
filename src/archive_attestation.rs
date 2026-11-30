@@ -88,6 +88,14 @@ fn signed_claims<'a>(
     }
 }
 
+/// Canonical JSON payload signed by the independent KMS-backed auditor.
+pub fn signing_payload(
+    report: &AuditArchiveVerification,
+    attestation: &IndependentArchiveAttestation,
+) -> anyhow::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&signed_claims(report, attestation))?)
+}
+
 pub fn verify(report: &AuditArchiveVerification) -> anyhow::Result<()> {
     let attestation = report
         .independent_attestation
@@ -179,7 +187,7 @@ fn verify_with_trust_store(
         .ok_or_else(|| anyhow::anyhow!("independent archive attestation key ID is not trusted"))?;
     let public_key = base64::engine::general_purpose::STANDARD.decode(public_key)?;
     let signature = base64::engine::general_purpose::STANDARD.decode(&attestation.signature)?;
-    let payload = serde_json::to_vec(&signed_claims(report, attestation))?;
+    let payload = signing_payload(report, attestation)?;
     UnparsedPublicKey::new(&ED25519, public_key)
         .verify(&payload, &signature)
         .map_err(|_| anyhow::anyhow!("independent archive attestation signature is invalid"))
@@ -464,6 +472,18 @@ mod tests {
         let mut changed = report;
         changed.through_log_index += 1;
         assert!(verify_with_trust_store(&changed, &trusted, "dataspool-account-001").is_err());
+    }
+
+    #[test]
+    fn revoked_auditor_key_and_tampered_signature_fail_closed() {
+        let (report, trusted) = signed_report();
+        let mut revoked = trusted.clone();
+        revoked.remove("auditor-2026");
+        assert!(verify_with_trust_store(&report, &revoked, "dataspool-account-001").is_err());
+        let mut tampered = report;
+        tampered.independent_attestation.as_mut().unwrap().signature =
+            base64::engine::general_purpose::STANDARD.encode([0u8; 64]);
+        assert!(verify_with_trust_store(&tampered, &trusted, "dataspool-account-001").is_err());
     }
 
     #[test]

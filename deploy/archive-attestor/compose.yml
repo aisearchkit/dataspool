@@ -1,0 +1,22 @@
+services:
+  archive-attestor:
+    build:
+      context: ../..
+      dockerfile: deploy/archive-attestor/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./attestor.env
+    environment:
+      DATASPOOL_ATTESTOR_BIND: 0.0.0.0:8091
+      DATASPOOL_ATTESTOR_GCP_ACCESS_TOKEN_FILE: /run/gcp/token
+    expose:
+      - "8091"
+    volumes:
+      - ./gcp-token:/run/gcp:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
