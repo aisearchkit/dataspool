@@ -1100,15 +1100,15 @@ mod tests {
     fn aws_caller_identity_must_be_the_configured_iam_role_session() {
         let role = "arn:aws:iam::111111111111:role/security/archive-auditor";
         assert!(super::caller_matches_configured_role(
-            "arn:aws:sts::111111111111:assumed-role/security/archive-auditor/session-123",
+            "arn:aws:sts::111111111111:assumed-role/archive-auditor/session-123",
             role,
         ));
         assert!(!super::caller_matches_configured_role(
-            "arn:aws:sts::111111111111:assumed-role/security/other-role/session-123",
+            "arn:aws:sts::111111111111:assumed-role/other-role/session-123",
             role,
         ));
         assert!(!super::caller_matches_configured_role(
-            "arn:aws:sts::222222222222:assumed-role/security/archive-auditor/session-123",
+            "arn:aws:sts::222222222222:assumed-role/archive-auditor/session-123",
             role,
         ));
         assert!(!super::caller_matches_configured_role(role, role));
