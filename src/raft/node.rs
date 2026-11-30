@@ -560,6 +560,7 @@ mod cluster_tests {
     use super::*;
     use crate::agent::ShardClaimer;
     use crate::pipeline::{LocalBatchCache, OffsetValue, Record};
+    use crate::storage::KvStore;
     use crate::task::{ShardMeta, TaskMeta, TaskStore};
     use crate::types::ShardState;
     use serde_json::json;

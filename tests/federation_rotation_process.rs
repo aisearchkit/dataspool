@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 use dataspool::{
+    KvStore,
     comms::{GrpcClient, GrpcServer},
     federation::{
         FederatedCluster, FederatedClusterStatus, FederatedTrustRotation,

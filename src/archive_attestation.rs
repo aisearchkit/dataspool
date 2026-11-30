@@ -258,6 +258,7 @@ fn revoked_key_ids(raw: Option<&str>) -> anyhow::Result<std::collections::BTreeS
     Ok(revoked)
 }
 
+#[cfg(test)]
 fn verify_with_trust_store(
     report: &AuditArchiveVerification,
     trusted: &std::collections::BTreeMap<String, String>,
