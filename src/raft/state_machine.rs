@@ -113,41 +113,45 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
     }
 
     async fn apply_command_inner(&mut self, cmd: Command) -> Result<CommandResponse> {
-        if let Some(policy) = self.task_store.get_audit_retention_policy().await?
-            && matches!(
-                &cmd,
-                Command::StageFederatedTrustBundle { .. }
-                    | Command::ActivateFederatedTrustBundle { .. }
-                    | Command::RetireFederatedTrustBundle { .. }
-                    | Command::AbortFederatedTrustBundle { .. }
-                    | Command::CreateFederatedTrustRotation { .. }
-                    | Command::AdvanceFederatedTrustRotation { .. }
-                    | Command::StageFederatedCertificateRotation { .. }
-                    | Command::CompleteFederatedCertificateRotation { .. }
-                    | Command::AbortFederatedCertificateRotation { .. }
-                    | Command::RollbackFederatedCertificateRotation { .. }
-            )
-        {
-            let checkpoint = self
-                .task_store
-                .get_audit_archive_checkpoint(&policy.local_cluster_id)
-                .await?;
-            let acknowledgement = self
-                .task_store
-                .get_peer_audit_archive_ack(&policy.local_cluster_id, &policy.peer_cluster_id)
-                .await?;
-            let latest_required = self
-                .task_store
-                .latest_audit_index_requiring_archive()
-                .await?;
-            let ready = matches!((&checkpoint, &acknowledgement), (Some(checkpoint), Some(ack))
-                if checkpoint.through_log_index == ack.through_log_index
-                    && checkpoint.sha256 == ack.sha256 && checkpoint.manifest_id == ack.manifest_id
-                    && latest_required.is_none_or(|index| checkpoint.through_log_index >= index));
-            if !ready {
-                return Ok(rejected(
-                    "bilateral audit archive proof is missing or inconsistent; CA lifecycle operation blocked",
-                ));
+        if matches!(
+            &cmd,
+            Command::StageFederatedTrustBundle { .. }
+                | Command::ActivateFederatedTrustBundle { .. }
+                | Command::RetireFederatedTrustBundle { .. }
+                | Command::AbortFederatedTrustBundle { .. }
+                | Command::CreateFederatedTrustRotation { .. }
+                | Command::AdvanceFederatedTrustRotation { .. }
+                | Command::StageFederatedCertificateRotation { .. }
+                | Command::CompleteFederatedCertificateRotation { .. }
+                | Command::AbortFederatedCertificateRotation { .. }
+                | Command::RollbackFederatedCertificateRotation { .. }
+        ) {
+            let policies = self.task_store.list_audit_retention_policies().await?;
+            for policy in policies {
+                let checkpoint = self
+                    .task_store
+                    .get_audit_archive_checkpoint(&policy.local_cluster_id)
+                    .await?;
+                let acknowledgement = self
+                    .task_store
+                    .get_peer_audit_archive_ack(&policy.local_cluster_id, &policy.peer_cluster_id)
+                    .await?;
+                let latest_required = self
+                    .task_store
+                    .latest_audit_index_requiring_archive()
+                    .await?;
+                let ready = matches!((&checkpoint, &acknowledgement), (Some(checkpoint), Some(ack))
+                    if checkpoint.through_log_index == ack.through_log_index
+                        && checkpoint.sha256 == ack.sha256
+                        && checkpoint.manifest_id == ack.manifest_id
+                        && ack.peer_raft_log_index > 0
+                        && ack.actor == format!("federation-peer:{}", policy.peer_cluster_id)
+                        && latest_required.is_none_or(|index| checkpoint.through_log_index >= index));
+                if !ready {
+                    return Ok(rejected(
+                        "bilateral audit archive proof is missing or inconsistent for at least one peer; CA lifecycle operation blocked",
+                    ));
+                }
             }
         }
         info!("Applying committed command: {}", cmd.description());
@@ -2006,6 +2010,16 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ))
             };
         }
+        if let Some(existing_policy) = self
+            .task_store
+            .get_audit_retention_policy(&local_cluster_id, &peer_cluster_id)
+            .await?
+        {
+            return Ok(accepted(
+                "Bilateral audit retention policy already enabled",
+                serde_json::to_value(existing_policy)?,
+            ));
+        }
         if self
             .task_store
             .get_federated_cluster(&peer_cluster_id)
@@ -2082,7 +2096,10 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             .save_control_batch(
                 &request_id,
                 &payload,
-                vec![("audit_archive:policy".into(), serde_json::to_vec(&policy)?)],
+                vec![(
+                    format!("audit_archive:policy:{local_cluster_id}:{peer_cluster_id}"),
+                    serde_json::to_vec(&policy)?,
+                )],
                 Some(event),
             )
             .await?;
@@ -2445,11 +2462,13 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "bilateral archive watermarks, manifest digest, or peer Raft proof do not match; refusing prune",
             ));
         }
-        match self.task_store.get_audit_retention_policy().await? {
-            Some(policy)
-                if policy.local_cluster_id == source_cluster_id
-                    && policy.peer_cluster_id == peer_cluster_id => {}
-            _ => {
+        match self
+            .task_store
+            .get_audit_retention_policy(&source_cluster_id, &peer_cluster_id)
+            .await?
+        {
+            Some(_) => {}
+            None => {
                 return Ok(rejected(
                     "bilateral audit retention policy is not enabled for this cluster pair; refusing prune",
                 ));
@@ -8247,7 +8266,7 @@ mod tests {
         restored.replace_snapshot(snapshot.clone()).await.unwrap();
         assert!(
             restored
-                .get_audit_retention_policy()
+                .get_audit_retention_policy("archive-local", "archive-peer")
                 .await
                 .unwrap()
                 .is_some()

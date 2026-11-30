@@ -455,12 +455,32 @@ impl<S: KvStore> TaskStore<S> {
         })
     }
 
-    pub async fn get_audit_retention_policy(&self) -> Result<Option<AuditRetentionPolicy>> {
+    pub async fn get_audit_retention_policy(
+        &self,
+        local_cluster_id: &str,
+        peer_cluster_id: &str,
+    ) -> Result<Option<AuditRetentionPolicy>> {
+        let key = format!("audit_archive:policy:{local_cluster_id}:{peer_cluster_id}");
         self.store
-            .get_cf(cf::META, b"audit_archive:policy")
+            .get_cf(cf::META, key.as_bytes())
             .await?
             .map(|value| serde_json::from_slice(&value).map_err(Into::into))
             .transpose()
+    }
+
+    pub async fn list_audit_retention_policies(&self) -> Result<Vec<AuditRetentionPolicy>> {
+        let mut policies = self
+            .store
+            .prefix_scan_cf(cf::META, b"audit_archive:policy:")
+            .await?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_slice(&value))
+            .collect::<std::result::Result<Vec<AuditRetentionPolicy>, _>>()?;
+        policies.sort_by(|a, b| {
+            (&a.local_cluster_id, &a.peer_cluster_id)
+                .cmp(&(&b.local_cluster_id, &b.peer_cluster_id))
+        });
+        Ok(policies)
     }
 
     pub async fn get_audit_archive_checkpoint(
@@ -1210,7 +1230,7 @@ impl<S: KvStore> TaskStore<S> {
         let retention_digest = sha2::Sha256::digest(serde_json::to_vec(&retention_state)?);
         let retention_enabled = retention_state
             .iter()
-            .any(|(key, _)| key.as_slice() == b"audit_archive:policy");
+            .any(|(key, _)| key.starts_with(b"audit_archive:policy:"));
         let manifest = SnapshotRetirementManifest {
             version: 1,
             sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
@@ -1379,7 +1399,7 @@ impl<S: KvStore> TaskStore<S> {
                 .collect::<String>();
             let enabled = retention_state
                 .iter()
-                .any(|(key, _)| key.as_slice() == b"audit_archive:policy");
+                .any(|(key, _)| key.starts_with(b"audit_archive:policy:"));
             if manifest.audit_retention_sha256 != actual
                 || manifest.audit_retention_enabled != enabled
             {
@@ -1395,8 +1415,22 @@ impl<S: KvStore> TaskStore<S> {
                 .find(|(key, _)| key.as_slice() == wanted)
                 .map(|(_, value)| value.as_slice())
         };
-        if let Some(policy_bytes) = metadata_value(b"audit_archive:policy") {
-            let policy: AuditRetentionPolicy = serde_json::from_slice(policy_bytes)?;
+        let policies: Vec<AuditRetentionPolicy> = snapshot
+            .metadata
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"audit_archive:policy:"))
+            .map(|(_, value)| serde_json::from_slice(value))
+            .collect::<std::result::Result<_, _>>()?;
+        for policy in policies {
+            let policy_key = format!(
+                "audit_archive:policy:{}:{}",
+                policy.local_cluster_id, policy.peer_cluster_id
+            );
+            if metadata_value(policy_key.as_bytes()).is_none() {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "backup audit-retention policy key does not match its record".into(),
+                ));
+            }
             let checkpoint_bytes = metadata_value(
                 format!("audit_archive:checkpoint:{}", policy.local_cluster_id).as_bytes(),
             )

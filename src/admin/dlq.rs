@@ -398,13 +398,21 @@ async fn get_audit_retention_state<S: KvStore + Clone>(
     } else {
         None
     };
-    let policy = match state.tasks.get_audit_retention_policy().await {
-        Ok(value) => value,
+    let policies = match state.tasks.list_audit_retention_policies().await {
+        Ok(values) => values
+            .into_iter()
+            .filter(|policy| {
+                policy.local_cluster_id == source_cluster_id
+                    && query
+                        .get("peer_cluster_id")
+                        .is_none_or(|peer| policy.peer_cluster_id == *peer)
+            })
+            .collect::<Vec<_>>(),
         Err(error) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     };
-    Json(serde_json::json!({"checkpoint": checkpoint, "peer_ack": peer_ack, "policy": policy, "pruning_requires_exact_watermark_digest_and_manifest_match": true})).into_response()
+    Json(serde_json::json!({"checkpoint": checkpoint, "peer_ack": peer_ack, "policies": policies, "pruning_requires_exact_watermark_digest_and_manifest_match": true})).into_response()
 }
 
 async fn record_audit_archive_checkpoint<S: KvStore + Clone>(
