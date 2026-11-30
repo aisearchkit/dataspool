@@ -326,6 +326,7 @@ async fn run_child_process() {
             previous_trust_bundle_pem: None,
             previous_trust_bundle_fingerprint: None,
             previous_trust_bundle_expires_at_ms: None,
+            retired_trust_bundle_fingerprints: Vec::new(),
             version: env!("CARGO_PKG_VERSION").into(),
             capabilities: BTreeSet::new(),
             status: FederatedClusterStatus::Healthy,
@@ -1100,6 +1101,7 @@ async fn seed_coordinator_rotation(
                 previous_trust_bundle_pem: None,
                 previous_trust_bundle_fingerprint: None,
                 previous_trust_bundle_expires_at_ms: None,
+                retired_trust_bundle_fingerprints: Vec::new(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 capabilities: BTreeSet::new(),
                 status: FederatedClusterStatus::Healthy,
@@ -1675,6 +1677,7 @@ async fn run_six_member_child() {
                         previous_trust_bundle_pem: None,
                         previous_trust_bundle_fingerprint: None,
                         previous_trust_bundle_expires_at_ms: None,
+                        retired_trust_bundle_fingerprints: Vec::new(),
                         version: env!("CARGO_PKG_VERSION").into(),
                         capabilities: BTreeSet::new(),
                         status: FederatedClusterStatus::Healthy,
@@ -2077,6 +2080,12 @@ async fn run_six_member_child() {
             assert!(peer.previous_trust_bundle_pem.is_none());
             assert!(peer.previous_trust_bundle_fingerprint.is_none());
             assert!(peer.previous_trust_bundle_expires_at_ms.is_none());
+            assert!(
+                peer.retired_trust_bundle_fingerprints
+                    .iter()
+                    .any(|fingerprint| { fingerprint.eq_ignore_ascii_case(OLD_FINGERPRINT_CA) }),
+                "retired CA fingerprint tombstone must survive retirement and replica restart"
+            );
             assert!(peer.pending_trust_bundle_pem.is_none());
             assert_eq!(peer.identity_fingerprint, OLD_FINGERPRINT);
             assert!(peer.previous_identity_fingerprint.is_some());
@@ -2194,6 +2203,12 @@ async fn run_six_member_child() {
             assert!(peer.previous_trust_bundle_pem.is_none());
             assert!(peer.previous_trust_bundle_fingerprint.is_none());
             assert!(peer.previous_trust_bundle_expires_at_ms.is_none());
+            assert!(
+                peer.retired_trust_bundle_fingerprints
+                    .iter()
+                    .any(|fingerprint| { fingerprint.eq_ignore_ascii_case(OLD_FINGERPRINT_CA) }),
+                "CA retirement tombstone must be included in the compacted Raft snapshot"
+            );
             if node.is_current_leader().await {
                 node.trigger_snapshot_and_purge().await.unwrap();
                 std::fs::write(
@@ -2288,6 +2303,7 @@ async fn run_six_member_child() {
                             previous_trust_bundle_pem: None,
                             previous_trust_bundle_fingerprint: None,
                             previous_trust_bundle_expires_at_ms: None,
+                            retired_trust_bundle_fingerprints: Vec::new(),
                             version: env!("CARGO_PKG_VERSION").into(),
                             capabilities: BTreeSet::new(),
                             status: FederatedClusterStatus::Healthy,

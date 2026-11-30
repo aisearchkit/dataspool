@@ -12,6 +12,7 @@ on:
       - '.github/workflows/federation-process-e2e.yml'
       - 'proto/**'
       - 'src/lib.rs'
+      - 'src/main.rs'
       - 'src/admin/**'
       - 'src/comms/**'
       - 'src/federation/**'
@@ -20,6 +21,7 @@ on:
       - 'src/task/**'
       - 'tests/federation_rotation_process.rs'
       - 'scripts/smoke_trust_rotation_recovery_browser.mjs'
+      - 'deploy/prometheus/**'
   pull_request:
     branches: [ main, develop ]
     paths:
@@ -31,6 +33,7 @@ on:
       - '.github/workflows/federation-process-e2e.yml'
       - 'proto/**'
       - 'src/lib.rs'
+      - 'src/main.rs'
       - 'src/admin/**'
       - 'src/comms/**'
       - 'src/federation/**'
@@ -39,6 +42,7 @@ on:
       - 'src/task/**'
       - 'tests/federation_rotation_process.rs'
       - 'scripts/smoke_trust_rotation_recovery_browser.mjs'
+      - 'deploy/prometheus/**'
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
@@ -71,6 +75,12 @@ jobs:
       - uses: browser-actions/setup-chrome@v1
         id: setup-chrome
       - uses: Swatinem/rust-cache@v2
+      - name: Validate Prometheus rules and fault-state alert tests
+        run: |
+          docker run --rm -v "$PWD:/work" prom/prometheus:v3.5.0 \
+            promtool check rules /work/deploy/prometheus/federation-trust-rotation-alerts.yml
+          docker run --rm -v "$PWD:/work" prom/prometheus:v3.5.0 \
+            promtool test rules /work/deploy/prometheus/federation-trust-rotation-alerts.test.yml
       - name: Run federated CA lifecycle process-crash integration
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}

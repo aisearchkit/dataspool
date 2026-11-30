@@ -1096,6 +1096,15 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ));
             }
         }
+        if cluster
+            .retired_trust_bundle_fingerprints
+            .iter()
+            .any(|retired| retired.eq_ignore_ascii_case(&bundle_fingerprint))
+        {
+            return Ok(rejected(
+                "a previously retired CA fingerprint cannot be staged or trusted again",
+            ));
+        }
         match cluster.trust_bundle_fingerprint.as_deref() {
             Some(active) if !active.eq_ignore_ascii_case(&current_fingerprint) => {
                 return Ok(rejected(
@@ -1341,8 +1350,19 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         if at_ms < expiry {
             return Ok(rejected("previous CA bundle overlap has not expired"));
         }
+        if let Some(retired_fingerprint) = cluster.previous_trust_bundle_fingerprint.take()
+            && !cluster
+                .retired_trust_bundle_fingerprints
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&retired_fingerprint))
+        {
+            cluster
+                .retired_trust_bundle_fingerprints
+                .push(retired_fingerprint.to_ascii_lowercase());
+            cluster.retired_trust_bundle_fingerprints.sort();
+            cluster.retired_trust_bundle_fingerprints.dedup();
+        }
         cluster.previous_trust_bundle_pem = None;
-        cluster.previous_trust_bundle_fingerprint = None;
         cluster.previous_trust_bundle_expires_at_ms = None;
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
@@ -1754,6 +1774,17 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         if !current_pin_matches {
             return Ok(rejected(
                 "peer CA pin changed since the trust rotation was planned",
+            ));
+        }
+        if peer
+            .retired_trust_bundle_fingerprints
+            .iter()
+            .any(|fingerprint| {
+                fingerprint.eq_ignore_ascii_case(&rotation.peer_ca_bundle_fingerprint)
+            })
+        {
+            return Ok(rejected(
+                "trust rotation candidate matches a permanently retired peer CA fingerprint",
             ));
         }
         if peer
@@ -4414,6 +4445,7 @@ mod tests {
             previous_trust_bundle_pem: None,
             previous_trust_bundle_fingerprint: None,
             previous_trust_bundle_expires_at_ms: None,
+            retired_trust_bundle_fingerprints: Vec::new(),
             version: "0.1.0".into(),
             capabilities: [
                 "elasticsearch-source".to_string(),
@@ -5361,6 +5393,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(retired.previous_trust_bundle_pem.is_none());
+        assert!(
+            retired
+                .retired_trust_bundle_fingerprints
+                .iter()
+                .any(|fingerprint| fingerprint == &old_fp)
+        );
+        // The retirement tombstone is replicated metadata: snapshot export/install must
+        // preserve it, and a stale operator cannot stage the retired CA again.
+        let snapshot = store.export_snapshot().await.unwrap();
+        let restore_dir = tempdir().unwrap();
+        let restored_store = TaskStore::new(RocksDbStore::open(restore_dir.path()).unwrap());
+        restored_store.replace_snapshot(snapshot).await.unwrap();
+        let restored_cluster = restored_store
+            .get_federated_cluster("ca-peer")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            restored_cluster
+                .retired_trust_bundle_fingerprints
+                .iter()
+                .any(|fingerprint| fingerprint == &old_fp)
+        );
+        let mut restored_sm = MetaStateMachine::new(restored_store.kv_store().clone());
+        let resurrect_old_ca = restored_sm
+            .apply_command(Command::StageFederatedTrustBundle {
+                cluster_id: "ca-peer".into(),
+                current_fingerprint: new_fp.clone(),
+                bundle_pem: old_pem.clone(),
+                bundle_fingerprint: old_fp.clone(),
+                at_ms: 132_000,
+                request_id: "attempt-resurrect-retired-ca".into(),
+                actor: "operator".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !resurrect_old_ca.success,
+            "retired CA must remain permanently untrusted after snapshot restore"
+        );
+        assert!(resurrect_old_ca.message.contains("retired CA fingerprint"));
         assert!(
             sm.apply_command(Command::RetireFederatedTrustBundle {
                 cluster_id: "ca-peer".into(),

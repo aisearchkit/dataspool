@@ -252,6 +252,28 @@ impl<S: KvStore> TaskStore<S> {
         Ok(events)
     }
 
+    /// Read a stable cursor page from the global audit stream using RocksDB reverse iteration.
+    pub async fn list_audit_events_before(
+        &self,
+        before_log_index: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>> {
+        let cursor = before_log_index.map(|index| format!("audit:{index:020}"));
+        let entries = self
+            .store
+            .prefix_scan_cf_before(
+                cf::META,
+                b"audit:",
+                cursor.as_deref().map(str::as_bytes),
+                limit.clamp(1, 200),
+            )
+            .await?;
+        entries
+            .into_iter()
+            .map(|(_, value)| serde_json::from_slice(&value).map_err(Into::into))
+            .collect()
+    }
+
     /// Read the complete persisted audit stream for deterministic metric rebuilds.
     pub async fn list_all_audit_events(&self) -> Result<Vec<AuditEvent>> {
         let mut events: Vec<AuditEvent> = self
@@ -284,12 +306,53 @@ impl<S: KvStore> TaskStore<S> {
         Ok(events)
     }
 
+    /// Read a bounded newest-first resource page without scanning older pages.
+    pub async fn list_audit_events_for_resource_before(
+        &self,
+        resource_id: &str,
+        before_log_index: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>> {
+        let cursor = before_log_index.map(|index| format!("audit:{index:020}"));
+        let mut events = Vec::new();
+        // Resource filtering is applied to a bounded reverse window. Continue in
+        // chunks only when unrelated resources occupy the current global page.
+        let mut next = cursor;
+        while events.len() < limit.clamp(1, 200) {
+            let chunk = self
+                .store
+                .prefix_scan_cf_before(cf::META, b"audit:", next.as_deref().map(str::as_bytes), 256)
+                .await?;
+            if chunk.is_empty() {
+                break;
+            }
+            let mut last_scanned_key = None;
+            for (key, value) in chunk {
+                last_scanned_key = Some(key.to_vec());
+                let event: AuditEvent = serde_json::from_slice(&value)?;
+                if event.resource_id == resource_id {
+                    events.push(event);
+                }
+                if events.len() == limit.clamp(1, 200) {
+                    break;
+                }
+            }
+            next = last_scanned_key.map(|key| String::from_utf8_lossy(&key).into_owned());
+            if next.is_none() {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
     /// Read a bounded newest-first page of audit events for one exact resource.
     pub async fn list_audit_events_for_resource(
         &self,
         resource_id: &str,
         limit: usize,
     ) -> Result<Vec<AuditEvent>> {
+        // Internal idempotency/recovery checks retain the historical 1,000-event
+        // search window; public cursor pages remain capped at 200 records.
         let mut events = self.list_all_audit_events_for_resource(resource_id).await?;
         events.truncate(limit.clamp(1, 1000));
         Ok(events)
@@ -1049,6 +1112,46 @@ mod tests {
         assert_eq!(
             store.list_all_audit_events().await.unwrap(),
             vec![event.clone()]
+        );
+        for index in [41_u64, 43_u64] {
+            let mut older_or_newer = event.clone();
+            older_or_newer.log_index = index;
+            older_or_newer.request_id = format!("rotation-request-{index}");
+            store
+                .save_audit_event(
+                    &format!("audit-key-{index}"),
+                    &format!("payload-{index}"),
+                    older_or_newer,
+                )
+                .await
+                .unwrap();
+        }
+        let newest = store.list_audit_events_before(None, 2).await.unwrap();
+        assert_eq!(
+            newest
+                .iter()
+                .map(|event| event.log_index)
+                .collect::<Vec<_>>(),
+            vec![43, 42]
+        );
+        let older = store.list_audit_events_before(Some(42), 2).await.unwrap();
+        assert_eq!(
+            older
+                .iter()
+                .map(|event| event.log_index)
+                .collect::<Vec<_>>(),
+            vec![41]
+        );
+        let scoped = store
+            .list_audit_events_for_resource_before(&event.resource_id, Some(43), 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped
+                .iter()
+                .map(|event| event.log_index)
+                .collect::<Vec<_>>(),
+            vec![42, 41]
         );
         drop(store);
 

@@ -1,6 +1,6 @@
 # Federated trust rotation operations
 
-All endpoints below require the Dataspool admin bearer token and should remain on the loopback interface or behind a trusted TLS-terminating proxy. Prefer `DATASPOOL_ADMIN_OPERATORS` for individually attributable operators; see the Operator recovery UI section. The legacy single-token mode identifies all requests as `admin`.
+All API endpoints below require a role-scoped Dataspool bearer token and should remain on the loopback interface or behind a trusted TLS-terminating proxy. Prefer `DATASPOOL_ADMIN_OPERATORS` for individually attributable operators; see the Operator recovery UI section. The legacy single-token mode identifies all requests as `admin`.
 
 ## Lifecycle safety boundary
 
@@ -102,6 +102,9 @@ The bilateral metrics `...bilateral_diagnostics_available` and `...bilateral_sta
 Example validation:
 
     promtool check rules deploy/prometheus/federation-trust-rotation-alerts.yml
+    promtool test rules deploy/prometheus/federation-trust-rotation-alerts.test.yml
+
+The process E2E workflow runs both commands before the six-member CA lifecycle suite. The unit test suite injects metric samples for local quorum loss, peer transport outage, peer quorum loss while transport remains available, and manual intervention, and verifies the corresponding alert labels/annotations.
 
 ## Query rotation status
 
@@ -119,7 +122,7 @@ This single-resource endpoint returns the local durable rotation record. Use the
 
 ## Operator recovery UI
 
-Open `http://127.0.0.1:8080/admin/trust-rotations` from the trusted admin network. The page itself is a static shell; all data requests require a bearer token. Configure individual credentials with `DATASPOOL_ADMIN_OPERATORS` as a JSON object mapping immutable operator IDs to unique high-entropy tokens (each at least 32 bytes), for example `{"oncall-platform":"<token-1>","security-duty":"<token-2>"}`. The UI calls `GET /api/v1/session` after authentication and displays the actor identity resolved by the server. The authenticated actor is derived from the matching bearer credential; any caller-supplied `X-Dataspool-Actor` header is overwritten by the authentication middleware and cannot choose the audit identity. The legacy `DATASPOOL_ADMIN_TOKEN` remains supported as a single `admin` principal for compatibility, but it cannot distinguish individual operators. Prefer per-operator credentials in production and rotate/revoke them through deployment secret management.
+Open `http://127.0.0.1:8080/admin/trust-rotations` from the trusted admin network. The page itself is a static shell; all data requests require a bearer token. Configure individual credentials with `DATASPOOL_ADMIN_OPERATORS` as a JSON object mapping immutable operator IDs to unique high-entropy `{ "role": "...", "token": "..." }` entries (each token at least 32 bytes), for example `{"oncall-platform":{"role":"operator","token":"<token-1>"},"security-duty":{"role":"approver","token":"<token-2>"},"audit":{"role":"auditor","token":"<token-3>"}}`. Legacy string entries remain supported and map to `admin`. The UI calls `GET /api/v1/session` after authentication and displays the actor identity and role resolved by the server. The authenticated actor is derived from the matching bearer credential; any caller-supplied `X-Dataspool-Actor` header is overwritten by the authentication middleware and cannot choose the audit identity. The legacy `DATASPOOL_ADMIN_TOKEN` remains supported as a single `admin` principal for compatibility, but it cannot distinguish individual operators. Prefer per-operator credentials in production and rotate/revoke them through deployment secret management.
 
 The registry uses the dedicated `GET /api/v1/federation/trust-rotations/operator-view` projection. It intentionally omits both CA bundle PEM fields and exposes only public fingerprints, lifecycle flags, revisions and expiry metadata. Each visible row loads bilateral diagnostics with bounded client concurrency. Selecting a rotation loads the authoritative bilateral view and up to 100 audit events, including actor, request ID, outcome and committed Raft index.
 
@@ -146,3 +149,37 @@ The existing POST /recover endpoint now requires the action observed in the late
 The request is rejected with HTTP 409 if the expected action is stale, automated recovery is not safe, or either cluster reports a safety violation. The coordinator independently re-reads bilateral diagnostics and checks the expected action before acting, so a stale operator view cannot authorize a different recovery path. The response contains both the before and after bilateral diagnostics. The operator identity is resolved from the bearer token by the server authentication middleware; `X-Dataspool-Actor` is overwritten and never trusted as an identity source. `GET /api/v1/session` returns the authenticated actor used by the UI. The request ID is included in replicated lifecycle audit events.
 
 Manual recovery cannot select an arbitrary transition. It cannot force rollback after activation, authorize activation while deployment readiness is missing, or retire a CA before the persisted overlap deadline. If diagnostics recommend await_operator or manual_intervention_required, the recovery endpoint refuses the request.
+
+
+## Phase 2.9.5 production controls
+
+### Audit retention, pagination and archive
+
+The Raft audit stream is append-only. Every handoff audit event records the authenticated actor, the `approver`/`admin` role, request ID, reason, revision and committed Raft index. Do not add a retention job that deletes `audit:*` or `control_request:*` records from a live state machine: those records provide idempotency evidence and recovery history. The backward-compatible `/audit` endpoint continues returning a JSON array. The new `/audit/page` and `/audit/archive` endpoints use an exclusive `before_log_index` cursor and return `{events,next_before_log_index,sha256}`. A page contains at most 200 records; `sha256` is the lowercase SHA-256 digest of the canonical JSON serialization of that page's events. The `/audit/archive` alias exposes the same immutable page format for an external archive collector. Fetch pages newest-to-oldest, persist each page plus its digest and source cluster ID in WORM/object-lock storage, and checkpoint the smallest included Raft index only after the archive object and manifest are durable. Re-fetch the boundary page after interruption and deduplicate by `(source_cluster_id, log_index)`; never assume log indices are globally unique across the two clusters. Retain online Raft audit records for as long as required by recovery/idempotency policy. This phase deliberately does not delete online audit or idempotency records, so external export establishes durable long-term retention but does not yet reduce RocksDB size. A future pruning protocol must be a Raft-committed operation gated by bilateral archive watermarks and must preserve request-id idempotency evidence; do not implement local/manual deletion. Alert on archive lag in the external collector and compare page digests during restore drills.
+
+Example page/export loop:
+
+    curl -fsS -H "Authorization: Bearer $DATASPOOL_ADMIN_TOKEN" \
+      "http://127.0.0.1:8080/api/v1/federation/trust-rotations/$ROTATION_ID/audit/archive?limit=200"
+
+Run the export independently against both clusters; the two Raft log-index spaces are not interchangeable. The UI uses `/audit/page`; the `/audit` array endpoint remains available for older clients. Continue with `&before_log_index=<next_before_log_index>` until it is null. The UI's Load older events control uses the same cursor and displays the digest for each page. A digest proves page integrity, not origin authenticity; preserve the authenticated endpoint identity, cluster ID, retrieval timestamp, and signed archive manifest in the external archive system.
+
+### Role separation and manual handoff
+
+`DlqApi::new_with_operator_roles` accepts `(actor, role, token)` credentials. Supported roles are `auditor` (GET only), `operator` (routine mutations but no safety approvals), `approver` (read access plus activation authorization, retirement, and manual handoff), and `admin` (all operations). Tokens remain server-side secrets; actor and role are resolved from the bearer credential, never from caller headers. Use distinct credentials and identities for operator and approver duties; the legacy `new_with_operators` constructor deliberately maps credentials to `admin` for backward compatibility and therefore does not enforce separation of duties. Manual handoff remains audit-only: it cannot modify phase, CA material, expiry, or bypass bilateral quorum. Approval is attributed to the authenticated approver and is revision-bound by the coordinator. For regulated environments, require an external change-management approval before issuing the approver credential; the service does not claim to implement an external ticketing system.
+
+### CA retirement invariant
+
+Every successful local CA retirement adds the retired CA SHA-256 fingerprint to `FederatedCluster.retired_trust_bundle_fingerprints` before clearing the previous PEM/fingerprint/expiry. The tombstone is durable Raft application metadata, is included in snapshots and backup exports, and is never removed by log compaction. Staging rejects any candidate whose fingerprint appears in this tombstone list. Do not restore only the active CA fields or manually edit the registry: restore the complete Raft snapshot and its application metadata. During a backup/restore drill, verify that the retired fingerprint is present on every replica and that a Stage request using the retired CA is rejected after snapshot installation. The tombstone is monotonic; restoring an older snapshot requires replaying committed Raft entries through the retirement index before the node may rejoin voting membership.
+
+### Fault drills
+
+The alert rules now separately detect local quorum loss, peer gRPC unreachability, reachable peer without peer quorum, and manual-intervention-required. Run the following in an isolated environment with independent Source/Target CA roots and disposable Raft data:
+
+1. Kill enough local Raft members to lose quorum. Confirm `local_quorum_available=0`, the local-quorum alert fires, and lifecycle/handoff writes return unavailable without changing expiry.
+2. Block the mTLS peer route while keeping the local cluster healthy. Confirm `peer_reachable=0`, the PeerUnreachable alert fires, and no stale peer snapshot is treated as quorum-confirmed.
+3. Keep peer gRPC reachable but isolate its Raft majority. Confirm `peer_reachable=1`, `peer_quorum_available=0`, and the PeerRaftQuorumLost alert fires.
+4. Hold the outage beyond the manual-intervention threshold. Confirm the manual-intervention metric/alert, reject operator-role handoff, accept only the separately authenticated approver role, and verify the committed actor/request ID/revision in Raft audit.
+5. Heal the partition, kill and replace leaders repeatedly on both clusters, replay the same recovery request ID and compare the two audit streams. The request must remain idempotent, lifecycle revision and absolute expiry must not drift, and neither cluster may retire CA material unilaterally.
+
+The nightly federation chaos workflow already runs the six-process, two-three-member SIGKILL/leader-change rotation scenario with deterministic replay seeds and 90-day artifacts. Use `workflow_dispatch` to increase seeds/rounds for a release drill. Prometheus rule validation is `promtool check rules deploy/prometheus/federation-trust-rotation-alerts.yml`; load the rules only after this check succeeds.

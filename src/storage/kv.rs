@@ -85,6 +85,23 @@ pub trait KvStore: Send + Sync {
             .collect())
     }
 
+    /// Read a newest-first page strictly before an exclusive lexicographic key.
+    async fn prefix_scan_cf_before(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        before_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let mut entries = self.prefix_scan_cf(cf, prefix).await?;
+        if let Some(cursor) = before_key {
+            entries.retain(|(key, _)| key.as_ref() < cursor);
+        }
+        entries.reverse();
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
     /// Count keys in a prefix range. The default implementation is a compatibility fallback.
     async fn count_prefix_cf(&self, cf: ColumnFamily, prefix: &[u8]) -> Result<usize> {
         Ok(self.prefix_scan_cf(cf, prefix).await?.len())

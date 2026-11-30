@@ -339,6 +339,58 @@ impl KvStore for RocksDbStore {
         .map_err(|e| StorageError::DatabaseError(format!("Task join error: {e}")))?
     }
 
+    async fn prefix_scan_cf_before(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        before_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let db = self.db.clone();
+        let cf_name = cf.to_string();
+        let prefix = prefix.to_vec();
+        let cursor = before_key.map(ToOwned::to_owned);
+        let start = cursor.clone().unwrap_or_else(|| {
+            let mut upper = prefix.clone();
+            if let Some(last) = upper.last_mut() {
+                *last = last.saturating_add(1);
+            }
+            upper
+        });
+        task::spawn_blocking(move || {
+            let cf_handle = db.cf_handle(&cf_name).ok_or_else(|| {
+                StorageError::DatabaseError(format!("Column family not found: {cf_name}"))
+            })?;
+            let mut result = Vec::with_capacity(limit);
+            let iter = db.iterator_cf(
+                cf_handle,
+                rocksdb::IteratorMode::From(&start, rocksdb::Direction::Reverse),
+            );
+            for item in iter {
+                let (key, value) = item.map_err(|e| StorageError::ReadFailed(e.to_string()))?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                if cursor
+                    .as_ref()
+                    .is_some_and(|cursor| key.as_ref() >= cursor.as_slice())
+                {
+                    continue;
+                }
+                result.push((Bytes::from(key.to_vec()), Bytes::from(value.to_vec())));
+                if result.len() >= limit {
+                    break;
+                }
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(|e| StorageError::DatabaseError(format!("Task join error: {e}")))?
+    }
+
     async fn count_prefix_cf(&self, cf: ColumnFamily, prefix: &[u8]) -> Result<usize> {
         let db = self.db.clone();
         let cf_name = cf.to_string();

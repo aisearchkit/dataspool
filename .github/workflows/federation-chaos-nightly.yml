@@ -72,6 +72,18 @@ jobs:
             echo "::endgroup::"
           done
           exit "$overall_status"
+      - name: Run six-process bilateral CA leader-kill and idempotent replay drill
+        env:
+          FEDERATION_CHAOS_ARTIFACT_DIR: artifacts/federation-chaos
+        run: |
+          set +e
+          cargo test --test federation_rotation_process --all-features \
+            federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_raft_leaders \
+            -- --exact --nocapture > "$FEDERATION_CHAOS_ARTIFACT_DIR/ca-leader-replay-drill.log" 2>&1
+          result=$?
+          set -e
+          cat "$FEDERATION_CHAOS_ARTIFACT_DIR/ca-leader-replay-drill.log"
+          exit "$result"
       - name: Upload replay seeds, event logs, and Raft state snapshots
         if: always()
         uses: actions/upload-artifact@v7

@@ -1,0 +1,91 @@
+rule_files:
+  - federation-trust-rotation-alerts.yml
+evaluation_interval: 30s
+
+tests:
+  - name: local raft quorum loss pages
+    interval: 30s
+    input_series:
+      - series: 'dataspool_federation_trust_rotation_local_quorum_available{rotation_id="rotation-local-quorum"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DataspoolFederationLocalRaftQuorumLost
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: dataspool
+              component: federation-trust-rotation
+              rotation_id: rotation-local-quorum
+            exp_annotations:
+              summary: Local Raft quorum is unavailable for trust rotation
+              description: >-
+                The local cluster cannot complete a quorum-confirmed read. Lifecycle writes and
+                manual handoff must remain blocked until a voting majority is restored.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#fault-drills
+
+  - name: peer transport outage pages
+    interval: 30s
+    input_series:
+      - series: 'dataspool_federation_trust_rotation_peer_reachable{rotation_id="rotation-peer-down"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DataspoolFederationPeerUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: dataspool
+              component: federation-trust-rotation
+              rotation_id: rotation-peer-down
+            exp_annotations:
+              summary: Federated trust-rotation peer is unreachable
+              description: >-
+                Authenticated peer gRPC diagnostics are unavailable. Do not infer peer state or
+                attempt unilateral CA retirement; restore the mTLS path and inspect both Raft groups.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#fault-drills
+
+  - name: peer quorum loss is distinct from peer transport outage
+    interval: 30s
+    input_series:
+      - series: 'dataspool_federation_trust_rotation_peer_reachable{rotation_id="rotation-peer-quorum"}'
+        values: '1 1 1 1'
+      - series: 'dataspool_federation_trust_rotation_peer_quorum_available{rotation_id="rotation-peer-quorum"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DataspoolFederationPeerRaftQuorumLost
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: dataspool
+              component: federation-trust-rotation
+              rotation_id: rotation-peer-quorum
+            exp_annotations:
+              summary: Peer gRPC is reachable but peer Raft quorum is unavailable
+              description: >-
+                The peer endpoint responds but cannot prove a linearizable quorum read. Its reported
+                lifecycle state is not authoritative; wait for peer quorum before reconciliation.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#fault-drills
+
+  - name: manual intervention escalates to critical
+    interval: 30s
+    input_series:
+      - series: 'dataspool_federation_trust_rotation_manual_intervention_required{rotation_id="rotation-manual"}'
+        values: '1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DataspoolFederationManualInterventionRequired
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: dataspool
+              component: federation-trust-rotation
+              rotation_id: rotation-manual
+            exp_annotations:
+              summary: Federated trust rotation requires manual operator intervention
+              description: >-
+                Automated recovery is blocked by a safety conflict or prolonged outage. Stop replaying
+                recovery requests, restore both quorums, compare bilateral audit histories, and use
+                an independently authenticated approver for the handoff.
+              runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#manual-handoff

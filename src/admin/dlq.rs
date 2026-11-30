@@ -13,6 +13,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use subtle::ConstantTimeEq;
 
 use crate::{
@@ -39,6 +40,7 @@ const MAX_REPLAY_IDS: usize = 100;
 struct OperatorCredential {
     token: Arc<[u8]>,
     actor: Arc<str>,
+    role: Arc<str>,
 }
 
 #[derive(Clone)]
@@ -62,11 +64,26 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
         Self::new_with_operators(tasks, vec![("admin".into(), admin_token.into())])
     }
 
-    /// Construct the API with individually attributable operator credentials.
-    /// Each actor is derived from the token that authenticated the request.
+    /// Backward-compatible constructor: every credential receives the `admin` role.
+    /// Use `new_with_operator_roles` for least-privilege production credentials.
     pub fn new_with_operators(
         tasks: Arc<TaskStore<S>>,
         credentials: Vec<(String, String)>,
+    ) -> crate::Result<Self> {
+        Self::new_with_operator_roles(
+            tasks,
+            credentials
+                .into_iter()
+                .map(|(actor, token)| (actor, "admin".to_string(), token))
+                .collect(),
+        )
+    }
+
+    /// Configure least-privilege credentials as (actor, role, token).
+    /// Roles: auditor (read-only), operator (routine changes), approver (safety approvals), admin (all).
+    pub fn new_with_operator_roles(
+        tasks: Arc<TaskStore<S>>,
+        credentials: Vec<(String, String, String)>,
     ) -> crate::Result<Self> {
         if credentials.is_empty() || credentials.len() > 128 {
             return Err(crate::DatspoolError::Configuration(
@@ -76,7 +93,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
         let mut actors = std::collections::HashSet::new();
         let mut tokens = std::collections::HashSet::new();
         let mut operator_credentials = Vec::with_capacity(credentials.len());
-        for (actor, token) in credentials {
+        for (actor, role, token) in credentials {
             let valid_actor = !actor.is_empty()
                 && actor.len() <= 128
                 && actor
@@ -85,6 +102,11 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             if !valid_actor || !actors.insert(actor.clone()) {
                 return Err(crate::DatspoolError::Configuration(
                     "DLQ operator identities must be unique, 1-128 ASCII letters, digits, '.', '_', '@' or '-'".into(),
+                ));
+            }
+            if !matches!(role.as_str(), "admin" | "operator" | "approver" | "auditor") {
+                return Err(crate::DatspoolError::Configuration(
+                    "DLQ operator role must be admin, operator, approver, or auditor".into(),
                 ));
             }
             if !(32..=4096).contains(&token.len())
@@ -98,6 +120,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             operator_credentials.push(OperatorCredential {
                 token: Arc::from(token.into_bytes()),
                 actor: Arc::from(actor),
+                role: Arc::from(role),
             });
         }
         Ok(Self {
@@ -139,7 +162,8 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 delete(delete_entry),
             )
             .route("/metrics", get(metrics))
-            .route("/api/v1/audit", get(list_audit_events))
+            .route("/api/v1/audit", get(list_audit_events_legacy))
+            .route("/api/v1/audit/page", get(list_audit_events_page))
             .route("/api/v1/session", get(current_session))
             .route("/api/v1/alerts/sla", get(list_sla_alerts))
             .route(
@@ -200,6 +224,14 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             )
             .route(
                 "/api/v1/federation/trust-rotations/{rotation_id}/audit",
+                get(list_trust_rotation_audit_legacy),
+            )
+            .route(
+                "/api/v1/federation/trust-rotations/{rotation_id}/audit/page",
+                get(list_trust_rotation_audit),
+            )
+            .route(
+                "/api/v1/federation/trust-rotations/{rotation_id}/audit/archive",
                 get(list_trust_rotation_audit),
             )
             .route(
@@ -237,20 +269,59 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
 #[derive(Debug, Deserialize)]
 struct AuditQuery {
     limit: Option<usize>,
+    before_log_index: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
 struct AuthenticatedSession {
     actor: String,
+    role: String,
+}
+#[derive(Debug, Serialize)]
+struct AuditPage {
+    events: Vec<crate::task::AuditEvent>,
+    next_before_log_index: Option<u64>,
+    sha256: String,
+}
+
+fn audit_page(events: Vec<crate::task::AuditEvent>, limit: usize) -> AuditPage {
+    let next_before_log_index = if events.len() == limit {
+        events.last().map(|event| event.log_index)
+    } else {
+        None
+    };
+    let encoded = serde_json::to_vec(&events).expect("AuditEvent JSON serialization is infallible");
+    let digest = sha2::Sha256::digest(encoded);
+    AuditPage {
+        events,
+        next_before_log_index,
+        sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+    }
 }
 
 async fn current_session(headers: axum::http::HeaderMap) -> Json<AuthenticatedSession> {
     Json(AuthenticatedSession {
         actor: request_actor(&headers),
+        role: request_role(&headers),
     })
 }
 
-async fn list_audit_events<S: KvStore + Clone>(
+async fn list_audit_events_page<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    match state
+        .tasks
+        .list_audit_events_before(query.before_log_index, limit)
+        .await
+    {
+        Ok(events) => Json(audit_page(events, limit)).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+async fn list_audit_events_legacy<S: KvStore + Clone>(
     State(state): State<ApiState<S>>,
     Query(query): Query<AuditQuery>,
 ) -> Response {
@@ -779,7 +850,13 @@ async fn record_trust_rotation_manual_handoff<S: KvStore + Clone>(
             .into_response();
     }
     match coordinator
-        .record_manual_handoff(&rotation_id, &request.request_id, &actor, &request.reason)
+        .record_manual_handoff(
+            &rotation_id,
+            &request.request_id,
+            &actor,
+            &request_role(&headers),
+            &request.reason,
+        )
         .await
     {
         Ok(diagnostics) => Json(TrustRotationManualHandoffResponse {
@@ -800,7 +877,7 @@ async fn record_trust_rotation_manual_handoff<S: KvStore + Clone>(
     }
 }
 
-async fn list_trust_rotation_audit<S: KvStore + Clone>(
+async fn list_trust_rotation_audit_legacy<S: KvStore + Clone>(
     State(state): State<ApiState<S>>,
     Path(rotation_id): Path<String>,
     Query(query): Query<AuditQuery>,
@@ -816,6 +893,23 @@ async fn list_trust_rotation_audit<S: KvStore + Clone>(
     }
 }
 
+async fn list_trust_rotation_audit<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(rotation_id): Path<String>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let resource_id = format!("federated_trust_rotation:{rotation_id}");
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    match state
+        .tasks
+        .list_audit_events_for_resource_before(&resource_id, query.before_log_index, limit)
+        .await
+    {
+        Ok(events) => Json(audit_page(events, limit)).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
 async fn recover_trust_rotation<S: KvStore + Clone>(
     State(state): State<ApiState<S>>,
     Path(rotation_id): Path<String>,
@@ -826,6 +920,32 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let actor = request_actor(&headers);
+    let role = request_role(&headers);
+    if !role_can_recover(&role, &request.expected_action) {
+        let audit_persisted = audit_rotation_operation_failure(
+            &coordinator,
+            &rotation_id,
+            &request.request_id,
+            &actor,
+            "recover",
+            "rejected",
+            &format!(
+                "role={role} is not authorized for {:?}",
+                request.expected_action
+            ),
+        )
+        .await;
+        if !audit_persisted {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ApiError::new(
+                    "role authorization failed and its rejection audit could not be committed",
+                )),
+            )
+                .into_response();
+        }
+        return (StatusCode::FORBIDDEN, Json(ApiError::new("this recovery action requires the approver role or is outside the approver role's scope"))).into_response();
+    }
     let resource_id = format!("federated_trust_rotation:{rotation_id}");
     let prior_events = match state
         .tasks
@@ -1066,6 +1186,24 @@ async fn audit_rotation_operation_failure(
     }
 }
 
+fn role_can_recover(role: &str, action: &FederatedTrustRotationRecoveryAction) -> bool {
+    if role == "admin" {
+        return true;
+    }
+    match action {
+        FederatedTrustRotationRecoveryAction::RetireBoth => role == "approver",
+        _ => role == "operator",
+    }
+}
+
+fn request_role(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("x-dataspool-role")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 fn request_actor(headers: &axum::http::HeaderMap) -> String {
     headers
         .get("x-dataspool-actor")
@@ -1101,6 +1239,7 @@ async fn register_federated_cluster<S: KvStore + Clone>(
         previous_trust_bundle_pem: None,
         previous_trust_bundle_fingerprint: None,
         previous_trust_bundle_expires_at_ms: None,
+        retired_trust_bundle_fingerprints: Vec::new(),
         version: request.version,
         capabilities: request.capabilities,
         status: FederatedClusterStatus::Healthy,
@@ -1898,16 +2037,16 @@ async fn authorize<S: KvStore + Clone>(
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("")
         .as_bytes();
-    let mut authenticated_actor = None;
+    let mut authenticated_principal = None;
     // Compare against every configured credential; never accept the caller's actor header.
     for credential in state.operator_credentials.iter() {
         let expected = credential.token.as_ref();
         let matches = supplied.len() == expected.len() && bool::from(supplied.ct_eq(expected));
         if matches {
-            authenticated_actor = Some(credential.actor.clone());
+            authenticated_principal = Some((credential.actor.clone(), credential.role.clone()));
         }
     }
-    let Some(actor) = authenticated_actor else {
+    let Some((actor, role)) = authenticated_principal else {
         let mut response = (
             StatusCode::UNAUTHORIZED,
             Json(ApiError::new("unauthorized")),
@@ -1919,6 +2058,30 @@ async fn authorize<S: KvStore + Clone>(
         );
         return response;
     };
+    let method = request.method().clone();
+    let path = request.uri().path();
+    let is_manual_handoff = path.ends_with("/manual-handoff");
+    let is_safety_approval = path.ends_with("/authorize-activation") || path.ends_with("/retire");
+    let permitted = role.as_ref() == "admin"
+        || (method == axum::http::Method::GET
+            && matches!(role.as_ref(), "auditor" | "operator" | "approver"))
+        || (is_manual_handoff || is_safety_approval || path.ends_with("/recover"))
+            && role.as_ref() == "approver"
+        || !is_manual_handoff
+            && !is_safety_approval
+            && !path.ends_with("/recover")
+            && method != axum::http::Method::GET
+            && role.as_ref() == "operator"
+        || path.ends_with("/recover") && role.as_ref() == "operator";
+    if !permitted {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiError::new(
+                "operator role is not authorized for this action",
+            )),
+        )
+            .into_response();
+    }
     let actor_header = match axum::http::HeaderValue::from_str(&actor) {
         Ok(value) => value,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1926,6 +2089,13 @@ async fn authorize<S: KvStore + Clone>(
     request
         .headers_mut()
         .insert("x-dataspool-actor", actor_header);
+    let role_header = match axum::http::HeaderValue::from_str(&role) {
+        Ok(value) => value,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    request
+        .headers_mut()
+        .insert("x-dataspool-role", role_header);
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -2403,6 +2573,93 @@ mod tests {
         let operator_session_json: serde_json::Value =
             serde_json::from_slice(&operator_session_body).unwrap();
         assert_eq!(operator_session_json["actor"], "oncall-platform");
+        assert_eq!(
+            operator_session_json["role"], "admin",
+            "legacy constructor retains backward-compatible admin role"
+        );
+
+        let role_app = DlqApi::new_with_operator_roles(
+            tasks.clone(),
+            vec![
+                (
+                    "auditor".into(),
+                    "auditor".into(),
+                    "auditor-role-token-with-at-least-32-bytes".into(),
+                ),
+                (
+                    "operator".into(),
+                    "operator".into(),
+                    "operator-role-token-with-at-least-32-bytes".into(),
+                ),
+                (
+                    "approver".into(),
+                    "approver".into(),
+                    "approver-role-token-with-at-least-32-bytes".into(),
+                ),
+            ],
+        )
+        .unwrap()
+        .router();
+        let operator_cannot_handoff = role_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/federation/trust-rotations/rotation-1/manual-handoff")
+                    .header(
+                        "authorization",
+                        "Bearer operator-role-token-with-at-least-32-bytes",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"request_id":"role-handoff-1","reason":"peer quorum unavailable"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(operator_cannot_handoff.status(), StatusCode::FORBIDDEN);
+        let auditor_cannot_mutate = role_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/federation/trust-rotations/rotation-1/recover")
+                    .header(
+                        "authorization",
+                        "Bearer auditor-role-token-with-at-least-32-bytes",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"request_id":"audit-recover-1","expected_action":"forward_recovery"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auditor_cannot_mutate.status(), StatusCode::FORBIDDEN);
+        let approver_can_reach_handoff_handler = role_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/federation/trust-rotations/rotation-1/manual-handoff")
+                    .header(
+                        "authorization",
+                        "Bearer approver-role-token-with-at-least-32-bytes",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"request_id":"role-handoff-2","reason":"peer quorum unavailable"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            approver_can_reach_handoff_handler.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "approver passed authorization; coordinator is intentionally absent in this fixture"
+        );
 
         let operator_view_path =
             "/api/v1/federation/trust-rotations/operator-view?limit=20&offset=0";
@@ -2540,7 +2797,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/federation/trust-rotations/rotation-1/audit?limit=10")
+                    .uri("/api/v1/federation/trust-rotations/rotation-1/audit/page?limit=10")
                     .header(
                         "authorization",
                         "Bearer a-secure-test-token-with-at-least-32-bytes",
@@ -2551,6 +2808,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rotation_audit.status(), StatusCode::OK);
+        let rotation_audit_body = axum::body::to_bytes(rotation_audit.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rotation_audit_page: serde_json::Value =
+            serde_json::from_slice(&rotation_audit_body).unwrap();
+        assert!(rotation_audit_page["events"].is_array());
+        assert!(
+            rotation_audit_page["sha256"]
+                .as_str()
+                .is_some_and(|digest| digest.len() == 64)
+        );
+        assert!(rotation_audit_page["next_before_log_index"].is_null());
+        let legacy_rotation_audit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/federation/trust-rotations/rotation-1/audit?limit=10")
+                    .header(
+                        "authorization",
+                        "Bearer a-secure-test-token-with-at-least-32-bytes",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_rotation_audit.status(), StatusCode::OK);
+        let legacy_audit_body = axum::body::to_bytes(legacy_rotation_audit.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&legacy_audit_body)
+                .unwrap()
+                .is_array(),
+            "the pre-existing audit route remains a JSON array for compatibility"
+        );
 
         let recovery_unauthorized = app
             .clone()
@@ -2651,6 +2944,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(audit.status(), StatusCode::OK);
+        let audit_body = axum::body::to_bytes(audit.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&audit_body)
+                .unwrap()
+                .is_array()
+        );
+    }
+
+    #[test]
+    fn recovery_roles_separate_retirement_approval_from_routine_recovery() {
+        assert!(role_can_recover(
+            "operator",
+            &FederatedTrustRotationRecoveryAction::ForwardRecovery
+        ));
+        assert!(!role_can_recover(
+            "operator",
+            &FederatedTrustRotationRecoveryAction::RetireBoth
+        ));
+        assert!(role_can_recover(
+            "approver",
+            &FederatedTrustRotationRecoveryAction::RetireBoth
+        ));
+        assert!(!role_can_recover(
+            "approver",
+            &FederatedTrustRotationRecoveryAction::ForwardRecovery
+        ));
+        assert!(role_can_recover(
+            "admin",
+            &FederatedTrustRotationRecoveryAction::RetireBoth
+        ));
+        assert!(!role_can_recover(
+            "auditor",
+            &FederatedTrustRotationRecoveryAction::ForwardRecovery
+        ));
     }
 
     #[test]

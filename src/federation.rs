@@ -52,6 +52,10 @@ pub struct FederatedCluster {
     pub previous_trust_bundle_fingerprint: Option<String>,
     #[serde(default)]
     pub previous_trust_bundle_expires_at_ms: Option<i64>,
+    /// Permanent denylist of CA fingerprints retired by a committed Raft transition.
+    /// It survives snapshots and prevents a restored/stale peer from reintroducing old trust.
+    #[serde(default)]
+    pub retired_trust_bundle_fingerprints: Vec<String>,
     pub version: String,
     pub capabilities: BTreeSet<String>,
     pub status: FederatedClusterStatus,
@@ -1194,6 +1198,7 @@ mod tests {
             previous_trust_bundle_pem: None,
             previous_trust_bundle_fingerprint: None,
             previous_trust_bundle_expires_at_ms: None,
+            retired_trust_bundle_fingerprints: Vec::new(),
             version: "0.1.0".into(),
             capabilities: BTreeSet::new(),
             status: FederatedClusterStatus::Healthy,
@@ -1282,6 +1287,7 @@ mod tests {
             previous_trust_bundle_pem: None,
             previous_trust_bundle_fingerprint: None,
             previous_trust_bundle_expires_at_ms: None,
+            retired_trust_bundle_fingerprints: Vec::new(),
             version: "0.1.0".into(),
             capabilities: BTreeSet::new(),
             status: FederatedClusterStatus::Healthy,

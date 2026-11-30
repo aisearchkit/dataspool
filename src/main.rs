@@ -26,6 +26,27 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum OperatorCredentialConfig {
+    LegacyToken(String),
+    RoleToken { role: String, token: String },
+}
+
+fn parse_operator_credentials(raw: &str) -> Result<Vec<(String, String, String)>> {
+    let configured: BTreeMap<String, OperatorCredentialConfig> = serde_json::from_str(raw)
+        .map_err(|error| DatspoolError::Configuration(format!(
+            "DATASPOOL_ADMIN_OPERATORS must map operator IDs to token strings or {{role,token}} objects: {error}"
+        )))?;
+    Ok(configured
+        .into_iter()
+        .map(|(actor, credential)| match credential {
+            OperatorCredentialConfig::LegacyToken(token) => (actor, "admin".to_string(), token),
+            OperatorCredentialConfig::RoleToken { role, token } => (actor, role, token),
+        })
+        .collect())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -65,11 +86,8 @@ async fn main() -> Result<()> {
     let store = dataspool::RocksDbStore::open(&db_path)?;
     let tasks = Arc::new(TaskStore::new(store.clone()));
     let mut api = if let Ok(operators_json) = std::env::var("DATASPOOL_ADMIN_OPERATORS") {
-        let operators: BTreeMap<String, String> = serde_json::from_str(&operators_json)
-            .map_err(|error| DatspoolError::Configuration(format!(
-                "DATASPOOL_ADMIN_OPERATORS must be a JSON object mapping operator IDs to bearer tokens: {error}"
-            )))?;
-        dataspool::DlqApi::new_with_operators(tasks.clone(), operators.into_iter().collect())?
+        let operators = parse_operator_credentials(&operators_json)?;
+        dataspool::DlqApi::new_with_operator_roles(tasks.clone(), operators)?
     } else {
         let admin_token = std::env::var("DATASPOOL_ADMIN_TOKEN").map_err(|_| {
             DatspoolError::Configuration(
@@ -417,4 +435,37 @@ async fn wait_for_shutdown(shutdown: CancellationToken) {
     }
     shutdown.cancel();
     info!("Shutdown signal received");
+}
+
+#[cfg(test)]
+mod operator_credential_tests {
+    use super::*;
+
+    #[test]
+    fn operator_environment_supports_legacy_admin_and_role_scoped_tokens() {
+        let parsed = parse_operator_credentials(
+            r#"{"legacy-admin":"legacy-token-with-more-than-32-characters-000","read-only":{"role":"auditor","token":"auditor-token-with-more-than-32-characters-000"},"change-operator":{"role":"operator","token":"operator-token-with-more-than-32-characters-000"},"security-approver":{"role":"approver","token":"approver-token-with-more-than-32-characters-000"}}"#,
+        ).unwrap();
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed.contains(&(
+            "legacy-admin".into(),
+            "admin".into(),
+            "legacy-token-with-more-than-32-characters-000".into()
+        )));
+        assert!(parsed.contains(&(
+            "read-only".into(),
+            "auditor".into(),
+            "auditor-token-with-more-than-32-characters-000".into()
+        )));
+        assert!(parsed.contains(&(
+            "change-operator".into(),
+            "operator".into(),
+            "operator-token-with-more-than-32-characters-000".into()
+        )));
+        assert!(parsed.contains(&(
+            "security-approver".into(),
+            "approver".into(),
+            "approver-token-with-more-than-32-characters-000".into()
+        )));
+    }
 }

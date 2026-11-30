@@ -159,3 +159,62 @@ groups:
             not been committed. Review diagnostics and deployment evidence; explicitly authorize
             or perform the safe pre-activation rollback. Do not treat this wait as an automatic stall.
           runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#confirm-a-manual-recovery
+
+      - alert: DataspoolFederationLocalRaftQuorumLost
+        expr: dataspool_federation_trust_rotation_local_quorum_available == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: dataspool
+          component: federation-trust-rotation
+        annotations:
+          summary: Local Raft quorum is unavailable for trust rotation
+          description: >-
+            The local cluster cannot complete a quorum-confirmed read. Lifecycle writes and
+            manual handoff must remain blocked until a voting majority is restored.
+          runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#fault-drills
+
+      - alert: DataspoolFederationPeerUnreachable
+        expr: dataspool_federation_trust_rotation_peer_reachable == 0
+        for: 1m
+        labels:
+          severity: warning
+          service: dataspool
+          component: federation-trust-rotation
+        annotations:
+          summary: Federated trust-rotation peer is unreachable
+          description: >-
+            Authenticated peer gRPC diagnostics are unavailable. Do not infer peer state or
+            attempt unilateral CA retirement; restore the mTLS path and inspect both Raft groups.
+          runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#fault-drills
+
+      - alert: DataspoolFederationPeerRaftQuorumLost
+        expr: dataspool_federation_trust_rotation_peer_quorum_available == 0
+          and on (rotation_id)
+          dataspool_federation_trust_rotation_peer_reachable == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: dataspool
+          component: federation-trust-rotation
+        annotations:
+          summary: Peer gRPC is reachable but peer Raft quorum is unavailable
+          description: >-
+            The peer endpoint responds but cannot prove a linearizable quorum read. Its reported
+            lifecycle state is not authoritative; wait for peer quorum before reconciliation.
+          runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#fault-drills
+
+      - alert: DataspoolFederationManualInterventionRequired
+        expr: dataspool_federation_trust_rotation_manual_intervention_required == 1
+        for: 30s
+        labels:
+          severity: critical
+          service: dataspool
+          component: federation-trust-rotation
+        annotations:
+          summary: Federated trust rotation requires manual operator intervention
+          description: >-
+            Automated recovery is blocked by a safety conflict or prolonged outage. Stop replaying
+            recovery requests, restore both quorums, compare bilateral audit histories, and use
+            an independently authenticated approver for the handoff.
+          runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#manual-handoff

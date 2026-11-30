@@ -2980,11 +2980,17 @@ impl FederatedTrustRotationCoordinator {
         rotation_id: &str,
         request_id: &str,
         actor: &str,
+        actor_role: &str,
         reason: &str,
     ) -> crate::Result<FederatedTrustRotationDiagnostics> {
         if request_id.trim().is_empty() || request_id.len() > 64 {
             return Err(crate::DatspoolError::Configuration(
                 "request_id must contain 1-64 bytes".into(),
+            ));
+        }
+        if !matches!(actor_role, "approver" | "admin") {
+            return Err(crate::DatspoolError::Configuration(
+                "manual handoff requires an authenticated approver or admin role".into(),
             ));
         }
         if reason.trim().is_empty() || reason.len() > 470 {
@@ -3012,7 +3018,7 @@ impl FederatedTrustRotationCoordinator {
             "manual_handoff",
             "accepted",
             &format!(
-                "revision={}; reason={}",
+                "role={actor_role}; revision={}; reason={}",
                 diagnostics.local.revision,
                 reason.trim()
             ),
