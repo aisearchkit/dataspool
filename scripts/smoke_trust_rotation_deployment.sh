@@ -144,7 +144,7 @@ for _ in $(seq 1 100); do
 done
 curl --silent --fail "http://127.0.0.1:$chrome_port/json/version" >/dev/null || { cat "$tmp/browser.log" >&2; echo "Timed out waiting for Chrome DevTools" >&2; exit 1; }
 printf '%s\n' "$chrome_port" >"$tmp/chrome/DevToolsActivePort"
-node scripts/smoke_trust_rotation_browser.mjs "$base" "$operator_token" smoke-operator "$tmp/chrome/DevToolsActivePort"
+node scripts/smoke_trust_rotation_browser.mjs "$base" "$operator_token" smoke-operator "$tmp/chrome/DevToolsActivePort" operator
 
 printf 'PASS: real Dataspool process started with single-node Raft and mTLS gRPC\n'
 printf 'PASS: anonymous API rejected; two distinct bearer credentials resolve to their configured operator identities\n'

@@ -1,6 +1,6 @@
-const [base, token, expectedActor, activePortFile] = process.argv.slice(2);
+const [base, token, expectedActor, activePortFile, expectedRole = 'admin'] = process.argv.slice(2);
 if (!base || !token || !expectedActor || !activePortFile) {
-  throw new Error('usage: node smoke_trust_rotation_browser.mjs BASE TOKEN ACTOR DEVTOOLS_ACTIVE_PORT_FILE');
+  throw new Error('usage: node smoke_trust_rotation_browser.mjs BASE TOKEN ACTOR DEVTOOLS_ACTIVE_PORT_FILE [ROLE]');
 }
 const fs = await import('node:fs/promises');
 const { readFile } = fs;
@@ -56,10 +56,11 @@ try {
   await evaluate(`document.querySelector('#token').value = ${JSON.stringify(token)}; document.querySelector('#connect').click(); true`);
   let connected = false;
   let lastState = '';
+  const expectedConnection = `Connected · ${expectedActor} (${expectedRole})`;
   for (let i = 0; i < 120; i++) {
     lastState = await evaluate("JSON.stringify({connection:document.querySelector('#connection-label')?.textContent, page:document.querySelector('#page-info')?.textContent, message:document.querySelector('#message')?.textContent})");
     const state = JSON.parse(lastState);
-    if (state.connection?.includes(`Connected · ${expectedActor}`) && state.page?.includes('0 records')) {
+    if (state.connection?.includes(expectedConnection) && state.page?.includes('0 records')) {
       connected = true;
       break;
     }
@@ -69,7 +70,7 @@ try {
   if (!connected) throw new Error(`operator UI did not reach authenticated empty-list state: ${lastState}`);
   const rendered = await evaluate("JSON.stringify({actor:document.querySelector('#connection-label').textContent, active:document.querySelector('#stat-active').textContent, empty:document.querySelector('#rotation-rows').textContent.trim()})");
   const state = JSON.parse(rendered);
-  if (state.actor !== `Connected · ${expectedActor}` || state.active !== '0' || !state.empty.includes('No rotations')) {
+  if (state.actor !== expectedConnection || state.active !== '0' || !state.empty.includes('No rotations')) {
     throw new Error(`unexpected authenticated UI state: ${rendered}`);
   }
   console.log(`PASS: Chrome authenticated as ${expectedActor}, loaded operator registry, and rendered the empty state`);
