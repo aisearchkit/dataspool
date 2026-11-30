@@ -138,7 +138,7 @@ groups:
           runbook_url: https://github.com/aisearchkit/dataspool/blob/main/docs/operations/federated-trust-rotation.md#audit-archive-compliance-and-automated-verification
 
       - alert: DataspoolIndependentArchiveAttestationInvalid
-        expr: dataspool_audit_attestation_required == 1 and dataspool_audit_archive_independent_attestation_valid == 0
+        expr: dataspool_audit_attestation_required == 1 and on() dataspool_audit_archive_independent_attestation_valid == 0
         for: 2m
         labels:
           severity: critical
