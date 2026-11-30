@@ -1786,7 +1786,7 @@ async fn run_six_member_child() {
                 cert_dir.join("client.key.pem"),
             );
             let mut last_peer_state = String::from("no bilateral diagnostics received");
-            let diagnostics = tokio::time::timeout(Duration::from_secs(30), async {
+            let _diagnostics = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     match coordinator.inspect_bilateral("coordinator-process-rotation").await {
                         Ok(diagnostics)
@@ -1820,15 +1820,52 @@ async fn run_six_member_child() {
             })
             .await
             .expect("operator test harness must release the Source recovery gate");
-            let rotation = coordinator
-                .recover_rotation(
-                    "coordinator-process-rotation",
-                    &diagnostics.recommended_action,
-                    "coordinator-process-retirement-recovery",
-                    "retirement-recovery-e2e",
-                )
-                .await
-                .unwrap();
+            let mut last_recovery_state =
+                String::from("recovery request has not been replayed yet");
+            let rotation = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let current = match coordinator
+                        .inspect_bilateral("coordinator-process-rotation")
+                        .await
+                    {
+                        Ok(current) => current,
+                        Err(error) => {
+                            last_recovery_state = error.to_string();
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    if current.recommended_action
+                        != dataspool::FederatedTrustRotationRecoveryAction::RetireBoth
+                    {
+                        last_recovery_state = format!("{:?}", current.recommended_action);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    match coordinator
+                        .recover_rotation(
+                            "coordinator-process-rotation",
+                            &current.recommended_action,
+                            "coordinator-process-retirement-recovery",
+                            "retirement-recovery-e2e",
+                        )
+                        .await
+                    {
+                        Ok(rotation) => break rotation,
+                        Err(error) if error.to_string().contains("recovery precondition changed") => {
+                            // A peer leader can change between the quorum probe and the
+                            // Raft commit. Replay the same request ID after both quorums recover.
+                            last_recovery_state = error.to_string();
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(error) => panic!("bilateral retirement recovery failed: {error}"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!(
+                "idempotent recovery replay did not converge after leader changes: {last_recovery_state}"
+            ));
             assert_eq!(rotation.phase, FederatedTrustRotationPhase::Completed);
             assert!(rotation.local_retired && rotation.peer_retired);
             let committed_expiry = rotation.local_activation_expires_at_ms;
