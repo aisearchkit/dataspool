@@ -610,13 +610,67 @@ impl<S: KvStore> TaskStore<S> {
     }
 
     pub async fn list_audit_retention_policies(&self) -> Result<Vec<AuditRetentionPolicy>> {
-        let mut policies = self
+        let entries = self
             .store
             .prefix_scan_cf(cf::META, b"audit_archive:policy:")
+            .await?;
+        let mut proofs: std::collections::BTreeMap<String, String> = self
+            .store
+            .get_cf(cf::META, b"system:audit_archive_restore_proofs")
             .await?
-            .into_iter()
-            .map(|(_, value)| serde_json::from_slice(&value))
-            .collect::<std::result::Result<Vec<AuditRetentionPolicy>, _>>()?;
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let mut policy_keys = std::collections::BTreeSet::new();
+        let mut policies = Vec::with_capacity(entries.len());
+        let mut changed = false;
+        for (key, value) in entries {
+            let policy: AuditRetentionPolicy = serde_json::from_slice(&value)?;
+            let key = String::from_utf8_lossy(&key).into_owned();
+            let expected_key = format!(
+                "audit_archive:policy:{}:{}",
+                policy.local_cluster_id, policy.peer_cluster_id
+            );
+            if key != expected_key {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "audit retention policy key does not match its committed peer pair".into(),
+                ));
+            }
+            let digest = sha2::Sha256::digest(&value);
+            let digest = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if let Some(previous) = proofs.get(&key) {
+                if previous != &digest {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "committed audit retention policy proof mismatch for {key}; refusing lifecycle operations"
+                    )));
+                }
+            } else {
+                proofs.insert(key.clone(), digest);
+                changed = true;
+            }
+            policy_keys.insert(key);
+            policies.push(policy);
+        }
+        if proofs
+            .keys()
+            .any(|key| key.starts_with("audit_archive:policy:") && !policy_keys.contains(key))
+        {
+            return Err(crate::error::DatspoolError::Configuration(
+                "a committed audit retention policy is missing from local metadata; refusing lifecycle operations".into(),
+            ));
+        }
+        if changed {
+            let mut batch = crate::storage::WriteBatch::new();
+            batch.put_cf(
+                cf::META,
+                b"system:audit_archive_restore_proofs".to_vec(),
+                serde_json::to_vec(&proofs)?,
+            );
+            self.store.write_batch(batch).await?;
+        }
         policies.sort_by(|a, b| {
             (&a.local_cluster_id, &a.peer_cluster_id)
                 .cmp(&(&b.local_cluster_id, &b.peer_cluster_id))

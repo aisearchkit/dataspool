@@ -9597,7 +9597,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = RocksDbStore::open(dir.path()).unwrap();
         let store = TaskStore::new(db.clone());
-        let mut sm = MetaStateMachine::new(db);
+        let mut sm = MetaStateMachine::new(db.clone());
         let now_ms = chrono::Utc::now().timestamp_millis();
         let sha256 = "a".repeat(64);
         let manifest_id =
@@ -9730,6 +9730,20 @@ mod tests {
         assert!(pruned.success, "{}", pruned.message);
         assert_eq!(pruned.data.as_ref().unwrap()["peer_count"], 2);
         assert_eq!(pruned.data.as_ref().unwrap()["safe_through_log_index"], 10);
+        let mut remove_policy = crate::storage::WriteBatch::new();
+        remove_policy.delete_cf(
+            crate::storage::cf::META,
+            b"audit_archive:policy:local:peer-b".to_vec(),
+        );
+        db.write_batch(remove_policy).await.unwrap();
+        assert!(
+            store
+                .list_audit_retention_policies()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing from local metadata")
+        );
     }
 
     #[tokio::test]
