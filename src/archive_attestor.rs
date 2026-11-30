@@ -21,7 +21,6 @@ use axum::{
     routing::{get, post},
 };
 use base64::Engine;
-use futures_util::StreamExt;
 use serde::Deserialize;
 
 use crate::{

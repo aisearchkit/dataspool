@@ -2668,15 +2668,15 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     "auditor key must be registered before activation or revocation",
                 ));
             }
-            let Some(public_key_base64) = public_key else {
+            let Some(public_key_base64) = public_key.as_ref() else {
                 return Ok(rejected("auditor public key is required"));
             };
-            if let Err(error) = AuditorTrustKey::validate(&key_id, &public_key_base64, &actor) {
+            if let Err(error) = AuditorTrustKey::validate(&key_id, public_key_base64, &actor) {
                 return Ok(rejected(&error.to_string()));
             }
             AuditorTrustKey {
                 key_id: key_id.clone(),
-                public_key_base64,
+                public_key_base64: public_key_base64.clone(),
                 state: AuditorTrustKeyState::Pending,
                 created_at_ms: at_ms,
                 updated_at_ms: at_ms,
