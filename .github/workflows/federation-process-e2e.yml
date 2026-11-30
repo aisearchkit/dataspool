@@ -77,10 +77,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Validate Prometheus rules and fault-state alert tests
         run: |
-          docker run --rm -v "$PWD:/work" prom/prometheus:v3.5.0 \
-            promtool check rules /work/deploy/prometheus/federation-trust-rotation-alerts.yml
-          docker run --rm -v "$PWD:/work" prom/prometheus:v3.5.0 \
-            promtool test rules /work/deploy/prometheus/federation-trust-rotation-alerts.test.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD:/work" prom/prometheus:v3.5.0 \
+            check rules /work/deploy/prometheus/federation-trust-rotation-alerts.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD:/work" prom/prometheus:v3.5.0 \
+            test rules /work/deploy/prometheus/federation-trust-rotation-alerts.test.yml
       - name: Run federated CA lifecycle process-crash integration
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
