@@ -2061,21 +2061,10 @@ async fn run_six_member_child() {
             .unwrap();
             last_command = command.clone();
         }
-        let retired_verification = command
-            .strip_prefix("verify-retired:")
-            .map(|expected| (expected, false))
-            .or_else(|| {
-                command
-                    .strip_prefix("verify-retired-with-tombstone:")
-                    .map(|expected| (expected, true))
-            })
-            .or_else(|| {
-                command
-                    .strip_prefix("verify-retired-after-snapshot:")
-                    .map(|expected| (expected, true))
-            });
         if command != last_command
-            && let Some((expected, assert_tombstone)) = retired_verification
+            && let Some(expected) = command
+                .strip_prefix("verify-retired:")
+                .or_else(|| command.strip_prefix("verify-retired-after-snapshot:"))
         {
             let expected_expiry: i64 = expected.parse().unwrap();
             let peer = store.get_federated_cluster(peer_id).await.unwrap().unwrap();
@@ -2091,16 +2080,12 @@ async fn run_six_member_child() {
             assert!(peer.previous_trust_bundle_pem.is_none());
             assert!(peer.previous_trust_bundle_fingerprint.is_none());
             assert!(peer.previous_trust_bundle_expires_at_ms.is_none());
-            if assert_tombstone {
-                assert!(
-                    peer.retired_trust_bundle_fingerprints
-                        .iter()
-                        .any(|fingerprint| {
-                            fingerprint.eq_ignore_ascii_case(OLD_FINGERPRINT_CA)
-                        }),
-                    "retired CA fingerprint tombstone must survive retirement and replica restart"
-                );
-            }
+            assert!(
+                peer.retired_trust_bundle_fingerprints
+                    .iter()
+                    .any(|fingerprint| { fingerprint.eq_ignore_ascii_case(OLD_FINGERPRINT_CA) }),
+                "retired CA fingerprint tombstone must survive retirement and replica restart"
+            );
             assert!(peer.pending_trust_bundle_pem.is_none());
             assert_eq!(peer.identity_fingerprint, OLD_FINGERPRINT);
             assert!(peer.previous_identity_fingerprint.is_some());
@@ -4301,7 +4286,7 @@ async fn post_activate_leader_crash_recovers_identity_switch_and_ca_retirement()
     .await;
 
     for (cluster, _, control, children) in &mut groups {
-        write_control(control, &format!("verify-retired-with-tombstone:{expiry}"));
+        write_control(control, &format!("verify-retired:{expiry}"));
         for member in 0..3 {
             wait_for_file(
                 &markers.join(format!("{cluster}.retired-verified-{member}")),
