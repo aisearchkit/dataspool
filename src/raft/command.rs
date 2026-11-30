@@ -330,6 +330,43 @@ pub enum Command {
         details: String,
         at_ms: i64,
     },
+    /// Commit a durable archive checkpoint for this cluster's audit stream.
+    RecordAuditArchiveCheckpoint {
+        source_cluster_id: String,
+        through_log_index: u64,
+        sha256: String,
+        manifest_id: String,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
+    /// Record the peer's acknowledgement of this source cluster's durable archive.
+    AcknowledgePeerAuditArchive {
+        source_cluster_id: String,
+        peer_cluster_id: String,
+        through_log_index: u64,
+        sha256: String,
+        manifest_id: String,
+        peer_raft_log_index: u64,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
+    /// Prune archived audit payloads only after the local checkpoint and peer acknowledgement match.
+    PruneAuditEvents {
+        source_cluster_id: String,
+        peer_cluster_id: String,
+        through_log_index: u64,
+        request_id: String,
+        actor: String,
+    },
+    EnableBilateralAuditRetention {
+        local_cluster_id: String,
+        peer_cluster_id: String,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
     TransitionFederatedMigration {
         migration_id: String,
         next_state: crate::federation::MigrationState,
@@ -553,6 +590,39 @@ impl Command {
                 ..
             } => {
                 format!("RecordFederatedTrustRotationAudit({rotation_id}, {action}, {outcome})")
+            }
+            Command::RecordAuditArchiveCheckpoint {
+                source_cluster_id,
+                through_log_index,
+                ..
+            } => {
+                format!(
+                    "RecordAuditArchiveCheckpoint({source_cluster_id}, through={through_log_index})"
+                )
+            }
+            Command::AcknowledgePeerAuditArchive {
+                source_cluster_id,
+                peer_cluster_id,
+                through_log_index,
+                ..
+            } => {
+                format!(
+                    "AcknowledgePeerAuditArchive({source_cluster_id}, peer={peer_cluster_id}, through={through_log_index})"
+                )
+            }
+            Command::PruneAuditEvents {
+                source_cluster_id,
+                through_log_index,
+                ..
+            } => {
+                format!("PruneAuditEvents({source_cluster_id}, through={through_log_index})")
+            }
+            Command::EnableBilateralAuditRetention {
+                local_cluster_id,
+                peer_cluster_id,
+                ..
+            } => {
+                format!("EnableBilateralAuditRetention({local_cluster_id}, peer={peer_cluster_id})")
             }
             Command::TransitionFederatedMigration {
                 migration_id,

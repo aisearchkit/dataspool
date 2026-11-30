@@ -164,6 +164,27 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             .route("/metrics", get(metrics))
             .route("/api/v1/audit", get(list_audit_events_legacy))
             .route("/api/v1/audit/page", get(list_audit_events_page))
+            .route(
+                "/api/v1/audit/retention/{source_cluster_id}",
+                get(get_audit_retention_state),
+            )
+            .route(
+                "/api/v1/audit/retention/checkpoint",
+                post(record_audit_archive_checkpoint),
+            )
+            .route(
+                "/api/v1/audit/retention/peer-ack",
+                post(attest_peer_audit_archive),
+            )
+            .route("/api/v1/audit/retention/prune", post(prune_audit_events))
+            .route(
+                "/api/v1/audit/retention/enable",
+                post(enable_audit_retention),
+            )
+            .route(
+                "/api/v1/federation/retirement-anchor",
+                get(export_retirement_anchor),
+            )
             .route("/api/v1/session", get(current_session))
             .route("/api/v1/alerts/sla", get(list_sla_alerts))
             .route(
@@ -283,6 +304,39 @@ struct AuditPage {
     next_before_log_index: Option<u64>,
     sha256: String,
 }
+#[derive(Debug, Deserialize)]
+struct AuditArchiveCheckpointRequest {
+    source_cluster_id: String,
+    through_log_index: u64,
+    sha256: String,
+    manifest_id: String,
+    request_id: String,
+}
+#[derive(Debug, Deserialize)]
+struct PeerAuditArchiveAttestationRequest {
+    source_cluster_id: String,
+    through_log_index: u64,
+    sha256: String,
+    manifest_id: String,
+    request_id: String,
+}
+#[derive(Debug, Deserialize)]
+struct PruneAuditEventsRequest {
+    source_cluster_id: String,
+    peer_cluster_id: String,
+    through_log_index: u64,
+    request_id: String,
+}
+#[derive(Debug, Deserialize)]
+struct EnableAuditRetentionRequest {
+    local_cluster_id: String,
+    peer_cluster_id: String,
+    request_id: String,
+}
+
+fn archive_approver(headers: &axum::http::HeaderMap) -> bool {
+    matches!(request_role(headers).as_str(), "approver" | "admin")
+}
 
 fn audit_page(events: Vec<crate::task::AuditEvent>, limit: usize) -> AuditPage {
     let next_before_log_index = if events.len() == limit {
@@ -304,6 +358,210 @@ async fn current_session(headers: axum::http::HeaderMap) -> Json<AuthenticatedSe
         actor: request_actor(&headers),
         role: request_role(&headers),
     })
+}
+
+async fn export_retirement_anchor<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+) -> Response {
+    match state.tasks.export_retirement_restore_anchor().await {
+        Ok(anchor) => Json(anchor).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+async fn get_audit_retention_state<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(source_cluster_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let checkpoint = match state
+        .tasks
+        .get_audit_archive_checkpoint(&source_cluster_id)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    let peer_ack = if let Some(peer) = query.get("peer_cluster_id") {
+        match state
+            .tasks
+            .get_peer_audit_archive_ack(&source_cluster_id, peer)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+            }
+        }
+    } else {
+        None
+    };
+    let policy = match state.tasks.get_audit_retention_policy().await {
+        Ok(value) => value,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    Json(serde_json::json!({"checkpoint": checkpoint, "peer_ack": peer_ack, "policy": policy, "pruning_requires_exact_watermark_digest_and_manifest_match": true})).into_response()
+}
+
+async fn record_audit_archive_checkpoint<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<AuditArchiveCheckpointRequest>,
+) -> Response {
+    if !archive_approver(&headers) {
+        return (StatusCode::FORBIDDEN, "approver or admin role required").into_response();
+    }
+    let local_cluster_id = match std::env::var("DATASPOOL_FEDERATION_CLUSTER_ID") {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DATASPOOL_FEDERATION_CLUSTER_ID is required for archive retention",
+            )
+                .into_response();
+        }
+    };
+    let is_local_stream = request.source_cluster_id == local_cluster_id;
+    let is_registered_peer_stream = match state
+        .tasks
+        .get_federated_cluster(&request.source_cluster_id)
+        .await
+    {
+        Ok(peer) => peer.is_some() && !is_local_stream,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    if !is_local_stream && !is_registered_peer_stream {
+        return (
+            StatusCode::FORBIDDEN,
+            "archive source must be this cluster or a registered federation peer",
+        )
+            .into_response();
+    }
+    let Some(raft) = state.raft else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match raft
+        .propose(Command::RecordAuditArchiveCheckpoint {
+            source_cluster_id: request.source_cluster_id,
+            through_log_index: request.through_log_index,
+            sha256: request.sha256,
+            manifest_id: request.manifest_id,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: request.request_id,
+            actor: request_actor(&headers),
+        })
+        .await
+    {
+        Ok(response) if response.success => Json(response).into_response(),
+        Ok(response) => (StatusCode::CONFLICT, Json(response)).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+    }
+}
+
+async fn attest_peer_audit_archive<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<PeerAuditArchiveAttestationRequest>,
+) -> Response {
+    if !archive_approver(&headers) {
+        return (StatusCode::FORBIDDEN, "approver or admin role required").into_response();
+    }
+    let Some(coordinator) = state.trust_rotation_coordinator else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match coordinator
+        .acknowledge_peer_audit_archive(
+            &request.source_cluster_id,
+            request.through_log_index,
+            &request.sha256,
+            &request.manifest_id,
+            &request.request_id,
+        )
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+    }
+}
+
+async fn enable_audit_retention<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<EnableAuditRetentionRequest>,
+) -> Response {
+    if !archive_approver(&headers) {
+        return (StatusCode::FORBIDDEN, "approver or admin role required").into_response();
+    }
+    match std::env::var("DATASPOOL_FEDERATION_CLUSTER_ID") {
+        Ok(local) if local == request.local_cluster_id => {}
+        _ => {
+            return (
+                StatusCode::FORBIDDEN,
+                "local_cluster_id must match configured DATASPOOL_FEDERATION_CLUSTER_ID",
+            )
+                .into_response();
+        }
+    }
+    let Some(raft) = state.raft else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match raft
+        .propose(Command::EnableBilateralAuditRetention {
+            local_cluster_id: request.local_cluster_id,
+            peer_cluster_id: request.peer_cluster_id,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: request.request_id,
+            actor: request_actor(&headers),
+        })
+        .await
+    {
+        Ok(response) if response.success => Json(response).into_response(),
+        Ok(response) => (StatusCode::CONFLICT, Json(response)).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+    }
+}
+
+async fn prune_audit_events<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<PruneAuditEventsRequest>,
+) -> Response {
+    if !archive_approver(&headers) {
+        return (StatusCode::FORBIDDEN, "approver or admin role required").into_response();
+    }
+    match std::env::var("DATASPOOL_FEDERATION_CLUSTER_ID") {
+        Ok(local) if local == request.source_cluster_id => {}
+        _ => {
+            return (
+                StatusCode::FORBIDDEN,
+                "prune source_cluster_id must match configured DATASPOOL_FEDERATION_CLUSTER_ID",
+            )
+                .into_response();
+        }
+    }
+    let Some(raft) = state.raft else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match raft
+        .propose(Command::PruneAuditEvents {
+            source_cluster_id: request.source_cluster_id,
+            peer_cluster_id: request.peer_cluster_id,
+            through_log_index: request.through_log_index,
+            request_id: request.request_id,
+            actor: request_actor(&headers),
+        })
+        .await
+    {
+        Ok(response) if response.success => Json(response).into_response(),
+        Ok(response) => (StatusCode::CONFLICT, Json(response)).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+    }
 }
 
 async fn list_audit_events_page<S: KvStore + Clone>(

@@ -1753,6 +1753,82 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
         }))
     }
 
+    async fn acknowledge_audit_archive(
+        &self,
+        request: Request<task::AuditArchiveAttestationRequest>,
+    ) -> std::result::Result<Response<task::AuditArchiveAttestationResponse>, Status> {
+        let peer = verify_peer_identity(self, &request).await?.ok_or_else(|| {
+            Status::unauthenticated(
+                "Audit archive acknowledgement requires an authenticated mTLS federation peer",
+            )
+        })?;
+        let req = request.into_inner();
+        if req.source_cluster_id.trim().is_empty()
+            || req.source_cluster_id.len() > 128
+            || req.peer_raft_log_index == 0
+            || req.request_id.trim().is_empty()
+            || req.request_id.len() > 128
+            || req.manifest_id.trim().is_empty()
+            || req.manifest_id.len() > 512
+            || req.sha256.len() != 64
+            || !req.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Status::invalid_argument(
+                "invalid audit archive attestation fields",
+            ));
+        }
+        let (store, raft) = {
+            let service = self.read().await;
+            (service.task_store.clone(), service.raft_node.clone())
+        };
+        if store
+            .get_federated_cluster(&req.source_cluster_id)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .is_some()
+        {
+            return Err(Status::failed_precondition(
+                "source_cluster_id must identify this server, not another registered peer",
+            ));
+        }
+        let raft =
+            raft.ok_or_else(|| Status::unavailable("Audit archive acknowledgement requires Raft"))?;
+        let response = raft
+            .propose(crate::raft::Command::AcknowledgePeerAuditArchive {
+                source_cluster_id: req.source_cluster_id.clone(),
+                peer_cluster_id: peer.clone(),
+                through_log_index: req.through_log_index,
+                sha256: req.sha256.clone(),
+                manifest_id: req.manifest_id.clone(),
+                peer_raft_log_index: req.peer_raft_log_index,
+                at_ms: chrono::Utc::now().timestamp_millis(),
+                request_id: req.request_id,
+                actor: format!("federation-peer:{peer}"),
+            })
+            .await
+            .map_err(raft_status)?;
+        if !response.success {
+            return Err(Status::failed_precondition(response.message));
+        }
+        let local_checkpoint = store
+            .get_audit_archive_checkpoint(&req.source_cluster_id)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| {
+                Status::failed_precondition("local audit archive checkpoint disappeared")
+            })?;
+        Ok(Response::new(task::AuditArchiveAttestationResponse {
+            accepted: true,
+            source_cluster_id: req.source_cluster_id,
+            peer_cluster_id: peer,
+            through_log_index: local_checkpoint.through_log_index,
+            sha256: local_checkpoint.sha256,
+            manifest_id: local_checkpoint.manifest_id,
+            peer_raft_log_index: req.peer_raft_log_index,
+            message: "authenticated peer archive attestation committed to source Raft".into(),
+        }))
+    }
+
     async fn record_federated_trust_rotation_audit(
         &self,
         request: Request<task::FederatedTrustRotationAuditRequest>,

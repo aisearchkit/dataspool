@@ -242,6 +242,43 @@ impl GrpcClient {
             })
     }
 
+    /// Ask the source cluster to commit this peer's mTLS-authenticated archive attestation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn acknowledge_remote_audit_archive(
+        &mut self,
+        authenticated_local_cluster_id: &str,
+        source_cluster_id: &str,
+        through_log_index: u64,
+        sha256: &str,
+        manifest_id: &str,
+        peer_raft_log_index: u64,
+        request_id: &str,
+    ) -> Result<task::AuditArchiveAttestationResponse> {
+        let mut request = Request::new(task::AuditArchiveAttestationRequest {
+            source_cluster_id: source_cluster_id.to_string(),
+            through_log_index,
+            sha256: sha256.to_string(),
+            manifest_id: manifest_id.to_string(),
+            peer_raft_log_index,
+            request_id: request_id.to_string(),
+        });
+        request.metadata_mut().insert(
+            "x-dataspool-peer-cluster",
+            MetadataValue::try_from(authenticated_local_cluster_id).map_err(|error| {
+                DatspoolError::Configuration(format!("Invalid peer cluster metadata: {error}"))
+            })?,
+        );
+        self.task_client
+            .acknowledge_audit_archive(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| {
+                DatspoolError::Internal(format!(
+                    "Peer audit archive acknowledgement failed: {status}"
+                ))
+            })
+    }
+
     /// Replicate the authenticated operator outcome into the peer Raft audit log.
     pub async fn record_remote_trust_rotation_audit(
         &mut self,

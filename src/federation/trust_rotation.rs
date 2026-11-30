@@ -1265,6 +1265,91 @@ impl FederatedTrustRotationCoordinator {
         }
     }
 
+    /// Attest to a source peer that this cluster has durably retained its archive.
+    /// The request is sent over the existing pinned mTLS federation channel; the
+    /// source commits the acknowledgement in its own Raft state machine.
+    pub async fn acknowledge_peer_audit_archive(
+        &self,
+        source_cluster_id: &str,
+        through_log_index: u64,
+        sha256: &str,
+        manifest_id: &str,
+        request_id: &str,
+    ) -> crate::Result<serde_json::Value> {
+        if source_cluster_id == self.local_cluster_id
+            || source_cluster_id.trim().is_empty()
+            || through_log_index == 0
+            || sha256.len() != 64
+            || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || manifest_id.trim().is_empty()
+            || manifest_id.len() > 512
+            || request_id.trim().is_empty()
+            || request_id.len() > 128
+        {
+            return Err(crate::DatspoolError::Configuration(
+                "invalid peer audit archive attestation request".into(),
+            ));
+        }
+        self.raft.ensure_quorum().await?;
+        // The peer checkpoint is the durable evidence that this cluster retained
+        // the source's archive. Never substitute the current Raft index: doing so
+        // would attest to an archive that was not actually checkpointed here.
+        let peer_checkpoint = self
+            .store
+            .get_audit_archive_checkpoint(source_cluster_id)
+            .await?
+            .ok_or_else(|| {
+                crate::DatspoolError::Configuration(
+                    "peer has no durable checkpoint for the source audit archive".into(),
+                )
+            })?;
+        if peer_checkpoint.source_cluster_id != source_cluster_id
+            || peer_checkpoint.through_log_index != through_log_index
+            || peer_checkpoint.sha256 != sha256
+            || peer_checkpoint.manifest_id != manifest_id
+            || peer_checkpoint.raft_log_index == 0
+            || self.raft.last_applied_log_index() < peer_checkpoint.raft_log_index
+        {
+            return Err(crate::DatspoolError::Configuration(
+                "peer archive checkpoint does not match the requested source watermark, digest, and manifest".into(),
+            ));
+        }
+        let peer_raft_log_index = peer_checkpoint.raft_log_index;
+        let mut client = self.connect_peer_by_id(source_cluster_id).await?;
+        let response = client
+            .acknowledge_remote_audit_archive(
+                &self.local_cluster_id,
+                source_cluster_id,
+                through_log_index,
+                sha256,
+                manifest_id,
+                peer_raft_log_index,
+                request_id,
+            )
+            .await?;
+        if !response.accepted
+            || response.source_cluster_id != source_cluster_id
+            || response.peer_cluster_id != self.local_cluster_id
+            || response.through_log_index != through_log_index
+            || response.sha256 != sha256
+            || response.manifest_id != manifest_id
+        {
+            return Err(crate::DatspoolError::Internal(
+                "source cluster returned a mismatched bilateral archive acknowledgement".into(),
+            ));
+        }
+        Ok(serde_json::json!({
+            "accepted": true,
+            "source_cluster_id": response.source_cluster_id,
+            "peer_cluster_id": response.peer_cluster_id,
+            "through_log_index": response.through_log_index,
+            "sha256": response.sha256,
+            "manifest_id": response.manifest_id,
+            "peer_raft_log_index": response.peer_raft_log_index,
+            "message": response.message,
+        }))
+    }
+
     /// Create both Raft records and stage each side's candidate CA. All writes use
     /// stable request IDs, so a new leader can safely resume this method.
     #[allow(clippy::too_many_arguments)]

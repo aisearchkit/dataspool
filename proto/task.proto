@@ -198,6 +198,24 @@ message FederatedTrustRotationAuditResponse {
   bool accepted = 1;
   string message = 2;
 }
+message AuditArchiveAttestationRequest {
+  string source_cluster_id = 1;
+  uint64 through_log_index = 2;
+  string sha256 = 3;
+  string manifest_id = 4;
+  uint64 peer_raft_log_index = 5;
+  string request_id = 6;
+}
+message AuditArchiveAttestationResponse {
+  bool accepted = 1;
+  string source_cluster_id = 2;
+  string peer_cluster_id = 3;
+  uint64 through_log_index = 4;
+  string sha256 = 5;
+  string manifest_id = 6;
+  uint64 peer_raft_log_index = 7;
+  string message = 8;
+}
 
 message TaskControlRequest { string task_id = 1; string request_id = 2; }
 message TaskControlResponse { bool success = 1; string message = 2; }
@@ -235,4 +253,6 @@ service TaskService {
   rpc AdvanceFederatedTrustRotation(FederatedTrustRotationRequest) returns (FederatedTrustRotationResponse);
   rpc GetFederatedTrustRotation(FederatedTrustRotationRequest) returns (FederatedTrustRotationResponse);
   rpc RecordFederatedTrustRotationAudit(FederatedTrustRotationAuditRequest) returns (FederatedTrustRotationAuditResponse);
+  // Peer-mTLS proof that the authenticated peer durably archived this cluster's audit range.
+  rpc AcknowledgeAuditArchive(AuditArchiveAttestationRequest) returns (AuditArchiveAttestationResponse);
 }

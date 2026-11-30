@@ -256,6 +256,15 @@ impl RaftNode {
             })
     }
 
+    /// Return the locally applied Raft index after callers have established quorum.
+    pub fn last_applied_log_index(&self) -> u64 {
+        self.raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map_or(0, |log_id| log_id.index)
+    }
+
     pub async fn current_leader(&self) -> Option<RocksNodeId> {
         self.raft.current_leader().await
     }

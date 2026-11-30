@@ -2281,6 +2281,139 @@ async fn bilateral_trust_rotation_coordinator_proves_new_leaves_and_activates_bo
         target_client_key.clone(),
     );
 
+    // Archive both independent Raft audit streams and exchange peer attestations over mTLS.
+    let source_events = source
+        .task_store(source_leader)
+        .list_all_audit_events()
+        .await
+        .unwrap();
+    let target_events = target
+        .task_store(target_leader)
+        .list_all_audit_events()
+        .await
+        .unwrap();
+    let archive_digest = |events: &[crate::task::AuditEvent]| {
+        let segment = Sha256::digest(serde_json::to_vec(events).unwrap());
+        let segment_hex = segment
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let chained = Sha256::digest(format!("{}:{segment_hex}", "0".repeat(64)).as_bytes());
+        chained
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let source_through = source_events.last().unwrap().log_index;
+    let target_through = target_events.last().unwrap().log_index;
+    let source_digest = archive_digest(&source_events);
+    let target_digest = archive_digest(&target_events);
+    let source_manifest = "worm://e2e/source/manifest-1";
+    let target_manifest = "worm://e2e/target/manifest-1";
+    let source_checkpoint = source
+        .node(source_leader)
+        .propose(Command::RecordAuditArchiveCheckpoint {
+            source_cluster_id: "source".into(),
+            through_log_index: source_through,
+            sha256: source_digest.clone(),
+            manifest_id: source_manifest.into(),
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: "source-archive-checkpoint".into(),
+            actor: "approver".into(),
+        })
+        .await
+        .unwrap();
+    assert!(source_checkpoint.success, "{}", source_checkpoint.message);
+    let target_checkpoint = target
+        .node(target_leader)
+        .propose(Command::RecordAuditArchiveCheckpoint {
+            source_cluster_id: "target".into(),
+            through_log_index: target_through,
+            sha256: target_digest.clone(),
+            manifest_id: target_manifest.into(),
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: "target-archive-checkpoint".into(),
+            actor: "approver".into(),
+        })
+        .await
+        .unwrap();
+    assert!(target_checkpoint.success, "{}", target_checkpoint.message);
+    let target_imported_source = target
+        .node(target_leader)
+        .propose(Command::RecordAuditArchiveCheckpoint {
+            source_cluster_id: "source".into(),
+            through_log_index: source_through,
+            sha256: source_digest.clone(),
+            manifest_id: source_manifest.into(),
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: "target-imported-source-archive".into(),
+            actor: "approver".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        target_imported_source.success,
+        "{}",
+        target_imported_source.message
+    );
+    let source_imported_target = source
+        .node(source_leader)
+        .propose(Command::RecordAuditArchiveCheckpoint {
+            source_cluster_id: "target".into(),
+            through_log_index: target_through,
+            sha256: target_digest.clone(),
+            manifest_id: target_manifest.into(),
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: "source-imported-target-archive".into(),
+            actor: "approver".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        source_imported_target.success,
+        "{}",
+        source_imported_target.message
+    );
+
+    let source_ack = target_coordinator
+        .acknowledge_peer_audit_archive(
+            "source",
+            source_through,
+            &source_digest,
+            source_manifest,
+            "target-acks-source-archive",
+        )
+        .await
+        .unwrap();
+    assert_eq!(source_ack["accepted"], true);
+    let target_ack = source_coordinator
+        .acknowledge_peer_audit_archive(
+            "target",
+            target_through,
+            &target_digest,
+            target_manifest,
+            "source-acks-target-archive",
+        )
+        .await
+        .unwrap();
+    assert_eq!(target_ack["accepted"], true);
+    assert!(
+        source
+            .task_store(source_leader)
+            .get_peer_audit_archive_ack("source", "target")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        target
+            .task_store(target_leader)
+            .get_peer_audit_archive_ack("target", "source")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     let rotation = source_coordinator
         .start_rotation(
             "bilateral-ca-rotation-e2e",

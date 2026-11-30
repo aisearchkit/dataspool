@@ -155,7 +155,41 @@ Manual recovery cannot select an arbitrary transition. It cannot force rollback 
 
 ### Audit retention, pagination and archive
 
-The Raft audit stream is append-only. Every handoff audit event records the authenticated actor, the `approver`/`admin` role, request ID, reason, revision and committed Raft index. Do not add a retention job that deletes `audit:*` or `control_request:*` records from a live state machine: those records provide idempotency evidence and recovery history. The backward-compatible `/audit` endpoint continues returning a JSON array. The new `/audit/page` and `/audit/archive` endpoints use an exclusive `before_log_index` cursor and return `{events,next_before_log_index,sha256}`. A page contains at most 200 records; `sha256` is the lowercase SHA-256 digest of the canonical JSON serialization of that page's events. The `/audit/archive` alias exposes the same immutable page format for an external archive collector. Fetch pages newest-to-oldest, persist each page plus its digest and source cluster ID in WORM/object-lock storage, and checkpoint the smallest included Raft index only after the archive object and manifest are durable. Re-fetch the boundary page after interruption and deduplicate by `(source_cluster_id, log_index)`; never assume log indices are globally unique across the two clusters. Retain online Raft audit records for as long as required by recovery/idempotency policy. This phase deliberately does not delete online audit or idempotency records, so external export establishes durable long-term retention but does not yet reduce RocksDB size. A future pruning protocol must be a Raft-committed operation gated by bilateral archive watermarks and must preserve request-id idempotency evidence; do not implement local/manual deletion. Alert on archive lag in the external collector and compare page digests during restore drills.
+The backward-compatible `/audit` endpoint continues returning a JSON array. `/api/v1/audit/page` and `/api/v1/federation/trust-rotations/{rotation_id}/audit/archive` use an exclusive `before_log_index` cursor and return `{events,next_before_log_index,sha256}`; each page is capped at 200 events and carries the SHA-256 of its canonical JSON event array. Keep source cluster ID with every page because the two Raft index spaces are independent.
+
+Phase 2.9.6 adds a Raft-committed retention protocol. It deletes only archived `audit:*` payloads; `control_request:*` idempotency tombstones and archive proofs are deliberately retained. Never delete these records directly from RocksDB. Retention is opt-in per cluster pair and must be enabled on both clusters before production CA lifecycle operations are allowed to proceed under the policy.
+
+For each source cluster, the archive collector must upload every event in the new range to WORM/object-lock storage, persist a manifest, and calculate a cumulative digest. Let `W` be the previous checkpoint watermark (zero initially), `D` the previous cumulative digest (64 zeroes initially), and `E` the ascending canonical JSON array of events with `W < log_index <= N`. Compute `S = SHA256(serde_json(E))` and `D_new = SHA256(UTF8(D + ":" + hex(S)))`. This chained digest commits the entire archive prefix even after earlier online events are pruned. Re-fetch the boundary page after interruption and deduplicate by `(source_cluster_id, log_index)`.
+
+Commit the local checkpoint only after the WORM object and manifest are durable:
+
+    curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
+      -H 'Content-Type: application/json' \
+      -d '{"source_cluster_id":"cluster-a","through_log_index":12345,"sha256":"<D_new>","manifest_id":"worm://bucket/cluster-a/manifest-12345","request_id":"archive-checkpoint-12345"}' \
+      http://127.0.0.1:8080/api/v1/audit/retention/checkpoint
+
+For the peer proof, the receiving cluster first commits its own checkpoint with `source_cluster_id` set to the exporting peer's ID (this is a different Raft index space). Then, on the receiving cluster, submit the peer attestation:
+
+    curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
+      -H 'Content-Type: application/json' \
+      -d '{"source_cluster_id":"cluster-a","through_log_index":12345,"sha256":"<D_new>","manifest_id":"worm://bucket/cluster-a/manifest-12345","request_id":"peer-ack-cluster-a-12345"}' \
+      http://127.0.0.1:8080/api/v1/audit/retention/peer-ack
+
+The peer coordinator verifies that its own committed checkpoint matches the requested watermark, digest and manifest, then calls the source cluster's `TaskService.AcknowledgeAuditArchive` RPC over mTLS. The source verifies the registered mTLS peer identity and commits the acknowledgement in its own Raft log, retaining the peer's committed Raft index as evidence. `FederatedTrustRotationCoordinator::acknowledge_peer_audit_archive` and `GrpcClient::acknowledge_remote_audit_archive` implement this flow. Repeat in the opposite direction; each cluster must have its own local checkpoint and peer-mTLS acknowledgement before enabling retention:
+
+    curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
+      -H 'Content-Type: application/json' \
+      -d '{"local_cluster_id":"cluster-a","peer_cluster_id":"cluster-b","request_id":"enable-audit-retention-a-b"}' \
+      http://127.0.0.1:8080/api/v1/audit/retention/enable
+
+Once enabled, prune only through a watermark covered by the exact matching local checkpoint and peer acknowledgement:
+
+    curl -fsS -X POST -H "Authorization: Bearer $DATASPOOL_APPROVER_TOKEN" \
+      -H 'Content-Type: application/json' \
+      -d '{"source_cluster_id":"cluster-a","peer_cluster_id":"cluster-b","through_log_index":12345,"request_id":"prune-audit-through-12345"}' \
+      http://127.0.0.1:8080/api/v1/audit/retention/prune
+
+`GET /api/v1/audit/retention/{source_cluster_id}?peer_cluster_id=...` reports checkpoint, peer acknowledgement and policy. A missing or mismatched proof blocks pruning. After policy enablement, any new business audit event beyond the checkpoint also blocks CA Stage/Activate/Retire/Rollback until both sides advance and acknowledge the archive watermark. Checkpoint/ack/prune bookkeeping events are themselves retained in Raft metadata and do not create an infinite archive-watermark loop. The peer acknowledgement is an explicit statement by the authenticated mTLS peer that it has durably stored the same WORM manifest; the external archive collector remains responsible for WORM/object-lock enforcement and manifest verification.
 
 Example page/export loop:
 
@@ -170,7 +204,20 @@ Run the export independently against both clusters; the two Raft log-index space
 
 ### CA retirement invariant
 
-Every successful local CA retirement adds the retired CA SHA-256 fingerprint to `FederatedCluster.retired_trust_bundle_fingerprints` before clearing the previous PEM/fingerprint/expiry. The tombstone is durable Raft application metadata, is included in snapshots and backup exports, and is never removed by log compaction. Staging rejects any candidate whose fingerprint appears in this tombstone list. Do not restore only the active CA fields or manually edit the registry: restore the complete Raft snapshot and its application metadata. During a backup/restore drill, verify that the retired fingerprint is present on every replica and that a Stage request using the retired CA is rejected after snapshot installation. The tombstone is monotonic; restoring an older snapshot requires replaying committed Raft entries through the retirement index before the node may rejoin voting membership.
+Every successful local CA retirement adds the retired CA SHA-256 fingerprint to `FederatedCluster.retired_trust_bundle_fingerprints` before clearing the previous PEM/fingerprint/expiry. The tombstone is durable Raft application metadata, is included in snapshots and backup exports, and is never removed by log compaction. Staging rejects any candidate whose fingerprint appears in this tombstone list. Do not restore only the active CA fields or manually edit the registry: restore the complete Raft snapshot and its application metadata. During a backup/restore drill, verify that the retired fingerprint is present on every replica and that a Stage request using the retired CA is rejected after snapshot installation. The tombstone is monotonic. Snapshot exports carry a digest manifest for CA retirement tombstones and audit-retention metadata; installation refuses altered manifests, missing policy proofs, or business audit events newer than the bilateral archive watermark. Each existing node also retains a local restore anchor outside portable snapshots, so an internally consistent older backup cannot erase tombstones already observed by that node.
+
+For full-cluster disaster recovery, export the independent restore anchor and store it separately from the Raft snapshot in immutable backup storage:
+
+    curl -fsS -H "Authorization: Bearer $DATASPOOL_AUDITOR_TOKEN" \
+      http://127.0.0.1:8080/api/v1/federation/retirement-anchor \
+      > /secure-backup/dataspool-retirement-anchor.json
+
+Before restoring into a replacement cluster after all local RocksDB anchors have been lost, install the latest trusted anchor on every node and set:
+
+    DATASPOOL_DISASTER_RECOVERY=true
+    DATASPOOL_RETIREMENT_ANCHOR_FILE=/etc/dataspool/retirement-anchor.json
+
+Snapshot installation verifies the anchor checksum and refuses any snapshot that omits a fingerprint in that independent anchor. Disaster-recovery mode fails closed if the anchor file is missing. Do not allow restored nodes to rejoin voting membership until the external anchor and snapshot agree.
 
 ### Fault drills
 

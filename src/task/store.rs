@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::storage::{KvStore, cf};
 use crate::task::{ShardMeta, TaskMeta};
 use crate::types::{ShardId, ShardState, TaskId};
+use sha2::Digest;
 
 /// Immutable audit record written by the committed Raft state machine.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -27,6 +28,59 @@ pub struct AuditEvent {
 
 fn default_audit_outcome() -> String {
     "committed".to_string()
+}
+
+/// Raft-committed proof that this cluster's audit stream is durably archived.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AuditArchiveCheckpoint {
+    pub source_cluster_id: String,
+    pub through_log_index: u64,
+    pub sha256: String,
+    pub manifest_id: String,
+    pub recorded_at_ms: i64,
+    pub actor: String,
+    pub raft_log_index: u64,
+}
+
+/// Peer attestation that it has durably retained this source cluster's archive.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PeerAuditArchiveAck {
+    pub source_cluster_id: String,
+    pub peer_cluster_id: String,
+    pub through_log_index: u64,
+    pub sha256: String,
+    pub manifest_id: String,
+    pub peer_raft_log_index: u64,
+    pub acknowledged_at_ms: i64,
+    pub actor: String,
+    pub raft_log_index: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RetirementRestoreAnchor {
+    pub version: u32,
+    pub clusters: std::collections::BTreeMap<String, Vec<String>>,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AuditRetentionPolicy {
+    pub local_cluster_id: String,
+    pub peer_cluster_id: String,
+    pub enabled_at_ms: i64,
+    pub enabled_by: String,
+    pub raft_log_index: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SnapshotRetirementManifest {
+    version: u32,
+    sha256: String,
+    cluster_count: usize,
+    #[serde(default)]
+    audit_retention_sha256: String,
+    #[serde(default)]
+    audit_retention_enabled: bool,
 }
 
 /// Current task-level SLA status. Alerts are derived, never independently persisted.
@@ -274,6 +328,17 @@ impl<S: KvStore> TaskStore<S> {
             .collect()
     }
 
+    /// Highest business audit index that must be covered before a CA lifecycle operation.
+    pub async fn latest_audit_index_requiring_archive(&self) -> Result<Option<u64>> {
+        Ok(self
+            .list_all_audit_events()
+            .await?
+            .into_iter()
+            .filter(|event| !event.action.starts_with("audit."))
+            .map(|event| event.log_index)
+            .max())
+    }
+
     /// Read the complete persisted audit stream for deterministic metric rebuilds.
     pub async fn list_all_audit_events(&self) -> Result<Vec<AuditEvent>> {
         let mut events: Vec<AuditEvent> = self
@@ -356,6 +421,125 @@ impl<S: KvStore> TaskStore<S> {
         let mut events = self.list_all_audit_events_for_resource(resource_id).await?;
         events.truncate(limit.clamp(1, 1000));
         Ok(events)
+    }
+
+    pub async fn export_retirement_restore_anchor(&self) -> Result<RetirementRestoreAnchor> {
+        let mut clusters = std::collections::BTreeMap::<String, Vec<String>>::new();
+        if let Some(bytes) = self
+            .store
+            .get_cf(cf::META, b"system:retirement_restore_anchor")
+            .await?
+        {
+            clusters = serde_json::from_slice(&bytes)?;
+        }
+        for cluster in self.list_federated_clusters().await? {
+            if !cluster.retired_trust_bundle_fingerprints.is_empty() {
+                clusters
+                    .entry(cluster.cluster_id)
+                    .or_default()
+                    .extend(cluster.retired_trust_bundle_fingerprints);
+            }
+        }
+        for fingerprints in clusters.values_mut() {
+            fingerprints
+                .iter_mut()
+                .for_each(|value| *value = value.to_ascii_lowercase());
+            fingerprints.sort();
+            fingerprints.dedup();
+        }
+        let digest = sha2::Sha256::digest(serde_json::to_vec(&clusters)?);
+        Ok(RetirementRestoreAnchor {
+            version: 1,
+            clusters,
+            sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        })
+    }
+
+    pub async fn get_audit_retention_policy(&self) -> Result<Option<AuditRetentionPolicy>> {
+        self.store
+            .get_cf(cf::META, b"audit_archive:policy")
+            .await?
+            .map(|value| serde_json::from_slice(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub async fn get_audit_archive_checkpoint(
+        &self,
+        source_cluster_id: &str,
+    ) -> Result<Option<AuditArchiveCheckpoint>> {
+        let key = format!("audit_archive:checkpoint:{source_cluster_id}");
+        self.store
+            .get_cf(cf::META, key.as_bytes())
+            .await?
+            .map(|value| serde_json::from_slice(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub async fn get_peer_audit_archive_ack(
+        &self,
+        source_cluster_id: &str,
+        peer_cluster_id: &str,
+    ) -> Result<Option<PeerAuditArchiveAck>> {
+        let key = format!("audit_archive:peer_ack:{source_cluster_id}:{peer_cluster_id}");
+        self.store
+            .get_cf(cf::META, key.as_bytes())
+            .await?
+            .map(|value| serde_json::from_slice(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub async fn save_audit_archive_checkpoint(
+        &self,
+        checkpoint: &AuditArchiveCheckpoint,
+    ) -> Result<()> {
+        let key = format!("audit_archive:checkpoint:{}", checkpoint.source_cluster_id);
+        self.store
+            .put_cf(cf::META, key.as_bytes(), &serde_json::to_vec(checkpoint)?)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn save_peer_audit_archive_ack(&self, ack: &PeerAuditArchiveAck) -> Result<()> {
+        let key = format!(
+            "audit_archive:peer_ack:{}:{}",
+            ack.source_cluster_id, ack.peer_cluster_id
+        );
+        self.store
+            .put_cf(cf::META, key.as_bytes(), &serde_json::to_vec(ack)?)
+            .await?;
+        Ok(())
+    }
+
+    /// Atomically delete archived audit payloads while retaining the request-id tombstone and prune audit event.
+    pub async fn prune_audit_events_through_with_audit(
+        &self,
+        through_log_index: u64,
+        request_id: &str,
+        payload: &str,
+        event: AuditEvent,
+    ) -> Result<u64> {
+        let entries = self.store.prefix_scan_cf(cf::META, b"audit:").await?;
+        let mut batch = crate::storage::WriteBatch::new();
+        let mut removed = 0u64;
+        for (key, value) in entries {
+            let existing: AuditEvent = serde_json::from_slice(&value)?;
+            if existing.log_index <= through_log_index {
+                batch.delete_cf(cf::META, key);
+                removed += 1;
+            }
+        }
+        batch.put_cf(
+            cf::META,
+            format!("control_request:{request_id}"),
+            payload.as_bytes().to_vec(),
+        );
+        batch.put_cf(
+            cf::META,
+            format!("audit:{:020}", event.log_index),
+            serde_json::to_vec(&event)?,
+        );
+        self.store.write_batch(batch).await?;
+        Ok(removed)
     }
 
     /// Compute bounded-cardinality operational metrics from the replicated metadata.
@@ -996,13 +1180,52 @@ impl<S: KvStore> TaskStore<S> {
 
     /// Export all shard/task state and durable migration queues for a Raft snapshot.
     pub async fn export_snapshot(&self) -> Result<TaskStoreSnapshot> {
-        let metadata = self
+        let mut metadata: Vec<(Vec<u8>, Vec<u8>)> = self
             .store
             .prefix_scan_cf(crate::storage::cf::META, b"")
             .await?
             .into_iter()
+            .filter(|(key, _)| key.as_ref() != b"system:retirement_restore_anchor")
             .map(|(k, v)| (k.to_vec(), v.to_vec()))
             .collect();
+        let mut retirement_state = Vec::<(String, Vec<String>)>::new();
+        for (key, value) in &metadata {
+            if key.starts_with(b"federated_cluster:") {
+                let cluster: crate::federation::FederatedCluster = serde_json::from_slice(value)?;
+                retirement_state.push((
+                    cluster.cluster_id,
+                    cluster.retired_trust_bundle_fingerprints,
+                ));
+            }
+        }
+        retirement_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let canonical = serde_json::to_vec(&retirement_state)?;
+        let digest = sha2::Sha256::digest(canonical);
+        let mut retention_state: Vec<(Vec<u8>, Vec<u8>)> = metadata
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"audit_archive:"))
+            .cloned()
+            .collect();
+        retention_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let retention_digest = sha2::Sha256::digest(serde_json::to_vec(&retention_state)?);
+        let retention_enabled = retention_state
+            .iter()
+            .any(|(key, _)| key.as_slice() == b"audit_archive:policy");
+        let manifest = SnapshotRetirementManifest {
+            version: 1,
+            sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            cluster_count: retirement_state.len(),
+            audit_retention_sha256: retention_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            audit_retention_enabled: retention_enabled,
+        };
+        metadata.retain(|(key, _)| key.as_slice() != b"system:retirement_manifest");
+        metadata.push((
+            b"system:retirement_manifest".to_vec(),
+            serde_json::to_vec(&manifest)?,
+        ));
         let offsets = self
             .store
             .prefix_scan_cf(crate::storage::cf::OFFSET, b"")
@@ -1034,6 +1257,223 @@ impl<S: KvStore> TaskStore<S> {
 
     /// Atomically replace replicated application data from an installed Raft snapshot.
     pub async fn replace_snapshot(&self, snapshot: TaskStoreSnapshot) -> Result<()> {
+        // A portable snapshot proves its own integrity, but that alone cannot detect
+        // restoration of an older, internally-consistent backup. Keep a monotonic
+        // retirement anchor in local metadata and deliberately exclude it from snapshots.
+        let external_anchor_path = std::env::var_os("DATASPOOL_RETIREMENT_ANCHOR_FILE");
+        if external_anchor_path.is_none()
+            && std::env::var("DATASPOOL_DISASTER_RECOVERY")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
+        {
+            return Err(crate::error::DatspoolError::Configuration("DATASPOOL_DISASTER_RECOVERY requires DATASPOOL_RETIREMENT_ANCHOR_FILE; refusing restore without the independently retained CA retirement anchor".into()));
+        }
+        let mut local_retirement_anchor: std::collections::BTreeMap<String, Vec<String>> =
+            if let Some(bytes) = self
+                .store
+                .get_cf(
+                    crate::storage::cf::META,
+                    b"system:retirement_restore_anchor",
+                )
+                .await?
+            {
+                serde_json::from_slice(&bytes)?
+            } else {
+                let existing = self
+                    .store
+                    .prefix_scan_cf(crate::storage::cf::META, b"federated_cluster:")
+                    .await?;
+                let mut anchor = std::collections::BTreeMap::new();
+                for (_, value) in existing {
+                    let cluster: crate::federation::FederatedCluster =
+                        serde_json::from_slice(&value)?;
+                    if !cluster.retired_trust_bundle_fingerprints.is_empty() {
+                        anchor.insert(
+                            cluster.cluster_id,
+                            cluster.retired_trust_bundle_fingerprints,
+                        );
+                    }
+                }
+                anchor
+            };
+        for fingerprints in local_retirement_anchor.values_mut() {
+            fingerprints
+                .iter_mut()
+                .for_each(|value| *value = value.to_ascii_lowercase());
+            fingerprints.sort();
+            fingerprints.dedup();
+        }
+
+        let mut retirement_state = Vec::<(String, Vec<String>)>::new();
+        let mut manifest_bytes = None;
+        for (key, value) in &snapshot.metadata {
+            if key.as_slice() == b"system:retirement_manifest" {
+                manifest_bytes = Some(value.clone());
+            } else if key.starts_with(b"federated_cluster:") {
+                let cluster: crate::federation::FederatedCluster = serde_json::from_slice(value)?;
+                retirement_state.push((
+                    cluster.cluster_id,
+                    cluster.retired_trust_bundle_fingerprints,
+                ));
+            }
+        }
+        retirement_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let incoming_retirement: std::collections::BTreeMap<String, Vec<String>> = retirement_state
+            .iter()
+            .map(|(cluster_id, fingerprints)| {
+                let mut normalized: Vec<String> = fingerprints
+                    .iter()
+                    .map(|value| value.to_ascii_lowercase())
+                    .collect();
+                normalized.sort();
+                normalized.dedup();
+                (cluster_id.clone(), normalized)
+            })
+            .collect();
+        for (cluster_id, required_fingerprints) in &local_retirement_anchor {
+            let incoming = incoming_retirement.get(cluster_id);
+            if required_fingerprints
+                .iter()
+                .any(|fingerprint| !incoming.is_some_and(|values| values.contains(fingerprint)))
+            {
+                return Err(crate::error::DatspoolError::Configuration(format!(
+                    "snapshot rollback would remove a previously retired CA fingerprint for cluster {cluster_id}; refusing restore"
+                )));
+            }
+        }
+        if !retirement_state.is_empty() {
+            let bytes = manifest_bytes.as_ref().ok_or_else(|| {
+                crate::error::DatspoolError::Configuration(
+                    "snapshot is missing the CA retirement integrity manifest; refusing restore"
+                        .into(),
+                )
+            })?;
+            let manifest: SnapshotRetirementManifest = serde_json::from_slice(bytes)?;
+            let canonical = serde_json::to_vec(&retirement_state)?;
+            let digest = sha2::Sha256::digest(canonical);
+            let expected = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if manifest.version != 1
+                || manifest.cluster_count != retirement_state.len()
+                || manifest.sha256 != expected
+            {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "snapshot CA retirement manifest mismatch; refusing restore".into(),
+                ));
+            }
+        }
+        if let Some(bytes) = &manifest_bytes {
+            let manifest: SnapshotRetirementManifest = serde_json::from_slice(bytes)?;
+            let mut retention_state: Vec<(Vec<u8>, Vec<u8>)> = snapshot
+                .metadata
+                .iter()
+                .filter(|(key, _)| key.starts_with(b"audit_archive:"))
+                .cloned()
+                .collect();
+            retention_state.sort_by(|a, b| a.0.cmp(&b.0));
+            let digest = sha2::Sha256::digest(serde_json::to_vec(&retention_state)?);
+            let actual = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let enabled = retention_state
+                .iter()
+                .any(|(key, _)| key.as_slice() == b"audit_archive:policy");
+            if manifest.audit_retention_sha256 != actual
+                || manifest.audit_retention_enabled != enabled
+            {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "snapshot audit-retention manifest mismatch; refusing restore".into(),
+                ));
+            }
+        }
+        let metadata_value = |wanted: &[u8]| {
+            snapshot
+                .metadata
+                .iter()
+                .find(|(key, _)| key.as_slice() == wanted)
+                .map(|(_, value)| value.as_slice())
+        };
+        if let Some(policy_bytes) = metadata_value(b"audit_archive:policy") {
+            let policy: AuditRetentionPolicy = serde_json::from_slice(policy_bytes)?;
+            let checkpoint_bytes = metadata_value(
+                format!("audit_archive:checkpoint:{}", policy.local_cluster_id).as_bytes(),
+            )
+            .ok_or_else(|| {
+                crate::error::DatspoolError::Configuration(
+                    "backup is missing the active audit archive checkpoint; refusing restore"
+                        .into(),
+                )
+            })?;
+            let ack_bytes = metadata_value(format!("audit_archive:peer_ack:{}:{}", policy.local_cluster_id, policy.peer_cluster_id).as_bytes()).ok_or_else(|| crate::error::DatspoolError::Configuration("backup is missing the bilateral peer archive acknowledgement; refusing restore".into()))?;
+            let checkpoint: AuditArchiveCheckpoint = serde_json::from_slice(checkpoint_bytes)?;
+            let ack: PeerAuditArchiveAck = serde_json::from_slice(ack_bytes)?;
+            let latest_required = snapshot
+                .metadata
+                .iter()
+                .filter(|(key, _)| key.starts_with(b"audit:"))
+                .filter_map(|(_, value)| serde_json::from_slice::<AuditEvent>(value).ok())
+                .filter(|event| !event.action.starts_with("audit."))
+                .map(|event| event.log_index)
+                .max();
+            if latest_required.is_some_and(|index| checkpoint.through_log_index < index) {
+                return Err(crate::error::DatspoolError::Configuration("backup contains business audit events newer than its bilateral archive watermark; refusing restore".into()));
+            }
+            if checkpoint.source_cluster_id != policy.local_cluster_id
+                || ack.source_cluster_id != policy.local_cluster_id
+                || ack.peer_cluster_id != policy.peer_cluster_id
+                || ack.actor != format!("federation-peer:{}", policy.peer_cluster_id)
+                || checkpoint.through_log_index != ack.through_log_index
+                || checkpoint.sha256 != ack.sha256
+                || checkpoint.manifest_id != ack.manifest_id
+                || ack.peer_raft_log_index == 0
+            {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "backup bilateral audit archive proofs do not match; refusing restore".into(),
+                ));
+            }
+        }
+        if let Some(path) = external_anchor_path {
+            let bytes = tokio::fs::read(&path).await.map_err(|error| {
+                crate::error::DatspoolError::Configuration(format!(
+                    "cannot read external CA retirement anchor {}: {error}",
+                    path.to_string_lossy()
+                ))
+            })?;
+            let anchor: RetirementRestoreAnchor = serde_json::from_slice(&bytes)?;
+            let digest = sha2::Sha256::digest(serde_json::to_vec(&anchor.clusters)?);
+            let expected = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if anchor.version != 1 || anchor.sha256 != expected {
+                return Err(crate::error::DatspoolError::Configuration(
+                    "external CA retirement anchor checksum/version mismatch; refusing restore"
+                        .into(),
+                ));
+            }
+            for (cluster_id, fingerprints) in anchor.clusters {
+                let entry = local_retirement_anchor.entry(cluster_id).or_default();
+                entry.extend(fingerprints);
+                entry
+                    .iter_mut()
+                    .for_each(|value| *value = value.to_ascii_lowercase());
+                entry.sort();
+                entry.dedup();
+            }
+            for (cluster_id, required_fingerprints) in &local_retirement_anchor {
+                let incoming = incoming_retirement.get(cluster_id);
+                if required_fingerprints
+                    .iter()
+                    .any(|fingerprint| !incoming.is_some_and(|values| values.contains(fingerprint)))
+                {
+                    return Err(crate::error::DatspoolError::Configuration(format!(
+                        "snapshot rollback would remove a CA fingerprint in the external retirement anchor for cluster {cluster_id}; refusing restore"
+                    )));
+                }
+            }
+        }
         let mut batch = crate::storage::WriteBatch::new();
         for column_family in [
             crate::storage::cf::META,
@@ -1056,6 +1496,22 @@ impl<S: KvStore> TaskStore<S> {
         }
         for (key, value) in snapshot.dead_letters {
             batch.put_cf(crate::storage::cf::DEAD_LETTER, key, value);
+        }
+        for (cluster_id, fingerprints) in incoming_retirement {
+            let entry = local_retirement_anchor.entry(cluster_id).or_default();
+            entry.extend(fingerprints);
+            entry
+                .iter_mut()
+                .for_each(|value| *value = value.to_ascii_lowercase());
+            entry.sort();
+            entry.dedup();
+        }
+        if !local_retirement_anchor.is_empty() {
+            batch.put_cf(
+                crate::storage::cf::META,
+                b"system:retirement_restore_anchor".to_vec(),
+                serde_json::to_vec(&local_retirement_anchor)?,
+            );
         }
         self.store.write_batch(batch).await?;
         self.store.flush_durable().await?;
