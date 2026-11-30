@@ -553,6 +553,7 @@ async fn prune_audit_events<S: KvStore + Clone>(
             source_cluster_id: request.source_cluster_id,
             peer_cluster_id: request.peer_cluster_id,
             through_log_index: request.through_log_index,
+            at_ms: chrono::Utc::now().timestamp_millis(),
             request_id: request.request_id,
             actor: request_actor(&headers),
         })

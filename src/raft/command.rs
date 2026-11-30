@@ -357,6 +357,7 @@ pub enum Command {
         source_cluster_id: String,
         peer_cluster_id: String,
         through_log_index: u64,
+        at_ms: i64,
         request_id: String,
         actor: String,
     },
