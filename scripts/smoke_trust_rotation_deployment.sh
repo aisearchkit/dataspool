@@ -62,7 +62,7 @@ export DATASPOOL_RAFT_BIND="127.0.0.1:$raft_port"
 export DATASPOOL_RAFT_ADVERTISE_ADDR="127.0.0.1:$raft_port"
 export DATASPOOL_RAFT_TOKEN="$(openssl rand -hex 32)"
 export DATASPOOL_FEDERATION_CLUSTER_ID="operator-ui-smoke"
-export DATASPOOL_ADMIN_OPERATORS="$(python3 -c 'import json,sys; print(json.dumps({"smoke-operator":sys.argv[1],"smoke-auditor":sys.argv[2]}))' "$operator_token" "$auditor_token")"
+export DATASPOOL_ADMIN_OPERATORS="$(python3 -c 'import json,sys; print(json.dumps({"smoke-operator":{"role":"operator","token":sys.argv[1]},"smoke-auditor":{"role":"auditor","token":sys.argv[2]}}))' "$operator_token" "$auditor_token")"
 unset DATASPOOL_ADMIN_TOKEN || true
 
 "$binary" >"$tmp/dataspool.log" 2>&1 & pid=$!
@@ -80,12 +80,12 @@ status="$(curl --silent --output /dev/null --write-out '%{http_code}' "$base/api
 session="$(curl --silent --fail -H "Authorization: Bearer $operator_token" -H 'X-Dataspool-Actor: forged-admin' "$base/api/v1/session")"
 python3 - "$session" <<'PY'
 import json,sys
-value=json.loads(sys.argv[1]); assert value == {'actor':'smoke-operator'}, value
+value=json.loads(sys.argv[1]); assert value == {'actor':'smoke-operator','role':'operator'}, value
 PY
 auditor_session="$(curl --silent --fail -H "Authorization: Bearer $auditor_token" -H 'X-Dataspool-Actor: forged-admin' "$base/api/v1/session")"
 python3 - "$auditor_session" <<'PY'
 import json,sys
-value=json.loads(sys.argv[1]); assert value == {'actor':'smoke-auditor'}, value
+value=json.loads(sys.argv[1]); assert value == {'actor':'smoke-auditor','role':'auditor'}, value
 PY
 rotations="$(curl --silent --fail -H "Authorization: Bearer $operator_token" -H 'X-Dataspool-Actor: forged-admin' "$base/api/v1/federation/trust-rotations/operator-view?limit=20&offset=0")"
 python3 - "$rotations" <<'PY'
