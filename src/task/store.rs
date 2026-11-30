@@ -2101,7 +2101,7 @@ impl<S: KvStore> TaskStore<S> {
                     .any(|fingerprint| !incoming.is_some_and(|values| values.contains(fingerprint)))
                 {
                     return Err(crate::error::DatspoolError::Configuration(format!(
-                        "snapshot rollback would remove a CA fingerprint in the external retirement anchor for cluster {cluster_id}; refusing restore"
+                        "snapshot rollback would remove a previously retired CA fingerprint required by the external retirement anchor for cluster {cluster_id}; refusing restore"
                     )));
                 }
             }
