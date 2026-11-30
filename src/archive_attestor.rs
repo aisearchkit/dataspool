@@ -88,6 +88,27 @@ struct GcsObject {
     retention_expiration_time: Option<String>,
 }
 
+fn caller_matches_configured_role(caller_arn: &str, configured_role_arn: &str) -> bool {
+    let Some((expected_prefix, expected_role)) = configured_role_arn.split_once(":iam::") else {
+        return false;
+    };
+    let Some((account, role_path)) = expected_role.split_once(":role/") else {
+        return false;
+    };
+    if role_path.is_empty() || role_path.contains(':') {
+        return false;
+    }
+    // STS assumed-role ARNs omit the IAM role path and retain only the role name.
+    let role_name = role_path.rsplit('/').next().unwrap_or_default();
+    if role_name.is_empty() {
+        return false;
+    }
+    let expected_sts_prefix = format!("{expected_prefix}:sts::{account}:assumed-role/{role_name}/");
+    caller_arn.starts_with(&expected_sts_prefix)
+        && caller_arn[expected_sts_prefix.len()..].len() > 0
+        && !caller_arn[expected_sts_prefix.len()..].contains('/')
+}
+
 fn is_s3_endpoint_host(host: &str, region: &str) -> bool {
     let regional_endpoint = format!("s3.{region}.amazonaws.com");
     host == "s3.amazonaws.com"
@@ -256,7 +277,9 @@ impl ServiceState {
         }
         let caller = state.sts.get_caller_identity().send().await?;
         if caller.account() != Some(state.aws_auditor_account.as_str())
-            || caller.arn() != Some(state.auditor_identity.as_str())
+            || !caller
+                .arn()
+                .is_some_and(|arn| caller_matches_configured_role(arn, &state.auditor_identity))
             || state.aws_auditor_account == state.aws_account
             || state.aws_auditor_account == state.dataspool_runtime_account
         {
@@ -1072,6 +1095,24 @@ mod tests {
         verify_content,
     };
     use sha2::Digest;
+
+    #[test]
+    fn aws_caller_identity_must_be_the_configured_iam_role_session() {
+        let role = "arn:aws:iam::111111111111:role/security/archive-auditor";
+        assert!(super::caller_matches_configured_role(
+            "arn:aws:sts::111111111111:assumed-role/security/archive-auditor/session-123",
+            role,
+        ));
+        assert!(!super::caller_matches_configured_role(
+            "arn:aws:sts::111111111111:assumed-role/security/other-role/session-123",
+            role,
+        ));
+        assert!(!super::caller_matches_configured_role(
+            "arn:aws:sts::222222222222:assumed-role/security/archive-auditor/session-123",
+            role,
+        ));
+        assert!(!super::caller_matches_configured_role(role, role));
+    }
 
     #[test]
     fn s3_endpoint_host_validation_rejects_lookalike_domains() {
