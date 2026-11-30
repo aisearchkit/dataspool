@@ -9091,7 +9091,7 @@ mod tests {
             .apply_command_at(
                 Command::StageFederatedTrustBundle {
                     cluster_id: "archive-peer".into(),
-                    current_fingerprint: "a".repeat(64),
+                    current_fingerprint: String::new(),
                     bundle_pem: candidate_pem,
                     bundle_fingerprint: candidate_fingerprint,
                     at_ms: chrono::Utc::now().timestamp_millis(),
