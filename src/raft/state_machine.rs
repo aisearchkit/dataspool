@@ -707,6 +707,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 source_cluster_id,
                 peer_cluster_id,
                 through_log_index,
+                at_ms,
                 request_id,
                 actor,
             } => {
@@ -714,6 +715,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     source_cluster_id,
                     peer_cluster_id,
                     through_log_index,
+                    at_ms,
                     request_id,
                     actor,
                 )
@@ -2379,6 +2381,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         source_cluster_id: String,
         peer_cluster_id: String,
         through_log_index: u64,
+        at_ms: i64,
         request_id: String,
         actor: String,
     ) -> Result<CommandResponse> {
@@ -2465,7 +2468,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             resource_id: source_cluster_id.clone(),
             from_state: "retained".into(),
             to_state: format!("pruned_through:{through_log_index}"),
-            occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+            occurred_at_ms: at_ms,
             outcome: "committed".into(),
             details: Some(format!(
                 "peer={peer_cluster_id};manifest={}",
@@ -7963,7 +7966,7 @@ mod tests {
                     request_id: "archive-peer-stream-checkpoint".into(),
                     actor: "approver".into(),
                 },
-                12,
+                14,
             )
             .await
             .unwrap();
@@ -7991,7 +7994,7 @@ mod tests {
             request_id: "archive-checkpoint-1".into(),
             actor: "approver".into(),
         };
-        assert!(sm.apply_command_at(checkpoint, 14).await.unwrap().success);
+        assert!(sm.apply_command_at(checkpoint, 15).await.unwrap().success);
 
         let prune_before_peer_ack = sm
             .apply_command_at(
@@ -7999,10 +8002,11 @@ mod tests {
                     source_cluster_id: "archive-local".into(),
                     peer_cluster_id: "archive-peer".into(),
                     through_log_index,
+                    at_ms: 1_700_000_000_010,
                     request_id: "archive-prune-too-early".into(),
                     actor: "approver".into(),
                 },
-                15,
+                16,
             )
             .await
             .unwrap();
@@ -8047,24 +8051,25 @@ mod tests {
             },
             _ => unreachable!(),
         };
-        let forged = sm.apply_command_at(forged_ack, 15).await.unwrap();
+        let forged = sm.apply_command_at(forged_ack, 17).await.unwrap();
         assert!(!forged.success);
         assert!(
             forged
                 .message
                 .contains("authenticated mTLS federation peer")
         );
-        assert!(sm.apply_command_at(ack, 16).await.unwrap().success);
+        assert!(sm.apply_command_at(ack, 18).await.unwrap().success);
         let prune_before_policy = sm
             .apply_command_at(
                 Command::PruneAuditEvents {
                     source_cluster_id: "archive-local".into(),
                     peer_cluster_id: "archive-peer".into(),
                     through_log_index,
+                    at_ms: 1_700_000_000_017,
                     request_id: "archive-prune-before-policy".into(),
                     actor: "approver".into(),
                 },
-                17,
+                19,
             )
             .await
             .unwrap();
@@ -8083,7 +8088,7 @@ mod tests {
                     request_id: "archive-policy-enable".into(),
                     actor: "approver".into(),
                 },
-                18,
+                20,
             )
             .await
             .unwrap();
@@ -8095,10 +8100,11 @@ mod tests {
                     source_cluster_id: "archive-local".into(),
                     peer_cluster_id: "archive-peer".into(),
                     through_log_index,
+                    at_ms: 1_700_000_000_021,
                     request_id: "archive-prune-committed".into(),
                     actor: "approver".into(),
                 },
-                19,
+                21,
             )
             .await
             .unwrap();
@@ -8150,7 +8156,7 @@ mod tests {
                     request_id: "archive-checkpoint-2".into(),
                     actor: "approver".into(),
                 },
-                20,
+                22,
             )
             .await
             .unwrap();
@@ -8164,10 +8170,11 @@ mod tests {
                     source_cluster_id: "archive-local".into(),
                     peer_cluster_id: "archive-peer".into(),
                     through_log_index,
+                    at_ms: 1_700_000_000_021,
                     request_id: "archive-prune-committed".into(),
                     actor: "approver".into(),
                 },
-                21,
+                23,
             )
             .await
             .unwrap();
@@ -8188,7 +8195,7 @@ mod tests {
                     request_id: "stage-blocked-by-stale-peer-ack".into(),
                     actor: "operator".into(),
                 },
-                22,
+                24,
             )
             .await
             .unwrap();
@@ -8211,7 +8218,7 @@ mod tests {
                     request_id: "archive-peer-ack-2".into(),
                     actor: "federation-peer:archive-peer".into(),
                 },
-                23,
+                25,
             )
             .await
             .unwrap();
@@ -8276,16 +8283,16 @@ mod tests {
 
         let business_audit = Command::RecordFederatedTrustRotationAudit {
             rotation_id: "archive-rotation".into(),
-            audit_id: "archive-business-audit-19".into(),
-            request_id: "archive-business-request-19".into(),
+            audit_id: "archive-business-audit-26".into(),
+            request_id: "archive-business-request-26".into(),
             actor: "operator".into(),
             action: "federation.trust_rotation.activate".into(),
             outcome: "committed".into(),
             details: "post-checkpoint lifecycle event".into(),
-            at_ms: 1_700_000_000_019,
+            at_ms: 1_700_000_000_026,
         };
         assert!(
-            sm.apply_command_at(business_audit, 19)
+            sm.apply_command_at(business_audit, 26)
                 .await
                 .unwrap()
                 .success
@@ -8297,11 +8304,11 @@ mod tests {
                     current_fingerprint: "a".repeat(64),
                     bundle_pem: "candidate bundle placeholder".into(),
                     bundle_fingerprint: "c".repeat(64),
-                    at_ms: 1_700_000_000_020,
+                    at_ms: 1_700_000_000_027,
                     request_id: "archive-gated-ca-stage".into(),
                     actor: "operator".into(),
                 },
-                20,
+                27,
             )
             .await
             .unwrap();
