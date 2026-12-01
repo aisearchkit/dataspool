@@ -688,6 +688,7 @@ mod cluster_tests {
             Command::SetAuditorTrustPolicy {
                 activation_cooldown_ms: 5_000,
                 require_distinct_approver: true,
+                attestation_required: Some(false),
                 at_ms: 0,
                 request_id: "test-auditor-policy".into(),
                 actor: "security-admin".into(),
@@ -1070,6 +1071,7 @@ mod cluster_tests {
             Command::SetAuditorTrustPolicy {
                 activation_cooldown_ms: 5_000,
                 require_distinct_approver: true,
+                attestation_required: Some(false),
                 at_ms: 0,
                 request_id: "snapshot-auditor-policy".into(),
                 actor: "security-admin".into(),

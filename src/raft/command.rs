@@ -362,6 +362,8 @@ pub enum Command {
     SetAuditorTrustPolicy {
         activation_cooldown_ms: u64,
         require_distinct_approver: bool,
+        #[serde(default)]
+        attestation_required: Option<bool>,
         at_ms: i64,
         request_id: String,
         actor: String,

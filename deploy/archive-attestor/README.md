@@ -36,6 +36,7 @@ Terminate TLS at a dedicated reverse proxy/load balancer; do not expose port 809
 ## Dataspool configuration
 
 ```bash
+# Optional bootstrap fallback only; the committed Raft trust policy is authoritative.
 DATASPOOL_AUDIT_ATTESTATION_REQUIRED=true
 DATASPOOL_AUDIT_ATTESTOR_URL=https://attestor.example.net/v1/attest
 DATASPOOL_AUDIT_ATTESTOR_BEARER_TOKEN=<same secret as auditor>
@@ -43,7 +44,7 @@ DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID=<Dataspool runtime account>
 DATASPOOL_AUDIT_ARCHIVE_MIN_RETENTION_SECS=2592000
 ```
 
-Use the Raft-managed trust-key API below. Rotate keys with an overlap window: register and activate the new key, switch the auditor to the new KMS key, verify new attestations, then revoke the old key. A revoked ID is terminal and must never be reused. The Raft log index, not per-member environment configuration, is the trust-state version.
+Use the Raft-managed trust-key API below. After registering and activating the key, commit the enforcement policy with `PUT /api/v1/federation/auditor-trust-policy`, including `attestation_required: true`. The first committed policy value overrides `DATASPOOL_AUDIT_ATTESTATION_REQUIRED` on every member; enforcement is monotonic and cannot be disabled through the policy API. Rotate keys with an overlap window: register and activate the new key, switch the auditor to the new KMS key, verify new attestations, then revoke the old key. A revoked ID is terminal and must never be reused. The Raft log index, not per-member environment configuration, is the trust-state version.
 
 ## Fault-injection / recovery drill
 

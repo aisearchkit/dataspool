@@ -111,6 +111,8 @@ pub struct AuditorTrustKey {
 pub struct AuditorTrustPolicy {
     pub activation_cooldown_ms: u64,
     pub require_distinct_approver: bool,
+    #[serde(default)]
+    pub attestation_required: Option<bool>,
     pub updated_at_ms: i64,
     pub raft_log_index: u64,
     pub updated_by: String,
@@ -121,6 +123,7 @@ impl Default for AuditorTrustPolicy {
         Self {
             activation_cooldown_ms: 5 * 60 * 1000,
             require_distinct_approver: true,
+            attestation_required: None,
             updated_at_ms: 0,
             raft_log_index: 0,
             updated_by: "system:default".into(),
@@ -166,11 +169,25 @@ pub async fn verify_with_raft_trust_store<S: KvStore>(
     report: &AuditArchiveVerification,
     store: &S,
 ) -> anyhow::Result<()> {
+    let runtime_account = std::env::var("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID")
+        .map_err(|_| anyhow::anyhow!("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID is required"))?;
+    verify_with_raft_trust_store_and_runtime_account(report, store, &runtime_account).await
+}
+
+async fn verify_with_raft_trust_store_and_runtime_account<S: KvStore>(
+    report: &AuditArchiveVerification,
+    store: &S,
+    runtime_account: &str,
+) -> anyhow::Result<()> {
     let rows = store
         .prefix_scan_cf(cf::META, b"auditor_trust_key:")
         .await?;
     let mut trusted = std::collections::BTreeMap::new();
     let mut revoked = std::collections::BTreeSet::new();
+    let attestation = report
+        .independent_attestation
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("independent archive attestation is missing"))?;
     for (storage_key, bytes) in rows {
         let key: AuditorTrustKey = serde_json::from_slice(&bytes)?;
         if key.raft_log_index == 0
@@ -181,12 +198,8 @@ pub async fn verify_with_raft_trust_store<S: KvStore>(
             );
         }
         match key.state {
-            AuditorTrustKeyState::Active => {
+            AuditorTrustKeyState::Active if key.key_id == attestation.key_id => {
                 AuditorTrustKey::validate(&key.key_id, &key.public_key_base64, &key.actor)?;
-                let attestation = report
-                    .independent_attestation
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("independent archive attestation is missing"))?;
                 if key.raft_log_index >= report.raft_log_index
                     || attestation.attested_at_ms < key.updated_at_ms
                 {
@@ -196,22 +209,38 @@ pub async fn verify_with_raft_trust_store<S: KvStore>(
                 }
                 trusted.insert(key.key_id, key.public_key_base64);
             }
-            AuditorTrustKeyState::Revoked => {
+            AuditorTrustKeyState::Revoked if key.key_id == attestation.key_id => {
                 revoked.insert(key.key_id);
             }
-            AuditorTrustKeyState::Pending => {}
+            _ => {}
         }
     }
-    let runtime_account = std::env::var("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID")
-        .map_err(|_| anyhow::anyhow!("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID is required"))?;
-    verify_with_trust_store_and_revocations(report, &trusted, &runtime_account, &revoked)
+    verify_with_trust_store_and_revocations(report, &trusted, runtime_account, &revoked)
+}
+
+/// Resolve enforcement from the replicated policy. The environment variable is
+/// consulted only before a cluster policy has ever been committed, to preserve
+/// bootstrap compatibility during rolling upgrades.
+pub async fn required_with_raft_store<S: KvStore>(store: &S) -> anyhow::Result<bool> {
+    let policy = store
+        .get_cf(cf::META, b"auditor_trust_policy:v1")
+        .await?
+        .map(|bytes| serde_json::from_slice::<AuditorTrustPolicy>(&bytes))
+        .transpose()?;
+    Ok(policy
+        .and_then(|policy| policy.attestation_required)
+        .unwrap_or_else(required))
 }
 
 pub async fn valid_or_not_required_with_raft_store<S: KvStore>(
     report: &AuditArchiveVerification,
     store: &S,
 ) -> bool {
-    !required() || verify_with_raft_trust_store(report, store).await.is_ok()
+    match required_with_raft_store(store).await {
+        Ok(false) => true,
+        Ok(true) => verify_with_raft_trust_store(report, store).await.is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Canonical JSON payload signed by the independent KMS-backed auditor.
@@ -222,7 +251,7 @@ pub fn signing_payload(
     Ok(serde_json::to_vec(&signed_claims(report, attestation))?)
 }
 
-pub fn verify(report: &AuditArchiveVerification) -> anyhow::Result<()> {
+fn validate_attestation_envelope(report: &AuditArchiveVerification) -> anyhow::Result<()> {
     let attestation = report
         .independent_attestation
         .as_ref()
@@ -239,6 +268,11 @@ pub fn verify(report: &AuditArchiveVerification) -> anyhow::Result<()> {
     {
         anyhow::bail!("independent archive attestation identity or timestamp is invalid");
     }
+    Ok(())
+}
+
+pub fn verify(report: &AuditArchiveVerification) -> anyhow::Result<()> {
+    validate_attestation_envelope(report)?;
     if std::env::var("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID").is_err() {
         anyhow::bail!(
             "DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID is required when independent archive attestation is enabled"
@@ -300,10 +334,8 @@ fn verify_with_trust_store_and_revocations(
     runtime_account: &str,
     revoked: &std::collections::BTreeSet<String>,
 ) -> anyhow::Result<()> {
-    let attestation = report
-        .independent_attestation
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("independent archive attestation is missing"))?;
+    validate_attestation_envelope(report)?;
+    let attestation = report.independent_attestation.as_ref().unwrap();
     if runtime_account.trim().is_empty() {
         anyhow::bail!("Dataspool runtime cloud account identity is empty");
     }
@@ -370,37 +402,20 @@ pub fn valid_or_not_required(report: &AuditArchiveVerification) -> bool {
     !required() || verify(report).is_ok()
 }
 
-pub fn validate_configuration() -> anyhow::Result<()> {
-    if !required() {
+pub async fn validate_configuration_with_raft_store<S: KvStore>(store: &S) -> anyhow::Result<()> {
+    if !required_with_raft_store(store).await? {
         return Ok(());
     }
+    validate_required_configuration()
+}
+
+fn validate_required_configuration() -> anyhow::Result<()> {
     let endpoint = std::env::var("DATASPOOL_AUDIT_ATTESTOR_URL")
         .map_err(|_| anyhow::anyhow!("DATASPOOL_AUDIT_ATTESTOR_URL is required"))?;
     let url = url::Url::parse(&endpoint)?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         anyhow::bail!("DATASPOOL_AUDIT_ATTESTOR_URL must be credential-free HTTPS");
     }
-    let keys: std::collections::BTreeMap<String, String> = serde_json::from_str(
-        &std::env::var("DATASPOOL_AUDIT_ATTESTATION_TRUSTED_KEYS")
-            .map_err(|_| anyhow::anyhow!("DATASPOOL_AUDIT_ATTESTATION_TRUSTED_KEYS is required"))?,
-    )?;
-    if keys.is_empty()
-        || keys.iter().any(|(id, key)| {
-            id.trim().is_empty()
-                || base64::engine::general_purpose::STANDARD
-                    .decode(key)
-                    .map_or(true, |bytes| bytes.len() != 32)
-        })
-    {
-        anyhow::bail!(
-            "independent archive attestation trust store must contain valid Ed25519 public keys"
-        );
-    }
-    revoked_key_ids(
-        std::env::var("DATASPOOL_AUDIT_ATTESTATION_REVOKED_KEYS")
-            .ok()
-            .as_deref(),
-    )?;
     if std::env::var("DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID")
         .map_or(true, |value| value.trim().is_empty())
     {
@@ -409,6 +424,15 @@ pub fn validate_configuration() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+pub fn validate_configuration() -> anyhow::Result<()> {
+    if !required() {
+        return Ok(());
+    }
+    // Trust keys and revocations are read exclusively from the Raft metadata CF.
+    // The legacy env maps are intentionally not required or validated here.
+    validate_required_configuration()
 }
 
 pub async fn request_attestation(
@@ -441,7 +465,7 @@ pub async fn request_attestation(
     }
     let attestation: IndependentArchiveAttestation = serde_json::from_slice(&response)?;
     report.independent_attestation = Some(attestation);
-    verify(report)
+    validate_attestation_envelope(report)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -638,6 +662,58 @@ mod tests {
         .into_iter()
         .collect();
         (report, trusted)
+    }
+
+    #[tokio::test]
+    async fn raft_verifier_ignores_unrelated_active_keys_newer_than_report() {
+        let (report, trusted) = signed_report();
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::storage::RocksDbStore::open(directory.path()).unwrap();
+        let matching_public_key = trusted.get("auditor-2026").unwrap();
+        let matching = AuditorTrustKey {
+            key_id: "auditor-2026".into(),
+            registered_by: "registrar".into(),
+            approved_by: Some("approver".into()),
+            activation_not_before_ms: report.verified_at_ms,
+            public_key_base64: matching_public_key.clone(),
+            state: AuditorTrustKeyState::Active,
+            created_at_ms: report.verified_at_ms.saturating_sub(10_000),
+            updated_at_ms: report.verified_at_ms,
+            raft_log_index: 2,
+            actor: "approver".into(),
+        };
+        let unrelated = AuditorTrustKey {
+            key_id: "newer-unrelated-key".into(),
+            registered_by: "registrar".into(),
+            approved_by: Some("approver".into()),
+            activation_not_before_ms: report.verified_at_ms + 10_000,
+            public_key_base64: base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]),
+            state: AuditorTrustKeyState::Active,
+            created_at_ms: report.verified_at_ms + 10_000,
+            updated_at_ms: report.verified_at_ms + 10_000,
+            raft_log_index: 10,
+            actor: "approver".into(),
+        };
+        for record in [matching, unrelated] {
+            store
+                .put_cf(
+                    cf::META,
+                    format!("auditor_trust_key:{}", record.key_id).as_bytes(),
+                    &serde_json::to_vec(&record).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            verify_with_raft_trust_store_and_runtime_account(
+                &report,
+                &store,
+                "dataspool-account-001",
+            )
+            .await
+            .is_ok(),
+            "a newer unrelated active key must not invalidate the report's signing key"
+        );
     }
 
     #[test]

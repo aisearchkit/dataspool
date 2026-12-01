@@ -311,6 +311,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
 struct UpdateAuditorTrustPolicyRequest {
     activation_cooldown_ms: u64,
     require_distinct_approver: bool,
+    attestation_required: Option<bool>,
     request_id: String,
 }
 
@@ -341,6 +342,7 @@ async fn update_auditor_trust_policy<S: KvStore + Clone>(
         .propose(Command::SetAuditorTrustPolicy {
             activation_cooldown_ms: body.activation_cooldown_ms,
             require_distinct_approver: body.require_distinct_approver,
+            attestation_required: body.attestation_required,
             at_ms: chrono::Utc::now().timestamp_millis(),
             request_id: body.request_id,
             actor: request_actor(&headers),
@@ -2641,7 +2643,11 @@ async fn metrics<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respon
         }
         body.push_str(&format!("dataspool_audit_archive_verification_status{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {verified}\ndataspool_audit_archive_verification_age_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {age:.3}\ndataspool_audit_archive_verification_duration_seconds{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {:.3}\ndataspool_audit_archive_objects_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_bytes_checked{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_missing_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_tampered_objects{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\ndataspool_audit_archive_independent_attestation_valid{{source_cluster_id=\"{source}\",peer_cluster_id=\"{peer}\"}} {}\n", report.duration_ms as f64 / 1000.0, report.objects_checked, report.bytes_checked, report.missing_objects, report.tampered_objects, attestation_valid));
     }
-    let attestation_required = i32::from(crate::archive_attestation::required());
+    let attestation_required = i32::from(
+        crate::archive_attestation::required_with_raft_store(state.tasks.kv_store())
+            .await
+            .unwrap_or(true),
+    );
     body.push_str(&format!("dataspool_audit_archive_verification_failures {archive_failures}\ndataspool_audit_archive_capacity_bytes {archive_verified_bytes}\ndataspool_audit_attestation_required {attestation_required}\n"));
     let retention_policies = match state.tasks.list_audit_retention_policies().await {
         Ok(policies) => policies,

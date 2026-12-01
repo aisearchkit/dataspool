@@ -2354,6 +2354,7 @@ async fn run_six_member_child() {
                     Command::SetAuditorTrustPolicy {
                         activation_cooldown_ms: 5_000,
                         require_distinct_approver: true,
+                        attestation_required: Some(false),
                         at_ms: 0,
                         request_id: format!("auditor-policy-{cluster}"),
                         actor: "process-security-admin".into(),

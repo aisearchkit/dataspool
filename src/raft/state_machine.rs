@@ -767,6 +767,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             Command::SetAuditorTrustPolicy {
                 activation_cooldown_ms,
                 require_distinct_approver,
+                attestation_required,
                 at_ms,
                 request_id,
                 actor,
@@ -774,6 +775,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 self.apply_auditor_trust_policy(
                     activation_cooldown_ms,
                     require_distinct_approver,
+                    attestation_required,
                     at_ms,
                     request_id,
                     actor,
@@ -2620,6 +2622,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         &self,
         activation_cooldown_ms: u64,
         require_distinct_approver: bool,
+        attestation_required: Option<bool>,
         at_ms: i64,
         request_id: String,
         actor: String,
@@ -2635,8 +2638,9 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "invalid auditor trust policy; cooldown must be 1 second to 30 days",
             ));
         }
-        let payload =
-            format!("auditor-trust-policy:{activation_cooldown_ms}:{require_distinct_approver}");
+        let payload = format!(
+            "auditor-trust-policy:{activation_cooldown_ms}:{require_distinct_approver}:{attestation_required:?}"
+        );
         if let Some(existing) = self.task_store.get_control_request(&request_id).await? {
             return if existing == payload {
                 Ok(accepted(
@@ -2655,9 +2659,24 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "auditor trust policy requires a committed Raft log index",
             ));
         }
+        let previous_policy = self
+            .task_store
+            .kv_store()
+            .get_cf(crate::storage::cf::META, b"auditor_trust_policy:v1")
+            .await?
+            .map(|bytes| serde_json::from_slice::<AuditorTrustPolicy>(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        if previous_policy.attestation_required == Some(true) && attestation_required == Some(false)
+        {
+            return Ok(rejected(
+                "independent archive attestation enforcement is monotonic and cannot be disabled through the trust-policy update API",
+            ));
+        }
         let policy = AuditorTrustPolicy {
             activation_cooldown_ms,
             require_distinct_approver,
+            attestation_required: attestation_required.or(previous_policy.attestation_required),
             updated_at_ms: at_ms,
             raft_log_index: log_index,
             updated_by: actor.clone(),
@@ -2673,7 +2692,8 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             occurred_at_ms: at_ms,
             outcome: "committed".into(),
             details: Some(format!(
-                "activation_cooldown_ms={activation_cooldown_ms};require_distinct_approver={require_distinct_approver}"
+                "activation_cooldown_ms={activation_cooldown_ms};require_distinct_approver={require_distinct_approver};attestation_required={:?}",
+                policy.attestation_required
             )),
         };
         self.task_store
@@ -2988,8 +3008,12 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "verification report does not match the current Raft archive checkpoint".into(),
             );
         }
+        let current_log_index = self.applied_log_index.unwrap_or_default();
+        report.raft_log_index = current_log_index;
         if report.status == "verified"
-            && crate::archive_attestation::required()
+            && crate::archive_attestation::required_with_raft_store(self.task_store.kv_store())
+                .await
+                .unwrap_or(true)
             && let Err(error) = crate::archive_attestation::verify_with_raft_trust_store(
                 &report,
                 self.task_store.kv_store(),
@@ -10237,6 +10261,58 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = RocksDbStore::open(dir.path()).unwrap();
         let mut sm = MetaStateMachine::new(store.clone());
+        let policy_update = sm
+            .apply_command_at(
+                Command::SetAuditorTrustPolicy {
+                    activation_cooldown_ms: 5 * 60 * 1000,
+                    require_distinct_approver: true,
+                    attestation_required: Some(true),
+                    at_ms: 99,
+                    request_id: "trust-policy-v1".into(),
+                    actor: "security-admin".into(),
+                },
+                40,
+            )
+            .await
+            .unwrap();
+        assert!(policy_update.success, "{}", policy_update.message);
+        assert!(
+            crate::archive_attestation::required_with_raft_store(&store)
+                .await
+                .unwrap()
+        );
+        let policy_bytes = store
+            .get_cf(cf::META, b"auditor_trust_policy:v1")
+            .await
+            .unwrap()
+            .unwrap();
+        let committed_policy: crate::archive_attestation::AuditorTrustPolicy =
+            serde_json::from_slice(&policy_bytes).unwrap();
+        assert_eq!(committed_policy.raft_log_index, 40);
+        assert_eq!(committed_policy.attestation_required, Some(true));
+        let disable_enforcement = sm
+            .apply_command_at(
+                Command::SetAuditorTrustPolicy {
+                    activation_cooldown_ms: 5 * 60 * 1000,
+                    require_distinct_approver: true,
+                    attestation_required: Some(false),
+                    at_ms: 100,
+                    request_id: "disable-trust-policy-v1".into(),
+                    actor: "security-admin".into(),
+                },
+                41,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !disable_enforcement.success,
+            "enforcement cannot be downgraded"
+        );
+        assert!(
+            crate::archive_attestation::required_with_raft_store(&store)
+                .await
+                .unwrap()
+        );
         let public_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         let registered = sm
             .apply_command_at(
@@ -10247,7 +10323,7 @@ mod tests {
                     request_id: "register-v1".into(),
                     actor: "security-admin".into(),
                 },
-                41,
+                45,
             )
             .await
             .unwrap();
@@ -10259,7 +10335,7 @@ mod tests {
             .unwrap();
         let key: AuditorTrustKey = serde_json::from_slice(&key_bytes).unwrap();
         assert_eq!(key.state, AuditorTrustKeyState::Pending);
-        assert_eq!(key.raft_log_index, 41);
+        assert_eq!(key.raft_log_index, 42);
         assert_eq!(key.registered_by, "security-admin");
         assert_eq!(key.activation_not_before_ms, 300_100);
         let self_approval = sm
@@ -10270,7 +10346,7 @@ mod tests {
                     request_id: "self-approve-v1".into(),
                     actor: "security-admin".into(),
                 },
-                42,
+                43,
             )
             .await
             .unwrap();
@@ -10283,7 +10359,7 @@ mod tests {
                     request_id: "early-approve-v1".into(),
                     actor: "security-approver".into(),
                 },
-                42,
+                44,
             )
             .await
             .unwrap();
@@ -10297,7 +10373,7 @@ mod tests {
                     request_id: "register-v1".into(),
                     actor: "security-admin".into(),
                 },
-                41,
+                42,
             )
             .await
             .unwrap();
@@ -10314,7 +10390,7 @@ mod tests {
                     request_id: "register-v1".into(),
                     actor: "security-admin".into(),
                 },
-                42,
+                46,
             )
             .await
             .unwrap();
@@ -10331,7 +10407,7 @@ mod tests {
                     request_id: "activate-v1".into(),
                     actor: "security-approver".into(),
                 },
-                42,
+                47,
             )
             .await
             .unwrap();
@@ -10393,7 +10469,7 @@ mod tests {
                     request_id: "revoke-v1".into(),
                     actor: "security-approver".into(),
                 },
-                43,
+                48,
             )
             .await
             .unwrap();
@@ -10415,7 +10491,7 @@ mod tests {
                     request_id: "reactivate-v1".into(),
                     actor: "security-approver".into(),
                 },
-                44,
+                49,
             )
             .await
             .unwrap();
@@ -10427,7 +10503,7 @@ mod tests {
             .unwrap();
         let key: AuditorTrustKey = serde_json::from_slice(&key_bytes).unwrap();
         assert_eq!(key.state, AuditorTrustKeyState::Revoked);
-        assert_eq!(key.raft_log_index, 43);
+        assert_eq!(key.raft_log_index, 44);
 
         let snapshot = TaskStore::new(store.clone())
             .export_snapshot()
@@ -10438,6 +10514,12 @@ mod tests {
                 .metadata
                 .iter()
                 .any(|(key, _)| key == b"auditor_trust_key:auditor-key-v1")
+        );
+        assert!(
+            snapshot
+                .metadata
+                .iter()
+                .any(|(key, _)| key == b"auditor_trust_policy:v1")
         );
         let restored_dir = tempdir().unwrap();
         let restored = RocksDbStore::open(restored_dir.path()).unwrap();
@@ -10452,6 +10534,21 @@ mod tests {
             .unwrap();
         let restored_key: AuditorTrustKey = serde_json::from_slice(&restored_key).unwrap();
         assert_eq!(restored_key.state, AuditorTrustKeyState::Revoked);
-        assert_eq!(restored_key.raft_log_index, 43);
+        assert_eq!(restored_key.raft_log_index, 44);
+        assert!(
+            crate::archive_attestation::required_with_raft_store(&restored)
+                .await
+                .unwrap(),
+            "snapshot restore must preserve cluster-wide attestation enforcement"
+        );
+        let restored_policy_bytes = restored
+            .get_cf(cf::META, b"auditor_trust_policy:v1")
+            .await
+            .unwrap()
+            .unwrap();
+        let restored_policy: crate::archive_attestation::AuditorTrustPolicy =
+            serde_json::from_slice(&restored_policy_bytes).unwrap();
+        assert_eq!(restored_policy.raft_log_index, 40);
+        assert_eq!(restored_policy.attestation_required, Some(true));
     }
 }

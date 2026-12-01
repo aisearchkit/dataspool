@@ -300,7 +300,9 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
     bearer_token: Option<String>,
     shutdown: CancellationToken,
 ) {
-    if let Err(error) = crate::archive_attestation::validate_configuration() {
+    if let Err(error) =
+        crate::archive_attestation::validate_configuration_with_raft_store(tasks.kv_store()).await
+    {
         warn!(%error, "independent archive attestation configuration is invalid; archive verification remains fail-closed");
     }
     let attestation_endpoint = std::env::var("DATASPOOL_AUDIT_ATTESTOR_URL").ok();
@@ -353,7 +355,11 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
                 };
                 if let Ok(mut report) = verification {
                     report.peer_cluster_id = policy.peer_cluster_id.clone();
-                    if crate::archive_attestation::required() && report.status == "verified" {
+                    let attestation_required =
+                        crate::archive_attestation::required_with_raft_store(tasks.kv_store())
+                            .await
+                            .unwrap_or(true);
+                    if attestation_required && report.status == "verified" {
                         let attested = match attestation_endpoint.as_deref() {
                             Some(endpoint) => {
                                 crate::archive_attestation::request_attestation(
@@ -388,7 +394,18 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
                     };
                     match committed {
                         Ok(response) if response.success => {
-                            info!(source = %report.source_cluster_id, peer = %report.peer_cluster_id, status = %report.status, objects = report.objects_checked, bytes = report.bytes_checked, duration_ms = report.duration_ms, "local WORM archive verification completed")
+                            let committed_report = tasks
+                                .get_audit_archive_verification(
+                                    &report.source_cluster_id,
+                                    &report.peer_cluster_id,
+                                )
+                                .await
+                                .ok()
+                                .flatten();
+                            let committed_status = committed_report
+                                .as_ref()
+                                .map_or("unknown", |value| value.status.as_str());
+                            info!(source = %report.source_cluster_id, peer = %report.peer_cluster_id, status = %committed_status, objects = report.objects_checked, bytes = report.bytes_checked, duration_ms = report.duration_ms, "local WORM archive verification result committed")
                         }
                         Ok(response) => {
                             warn!(message = %response.message, "local archive verification result was not committed")
@@ -424,7 +441,11 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
                 };
                 if let Ok(mut report) = verification {
                     report.peer_cluster_id = local_cluster_id.clone();
-                    if crate::archive_attestation::required() && report.status == "verified" {
+                    let attestation_required =
+                        crate::archive_attestation::required_with_raft_store(tasks.kv_store())
+                            .await
+                            .unwrap_or(true);
+                    if attestation_required && report.status == "verified" {
                         let attested = match attestation_endpoint.as_deref() {
                             Some(endpoint) => {
                                 crate::archive_attestation::request_attestation(
@@ -457,8 +478,22 @@ pub async fn run_until_cancelled<S: KvStore + Clone + 'static>(
                             actor: "system:audit-archive-verifier".into(),
                         }) => result,
                     };
-                    if matches!(committed, Ok(ref response) if response.success)
-                        && report.status == "verified"
+                    let committed_report = if matches!(committed, Ok(ref response) if response.success)
+                    {
+                        tasks
+                            .get_audit_archive_verification(
+                                &report.source_cluster_id,
+                                &report.peer_cluster_id,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    if committed_report
+                        .as_ref()
+                        .is_some_and(|value| value.status == "verified")
                     {
                         let ack_request = format!("archive-auto-ack:{}", uuid::Uuid::new_v4());
                         let acknowledgement = tokio::select! {
