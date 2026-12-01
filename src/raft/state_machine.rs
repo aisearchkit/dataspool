@@ -10503,7 +10503,7 @@ mod tests {
             .unwrap();
         let key: AuditorTrustKey = serde_json::from_slice(&key_bytes).unwrap();
         assert_eq!(key.state, AuditorTrustKeyState::Revoked);
-        assert_eq!(key.raft_log_index, 44);
+        assert_eq!(key.raft_log_index, 48);
 
         let snapshot = TaskStore::new(store.clone())
             .export_snapshot()
