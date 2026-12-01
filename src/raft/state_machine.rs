@@ -2510,7 +2510,11 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             Some(value) => value,
             None => return Ok(rejected("local archive checkpoint is missing")),
         };
-        if crate::archive_attestation::required_with_raft_store(self.task_store.kv_store()).await? {
+        let attestation_required =
+            crate::archive_attestation::required_with_raft_store(self.task_store.kv_store())
+                .await
+                .unwrap_or(true);
+        if attestation_required {
             let verification = self
                 .task_store
                 .get_audit_archive_verification(&source_cluster_id, &peer_cluster_id)
