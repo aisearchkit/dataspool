@@ -137,19 +137,48 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
     }
 
     async fn apply_command_inner(&mut self, cmd: Command) -> Result<CommandResponse> {
-        if matches!(
-            &cmd,
-            Command::StageFederatedTrustBundle { .. }
-                | Command::ActivateFederatedTrustBundle { .. }
-                | Command::RetireFederatedTrustBundle { .. }
-                | Command::AbortFederatedTrustBundle { .. }
-                | Command::CreateFederatedTrustRotation { .. }
-                | Command::AdvanceFederatedTrustRotation { .. }
-                | Command::StageFederatedCertificateRotation { .. }
-                | Command::CompleteFederatedCertificateRotation { .. }
-                | Command::AbortFederatedCertificateRotation { .. }
-                | Command::RollbackFederatedCertificateRotation { .. }
-        ) {
+        let lifecycle_request_id = match &cmd {
+            Command::StageFederatedTrustBundle { request_id, .. }
+            | Command::ActivateFederatedTrustBundle { request_id, .. }
+            | Command::RetireFederatedTrustBundle { request_id, .. }
+            | Command::AbortFederatedTrustBundle { request_id, .. }
+            | Command::CreateFederatedTrustRotation { request_id, .. }
+            | Command::AdvanceFederatedTrustRotation { request_id, .. }
+            | Command::StageFederatedCertificateRotation { request_id, .. }
+            | Command::CompleteFederatedCertificateRotation { request_id, .. }
+            | Command::AbortFederatedCertificateRotation { request_id, .. }
+            | Command::RollbackFederatedCertificateRotation { request_id, .. } => {
+                Some(request_id.as_str())
+            }
+            _ => None,
+        };
+        // A committed lifecycle request may be replayed after its own audit
+        // event has advanced the archive watermark. Let the command handler
+        // validate the original request payload and return its idempotent result;
+        // only new lifecycle mutations must pass the current archive gate.
+        let lifecycle_request_already_committed = match lifecycle_request_id {
+            Some(request_id) => self
+                .task_store
+                .get_control_request(request_id)
+                .await?
+                .is_some(),
+            None => false,
+        };
+        if !lifecycle_request_already_committed
+            && matches!(
+                &cmd,
+                Command::StageFederatedTrustBundle { .. }
+                    | Command::ActivateFederatedTrustBundle { .. }
+                    | Command::RetireFederatedTrustBundle { .. }
+                    | Command::AbortFederatedTrustBundle { .. }
+                    | Command::CreateFederatedTrustRotation { .. }
+                    | Command::AdvanceFederatedTrustRotation { .. }
+                    | Command::StageFederatedCertificateRotation { .. }
+                    | Command::CompleteFederatedCertificateRotation { .. }
+                    | Command::AbortFederatedCertificateRotation { .. }
+                    | Command::RollbackFederatedCertificateRotation { .. }
+            )
+        {
             let policies = self.task_store.list_audit_retention_policies().await?;
             for policy in policies {
                 let checkpoint = self

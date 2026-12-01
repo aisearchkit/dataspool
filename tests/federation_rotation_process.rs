@@ -2802,20 +2802,6 @@ async fn run_six_member_child() {
                 // idempotent instead of recomputing a newer checkpoint payload.
                 last_command = command.clone();
             } else if command == "revoke-auditor" {
-                let before_revoke = store
-                    .get_audit_archive_verification(&cluster, peer_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                eprintln!(
-                    "pre-revoke archive state cluster={cluster} status={} error={:?} key_id={:?}",
-                    before_revoke.status,
-                    before_revoke.error,
-                    before_revoke
-                        .independent_attestation
-                        .as_ref()
-                        .map(|attestation| attestation.key_id.as_str()),
-                );
                 let revoked = node
                     .propose(Command::RevokeAuditorTrustKey {
                         key_id: format!("process-auditor-key-{cluster}"),
@@ -2937,58 +2923,6 @@ async fn run_six_member_child() {
                 last_command = command;
             } else if let Some(timestamp) = command.strip_prefix("activate:") {
                 let activated_at: i64 = timestamp.parse().unwrap();
-                for policy in store.list_audit_retention_policies().await.unwrap() {
-                    let checkpoint = store
-                        .get_audit_archive_checkpoint(&policy.local_cluster_id)
-                        .await
-                        .unwrap();
-                    let ack = store
-                        .get_peer_audit_archive_ack(
-                            &policy.local_cluster_id,
-                            &policy.peer_cluster_id,
-                        )
-                        .await
-                        .unwrap();
-                    let verification = store
-                        .get_audit_archive_verification(
-                            &policy.local_cluster_id,
-                            &policy.peer_cluster_id,
-                        )
-                        .await
-                        .unwrap();
-                    let latest_required =
-                        store.latest_audit_index_requiring_archive().await.unwrap();
-                    let attestation_valid = match verification.as_ref() {
-                        Some(report) => {
-                            dataspool::archive_attestation::valid_or_not_required_with_raft_store(
-                                report,
-                                store.kv_store(),
-                            )
-                            .await
-                        }
-                        None => false,
-                    };
-                    eprintln!(
-                        "pre-activate audit gate cluster={cluster} pair={}:{} checkpoint={:?} ack={:?} verification_status={:?} attestation_valid={} latest_required={:?}",
-                        policy.local_cluster_id,
-                        policy.peer_cluster_id,
-                        checkpoint.as_ref().map(|value| value.through_log_index),
-                        ack.as_ref().map(|value| (
-                            value.through_log_index,
-                            value.peer_raft_log_index,
-                            value.acknowledged_at_ms,
-                            value.actor.clone()
-                        )),
-                        verification.as_ref().map(|value| (
-                            value.status.clone(),
-                            value.through_log_index,
-                            value.verified_at_ms,
-                            value.error.clone()
-                        )),
-                        attestation_valid,
-                        latest_required,
-                    );
-                }
                 let activated = node
                     .propose(Command::ActivateFederatedTrustBundle {
                         cluster_id: peer_id.into(),
