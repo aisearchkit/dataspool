@@ -1535,6 +1535,55 @@ async fn run_six_member_child() {
             .unwrap();
         }
         let command = std::fs::read_to_string(&control).unwrap_or_default();
+        if command != last_command && command == "capture-pre-auditor-snapshot" {
+            let snapshot = store.export_snapshot().await.unwrap();
+            let bytes = serde_json::to_vec(&snapshot).unwrap();
+            std::fs::write(
+                markers.join(format!("{cluster}.pre-auditor-snapshot-{member}.json")),
+                bytes,
+            )
+            .unwrap();
+            std::fs::write(
+                markers.join(format!("{cluster}.pre-auditor-snapshot-{member}.ready")),
+                b"captured",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command && command == "inject-stale-auditor-snapshot" {
+            let snapshot_bytes = std::fs::read(
+                markers.join(format!("{cluster}.pre-auditor-snapshot-{member}.json")),
+            )
+            .unwrap();
+            let snapshot: dataspool::task::TaskStoreSnapshot =
+                serde_json::from_slice(&snapshot_bytes).unwrap();
+            let anchor_path = markers.join(format!("{cluster}.auditor-recovery-anchor.json"));
+            let expected_sha = std::fs::read_to_string(
+                markers.join(format!("{cluster}.auditor-recovery-anchor.sha256")),
+            )
+            .unwrap();
+            let error = store
+                .replace_snapshot_with_external_anchor(snapshot, &anchor_path, expected_sha.trim())
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("snapshot Raft applied index differs")
+                    || error
+                        .to_string()
+                        .contains("snapshot Auditor Trust Store Raft index differs"),
+                "stale snapshot was not rejected by the independent trust recovery anchor: {error}"
+            );
+            std::fs::write(
+                markers.join(format!(
+                    "{cluster}.stale-snapshot-rejected-{member}-{process_id}"
+                )),
+                b"rollback-blocked",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
         if command != last_command
             && let Some(expected) = command.strip_prefix("verify-partial-recovery:")
         {
@@ -2391,6 +2440,25 @@ async fn run_six_member_child() {
                 node.trigger_snapshot_and_purge()
                     .await
                     .expect("snapshot committed auditor revocation before leader crash");
+                if node.is_current_leader().await {
+                    let anchor = store.export_retirement_restore_anchor().await.unwrap();
+                    let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+                    let digest = sha2::Sha256::digest(&anchor_bytes);
+                    let digest = digest
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    std::fs::write(
+                        markers.join(format!("{cluster}.auditor-recovery-anchor.json")),
+                        anchor_bytes,
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        markers.join(format!("{cluster}.auditor-recovery-anchor.sha256")),
+                        digest,
+                    )
+                    .unwrap();
+                }
                 std::fs::write(
                     markers.join(format!("{cluster}.auditor-lifecycle-committed")),
                     b"committed-and-snapshotted",
@@ -2550,9 +2618,22 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
     }
 
     for (cluster, _, control, children) in &mut groups {
+        write_control(control, "capture-pre-auditor-snapshot");
+        for member in 0..3 {
+            wait_for_file(
+                &markers.join(format!("{cluster}.pre-auditor-snapshot-{member}.ready")),
+                children,
+            )
+            .await;
+        }
         write_control(control, "auditor-lifecycle");
         wait_for_file(
             &markers.join(format!("{cluster}.auditor-lifecycle-committed")),
+            children,
+        )
+        .await;
+        wait_for_file(
+            &markers.join(format!("{cluster}.auditor-recovery-anchor.json")),
             children,
         )
         .await;
@@ -2633,6 +2714,21 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
             &mut group.3,
         )
         .await;
+    }
+
+    // Inject the pre-trust snapshot into every live process after restart.
+    // Each restore must fail before replacing durable metadata because the
+    // independent anchor pins the applied Raft index, revoked key and policy.
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "inject-stale-auditor-snapshot");
+        for member in 0..3 {
+            let pid = children[member].id();
+            wait_for_file(
+                &markers.join(format!("{cluster}.stale-snapshot-rejected-{member}-{pid}")),
+                children,
+            )
+            .await;
+        }
     }
 
     // Verify both surviving quorum members have applied the staged candidate,
