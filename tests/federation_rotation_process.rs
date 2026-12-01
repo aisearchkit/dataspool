@@ -1581,7 +1581,10 @@ async fn run_six_member_child() {
                         .contains("snapshot Auditor Trust Store Raft index differs")
                     || error
                         .to_string()
-                        .contains("snapshot rollback would move audit archive watermark backwards"),
+                        .contains("snapshot rollback would move audit archive watermark backwards")
+                    || error.to_string().contains(
+                        "snapshot is missing or changed a committed audit retention policy"
+                    ),
                 "stale snapshot was not rejected by the independent trust recovery anchor: {error}"
             );
             std::fs::write(
