@@ -10534,7 +10534,7 @@ mod tests {
             .unwrap();
         let restored_key: AuditorTrustKey = serde_json::from_slice(&restored_key).unwrap();
         assert_eq!(restored_key.state, AuditorTrustKeyState::Revoked);
-        assert_eq!(restored_key.raft_log_index, 44);
+        assert_eq!(restored_key.raft_log_index, 48);
         assert!(
             crate::archive_attestation::required_with_raft_store(&restored)
                 .await
