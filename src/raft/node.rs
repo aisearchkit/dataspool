@@ -1165,6 +1165,36 @@ mod cluster_tests {
             .await
             .unwrap();
         assert!(activated_guard.success, "{}", activated_guard.message);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut replicated = true;
+                for store in &stores {
+                    let value = store
+                        .get_cf(
+                            crate::storage::cf::META,
+                            b"auditor_trust_key:quorum-guard-auditor",
+                        )
+                        .await
+                        .unwrap();
+                    let Some(value) = value else {
+                        replicated = false;
+                        break;
+                    };
+                    let key: crate::archive_attestation::AuditorTrustKey =
+                        serde_json::from_slice(&value).unwrap();
+                    if key.state != crate::archive_attestation::AuditorTrustKeyState::Active {
+                        replicated = false;
+                        break;
+                    }
+                }
+                if replicated {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("active auditor key must replicate to every member before partition");
 
         // Remove every inter-member path and verify that the current leader
         // cannot report a quorum-confirmed read. This is distinct from a
