@@ -16,6 +16,7 @@ use dataspool::{
     task::TaskStore,
 };
 use openraft::BasicNode;
+use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
