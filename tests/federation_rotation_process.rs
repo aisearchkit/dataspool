@@ -1657,9 +1657,73 @@ async fn run_six_member_child() {
                 "{}",
                 ack.message
             );
+            let prune = node
+                .propose(Command::PruneAuditEvents {
+                    source_cluster_id: cluster.clone(),
+                    peer_cluster_id: peer_id.into(),
+                    through_log_index: checkpoint.through_log_index,
+                    at_ms: chrono::Utc::now().timestamp_millis(),
+                    request_id: format!("revoked-auditor-prune-{cluster}"),
+                    actor: "process-security-admin".into(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                !prune.success,
+                "revoked archive attestation must prevent audit pruning"
+            );
+            assert!(
+                prune.message.contains("fresh matching WORM verification"),
+                "unexpected prune rejection: {}",
+                prune.message
+            );
+            let retention_enable = node
+                .propose(Command::EnableBilateralAuditRetention {
+                    local_cluster_id: cluster.clone(),
+                    peer_cluster_id: format!("{peer_id}-retention-probe"),
+                    at_ms: chrono::Utc::now().timestamp_millis(),
+                    request_id: format!("revoked-auditor-retention-enable-{cluster}"),
+                    actor: "process-security-approver".into(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                !retention_enable.success,
+                "revoked archive attestation must prevent enabling a new retention policy"
+            );
+            assert!(
+                retention_enable
+                    .message
+                    .contains("fresh successful external WORM verification"),
+                "unexpected retention rejection: {}",
+                retention_enable.message
+            );
+            let ca_lifecycle = node
+                .propose(Command::StageFederatedTrustBundle {
+                    cluster_id: peer_id.into(),
+                    current_fingerprint: NEW_CA_FINGERPRINT.into(),
+                    bundle_pem: String::from_utf8(ROTATION_CA.to_vec()).unwrap(),
+                    bundle_fingerprint: OLD_FINGERPRINT_CA.into(),
+                    at_ms: chrono::Utc::now().timestamp_millis(),
+                    request_id: format!("revoked-auditor-ca-stage-{cluster}"),
+                    actor: "process-security-admin".into(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                !ca_lifecycle.success,
+                "revoked archive attestation must prevent CA lifecycle changes"
+            );
+            assert!(
+                ca_lifecycle
+                    .message
+                    .contains("bilateral audit archive proof is missing or inconsistent"),
+                "unexpected CA lifecycle rejection: {}",
+                ca_lifecycle.message
+            );
             std::fs::write(
                 markers.join(format!("{cluster}.historical-signature-replay-rejected")),
-                b"rejected",
+                b"ack-prune-ca-lifecycle-rejected-after-revocation",
             )
             .unwrap();
             last_command = command.clone();
@@ -2474,7 +2538,11 @@ async fn run_six_member_child() {
                 )
                 .unwrap();
                 last_command = command;
-            } else if command == "auditor-lifecycle" {
+            } else if command == "auditor-lifecycle"
+                && !markers
+                    .join(format!("{cluster}.auditor-lifecycle-committed"))
+                    .exists()
+            {
                 use base64::Engine as _;
                 let key_id = format!("process-auditor-key-{cluster}");
                 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -2514,6 +2582,30 @@ async fn run_six_member_child() {
                         .expect("commit auditor trust lifecycle through Raft");
                     assert!(result.success, "{}", result.message);
                 }
+                // A second registered peer pair is prepared with its own valid
+                // signed proof and ACK. Its retention policy is intentionally
+                // left disabled until after key revocation, when enablement must
+                // fail on the now-invalidated proof.
+                let retention_probe_peer_id = format!("{peer_id}-retention-probe");
+                let mut retention_probe_peer =
+                    store.get_federated_cluster(peer_id).await.unwrap().unwrap();
+                retention_probe_peer.cluster_id = retention_probe_peer_id.clone();
+                retention_probe_peer.endpoint = "https://127.0.0.1:2".into();
+                retention_probe_peer.identity_fingerprint = format!("{:064x}", 2);
+                let registered_probe_peer = node
+                    .propose(Command::UpsertFederatedCluster {
+                        cluster: retention_probe_peer,
+                        request_id: format!("register-{retention_probe_peer_id}"),
+                        actor: "process-security-admin".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    registered_probe_peer.success,
+                    "{}",
+                    registered_probe_peer.message
+                );
+
                 let manifest_id =
                     format!("https://archive.example/{cluster}/manifest.json?versionId=auditor-v1");
                 let events = store.list_all_audit_events().await.unwrap();
@@ -2562,6 +2654,8 @@ async fn run_six_member_child() {
                     raft_log_index: 0,
                     independent_attestation: None,
                 };
+                // These are signed fixture claims for Raft policy validation;
+                // this process E2E does not contact AWS/GCP or provision cloud resources.
                 let mut attestation =
                     dataspool::archive_attestation::IndependentArchiveAttestation {
                         version: 1,
@@ -2599,6 +2693,21 @@ async fn run_six_member_child() {
                 attestation.signature = base64::engine::general_purpose::STANDARD
                     .encode(signing_key.sign(&signing_payload).as_ref());
                 report.independent_attestation = Some(attestation);
+                let mut retention_probe_report = report.clone();
+                retention_probe_report.peer_cluster_id = retention_probe_peer_id.clone();
+                let mut retention_probe_attestation = retention_probe_report
+                    .independent_attestation
+                    .clone()
+                    .unwrap();
+                retention_probe_attestation.signature.clear();
+                let retention_probe_payload = dataspool::archive_attestation::signing_payload(
+                    &retention_probe_report,
+                    &retention_probe_attestation,
+                )
+                .unwrap();
+                retention_probe_attestation.signature = base64::engine::general_purpose::STANDARD
+                    .encode(signing_key.sign(&retention_probe_payload).as_ref());
+                retention_probe_report.independent_attestation = Some(retention_probe_attestation);
                 std::fs::write(
                     markers.join(format!("{cluster}.historical-signed-report.json")),
                     serde_json::to_vec(&report).unwrap(),
@@ -2613,23 +2722,96 @@ async fn run_six_member_child() {
                     .await
                     .unwrap();
                 assert!(verification.success, "{}", verification.message);
+                let probe_verification = node
+                    .propose(Command::RecordAuditArchiveVerification {
+                        report: Box::new(retention_probe_report),
+                        request_id: format!("auditor-verification-{cluster}-retention-probe"),
+                        actor: "system:audit-archive-verifier".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(probe_verification.success, "{}", probe_verification.message);
                 let committed = store
                     .get_audit_archive_verification(&cluster, peer_id)
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(committed.status, "verified", "{:?}", committed.error);
-
-                let revoke = node
+                let checkpoint = store
+                    .get_audit_archive_checkpoint(&cluster)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let acknowledged_at_ms = chrono::Utc::now().timestamp_millis();
+                let ack = node
+                    .propose(Command::AcknowledgePeerAuditArchive {
+                        source_cluster_id: cluster.clone(),
+                        peer_cluster_id: peer_id.into(),
+                        through_log_index: checkpoint.through_log_index,
+                        sha256: checkpoint.sha256.clone(),
+                        manifest_id: checkpoint.manifest_id.clone(),
+                        peer_raft_log_index: 1,
+                        at_ms: acknowledged_at_ms,
+                        request_id: format!("auditor-peer-ack-{cluster}"),
+                        actor: format!("federation-peer:{peer_id}"),
+                    })
+                    .await
+                    .unwrap();
+                assert!(ack.success, "{}", ack.message);
+                let probe_ack = node
+                    .propose(Command::AcknowledgePeerAuditArchive {
+                        source_cluster_id: cluster.clone(),
+                        peer_cluster_id: retention_probe_peer_id.clone(),
+                        through_log_index: checkpoint.through_log_index,
+                        sha256: checkpoint.sha256.clone(),
+                        manifest_id: checkpoint.manifest_id.clone(),
+                        peer_raft_log_index: 2,
+                        at_ms: acknowledged_at_ms,
+                        request_id: format!("auditor-peer-ack-{cluster}-retention-probe"),
+                        actor: format!("federation-peer:{retention_probe_peer_id}"),
+                    })
+                    .await
+                    .unwrap();
+                assert!(probe_ack.success, "{}", probe_ack.message);
+                let retention = node
+                    .propose(Command::EnableBilateralAuditRetention {
+                        local_cluster_id: cluster.clone(),
+                        peer_cluster_id: peer_id.into(),
+                        at_ms: acknowledged_at_ms + 1,
+                        request_id: format!("auditor-retention-enable-{cluster}"),
+                        actor: "process-security-approver".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(retention.success, "{}", retention.message);
+                let committed_policy = store
+                    .get_audit_retention_policy(&cluster, peer_id)
+                    .await
+                    .unwrap()
+                    .expect("valid bilateral archive proof must persist retention policy");
+                assert!(committed_policy.raft_log_index > 0);
+                std::fs::write(
+                    markers.join(format!("{cluster}.auditor-lifecycle-committed")),
+                    b"active-key-verified-acknowledged-retention-enabled",
+                )
+                .unwrap();
+                last_command = command;
+            } else if command == "auditor-lifecycle" {
+                // A Stage-leader restart may observe the last control command
+                // again. The committed marker makes this multi-command setup
+                // idempotent instead of recomputing a newer checkpoint payload.
+                last_command = command.clone();
+            } else if command == "revoke-auditor" {
+                let revoked = node
                     .propose(Command::RevokeAuditorTrustKey {
-                        key_id: key_id.clone(),
-                        at_ms: verified_at_ms + 2,
-                        request_id: format!("revoke-{key_id}"),
+                        key_id: format!("process-auditor-key-{cluster}"),
+                        at_ms: chrono::Utc::now().timestamp_millis(),
+                        request_id: format!("revoke-process-auditor-key-{cluster}"),
                         actor: "process-security-admin".into(),
                     })
                     .await
                     .unwrap();
-                assert!(revoke.success, "{}", revoke.message);
+                assert!(revoked.success, "{}", revoked.message);
                 let invalidated = store
                     .get_audit_archive_verification(&cluster, peer_id)
                     .await
@@ -2637,9 +2819,22 @@ async fn run_six_member_child() {
                     .unwrap();
                 assert_eq!(invalidated.status, "failed");
                 assert!(invalidated.error.unwrap().contains("was revoked"));
-                node.trigger_snapshot_and_purge()
+                let probe_invalidated = store
+                    .get_audit_archive_verification(&cluster, &format!("{peer_id}-retention-probe"))
                     .await
-                    .expect("snapshot committed auditor revocation before leader crash");
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(probe_invalidated.status, "failed");
+                assert!(
+                    probe_invalidated
+                        .error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("was revoked")
+                );
+                node.trigger_snapshot_and_purge().await.expect(
+                    "snapshot committed auditor revocation before stale snapshot injection",
+                );
                 if node.is_current_leader().await {
                     let anchor = store.export_retirement_restore_anchor().await.unwrap();
                     let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
@@ -2660,8 +2855,8 @@ async fn run_six_member_child() {
                     .unwrap();
                 }
                 std::fs::write(
-                    markers.join(format!("{cluster}.auditor-lifecycle-committed")),
-                    b"committed-and-snapshotted",
+                    markers.join(format!("{cluster}.auditor-revocation-committed")),
+                    b"revoked-and-snapshotted",
                 )
                 .unwrap();
                 last_command = command;
@@ -2826,27 +3021,11 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
             )
             .await;
         }
-        write_control(control, "auditor-lifecycle");
-        wait_for_file(
-            &markers.join(format!("{cluster}.auditor-lifecycle-committed")),
-            children,
-        )
-        .await;
-        wait_for_file(
-            &markers.join(format!("{cluster}.auditor-recovery-anchor.json")),
-            children,
-        )
-        .await;
-        for member in 0..3 {
-            let pid = children[member].id();
-            wait_for_file(
-                &markers.join(format!("{cluster}.auditor-revoked-{member}-{pid}")),
-                children,
-            )
-            .await;
-        }
     }
 
+    // Stage the CA before enabling audit retention so the archive checkpoint
+    // can cover this business event. Later CA transitions must remain allowed
+    // while the signed archive proof is still valid.
     for (cluster, _, control, children) in &mut groups {
         write_control(control, "stage");
         wait_for_file(
@@ -2855,10 +3034,11 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
         )
         .await;
     }
+
     for (cluster, _, control, children) in &mut groups {
-        write_control(control, "replay-historical-attestation");
+        write_control(control, "auditor-lifecycle");
         wait_for_file(
-            &markers.join(format!("{cluster}.historical-signature-replay-rejected")),
+            &markers.join(format!("{cluster}.auditor-lifecycle-committed")),
             children,
         )
         .await;
@@ -2918,26 +3098,6 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
             &mut group.3,
         )
         .await;
-        wait_for_file(
-            &markers.join(format!("{cluster}.auditor-revoked-{member}-{pid}")),
-            &mut group.3,
-        )
-        .await;
-    }
-
-    // Inject the pre-trust snapshot into every live process after restart.
-    // Each restore must fail before replacing durable metadata because the
-    // independent anchor pins the applied Raft index, revoked key and policy.
-    for (cluster, _, control, children) in &mut groups {
-        write_control(control, "inject-stale-auditor-snapshot");
-        for member in 0..3 {
-            let pid = children[member].id();
-            wait_for_file(
-                &markers.join(format!("{cluster}.stale-snapshot-rejected-{member}-{pid}")),
-                children,
-            )
-            .await;
-        }
     }
 
     // Verify both surviving quorum members have applied the staged candidate,
@@ -3032,6 +3192,51 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
             .await;
         }
     }
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "revoke-auditor");
+        wait_for_file(
+            &markers.join(format!("{cluster}.auditor-revocation-committed")),
+            children,
+        )
+        .await;
+        wait_for_file(
+            &markers.join(format!("{cluster}.auditor-recovery-anchor.json")),
+            children,
+        )
+        .await;
+        for member in 0..3 {
+            let pid = children[member].id();
+            wait_for_file(
+                &markers.join(format!("{cluster}.auditor-revoked-{member}-{pid}")),
+                children,
+            )
+            .await;
+        }
+    }
+
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "replay-historical-attestation");
+        wait_for_file(
+            &markers.join(format!("{cluster}.historical-signature-replay-rejected")),
+            children,
+        )
+        .await;
+    }
+
+    // The pre-trust snapshot must be rejected by every live process after the
+    // revocation anchor has been durably exported.
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "inject-stale-auditor-snapshot");
+        for member in 0..3 {
+            let pid = children[member].id();
+            wait_for_file(
+                &markers.join(format!("{cluster}.stale-snapshot-rejected-{member}-{pid}")),
+                children,
+            )
+            .await;
+        }
+    }
+
     for (_, _, _, children) in &mut groups {
         for child in children {
             if child.try_wait().unwrap().is_none() {
