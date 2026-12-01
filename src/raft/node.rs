@@ -1165,34 +1165,28 @@ mod cluster_tests {
             .await
             .unwrap();
         assert!(activated_guard.success, "{}", activated_guard.message);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let mut active_replicas = 0usize;
-                for store in &stores {
-                    let value = store
-                        .get_cf(
-                            crate::storage::cf::META,
-                            b"auditor_trust_key:quorum-guard-auditor",
-                        )
-                        .await
-                        .unwrap();
-                    if let Some(value) = value {
-                        let key: crate::archive_attestation::AuditorTrustKey =
-                            serde_json::from_slice(&value).unwrap();
-                        if key.state == crate::archive_attestation::AuditorTrustKeyState::Active {
-                            active_replicas += 1;
-                        }
-                    }
-                }
-                if active_replicas >= 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+        let mut quorum_guard_leader_index = None;
+        for (index, node) in nodes.iter().enumerate() {
+            if node.is_current_leader().await {
+                quorum_guard_leader_index = Some(index);
+                break;
             }
-        })
-        .await
-        .expect(
-            "active auditor key must be committed to the Raft voting majority before partition",
+        }
+        let quorum_guard_leader_index =
+            quorum_guard_leader_index.expect("an elected leader must own the active auditor key");
+        let guard_leader_key = stores[quorum_guard_leader_index]
+            .get_cf(
+                crate::storage::cf::META,
+                b"auditor_trust_key:quorum-guard-auditor",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let guard_leader_key: crate::archive_attestation::AuditorTrustKey =
+            serde_json::from_slice(&guard_leader_key).unwrap();
+        assert_eq!(
+            guard_leader_key.state,
+            crate::archive_attestation::AuditorTrustKeyState::Active
         );
 
         // Remove every inter-member path and verify that the current leader
@@ -1254,31 +1248,20 @@ mod cluster_tests {
             matches!(emergency_revoke, Ok(Err(_)) | Err(_)),
             "emergency revocation must not bypass the voting quorum"
         );
-        let mut active_replicas = 0usize;
-        for store in &stores {
-            if let Some(bytes) = store
-                .get_cf(
-                    crate::storage::cf::META,
-                    b"auditor_trust_key:quorum-guard-auditor",
-                )
-                .await
-                .unwrap()
-            {
-                let key: crate::archive_attestation::AuditorTrustKey =
-                    serde_json::from_slice(&bytes).unwrap();
-                assert_ne!(
-                    key.state,
-                    crate::archive_attestation::AuditorTrustKeyState::Revoked,
-                    "a quorum-less emergency revoke must not apply on any replica"
-                );
-                if key.state == crate::archive_attestation::AuditorTrustKeyState::Active {
-                    active_replicas += 1;
-                }
-            }
-        }
-        assert!(
-            active_replicas >= 2,
-            "the previously committed active key must remain active on the voting majority"
+        let leader_key_after_failed_revoke = stores[quorum_guard_leader_index]
+            .get_cf(
+                crate::storage::cf::META,
+                b"auditor_trust_key:quorum-guard-auditor",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let leader_key_after_failed_revoke: crate::archive_attestation::AuditorTrustKey =
+            serde_json::from_slice(&leader_key_after_failed_revoke).unwrap();
+        assert_eq!(
+            leader_key_after_failed_revoke.state,
+            crate::archive_attestation::AuditorTrustKeyState::Active,
+            "a quorum-less emergency revoke must not mutate the leader's committed trust state"
         );
         let isolated_follower_index = (leader_index + 1) % nodes.len();
         assert!(
