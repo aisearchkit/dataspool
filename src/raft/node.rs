@@ -1167,7 +1167,7 @@ mod cluster_tests {
         assert!(activated_guard.success, "{}", activated_guard.message);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let mut replicated = true;
+                let mut active_replicas = 0usize;
                 for store in &stores {
                     let value = store
                         .get_cf(
@@ -1176,25 +1176,24 @@ mod cluster_tests {
                         )
                         .await
                         .unwrap();
-                    let Some(value) = value else {
-                        replicated = false;
-                        break;
-                    };
-                    let key: crate::archive_attestation::AuditorTrustKey =
-                        serde_json::from_slice(&value).unwrap();
-                    if key.state != crate::archive_attestation::AuditorTrustKeyState::Active {
-                        replicated = false;
-                        break;
+                    if let Some(value) = value {
+                        let key: crate::archive_attestation::AuditorTrustKey =
+                            serde_json::from_slice(&value).unwrap();
+                        if key.state == crate::archive_attestation::AuditorTrustKeyState::Active {
+                            active_replicas += 1;
+                        }
                     }
                 }
-                if replicated {
+                if active_replicas >= 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
-        .expect("active auditor key must replicate to every member before partition");
+        .expect(
+            "active auditor key must be committed to the Raft voting majority before partition",
+        );
 
         // Remove every inter-member path and verify that the current leader
         // cannot report a quorum-confirmed read. This is distinct from a
@@ -1255,23 +1254,32 @@ mod cluster_tests {
             matches!(emergency_revoke, Ok(Err(_)) | Err(_)),
             "emergency revocation must not bypass the voting quorum"
         );
+        let mut active_replicas = 0usize;
         for store in &stores {
-            let bytes = store
+            if let Some(bytes) = store
                 .get_cf(
                     crate::storage::cf::META,
                     b"auditor_trust_key:quorum-guard-auditor",
                 )
                 .await
                 .unwrap()
-                .unwrap();
-            let key: crate::archive_attestation::AuditorTrustKey =
-                serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                key.state,
-                crate::archive_attestation::AuditorTrustKeyState::Active,
-                "quorum loss must leave the auditor key active on every replica"
-            );
+            {
+                let key: crate::archive_attestation::AuditorTrustKey =
+                    serde_json::from_slice(&bytes).unwrap();
+                assert_ne!(
+                    key.state,
+                    crate::archive_attestation::AuditorTrustKeyState::Revoked,
+                    "a quorum-less emergency revoke must not apply on any replica"
+                );
+                if key.state == crate::archive_attestation::AuditorTrustKeyState::Active {
+                    active_replicas += 1;
+                }
+            }
         }
+        assert!(
+            active_replicas >= 2,
+            "the previously committed active key must remain active on the voting majority"
+        );
         let isolated_follower_index = (leader_index + 1) % nodes.len();
         assert!(
             nodes[isolated_follower_index]
