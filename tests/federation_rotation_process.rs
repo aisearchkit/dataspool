@@ -2802,6 +2802,20 @@ async fn run_six_member_child() {
                 // idempotent instead of recomputing a newer checkpoint payload.
                 last_command = command.clone();
             } else if command == "revoke-auditor" {
+                let before_revoke = store
+                    .get_audit_archive_verification(&cluster, peer_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                eprintln!(
+                    "pre-revoke archive state cluster={cluster} status={} error={:?} key_id={:?}",
+                    before_revoke.status,
+                    before_revoke.error,
+                    before_revoke
+                        .independent_attestation
+                        .as_ref()
+                        .map(|attestation| attestation.key_id.as_str()),
+                );
                 let revoked = node
                     .propose(Command::RevokeAuditorTrustKey {
                         key_id: format!("process-auditor-key-{cluster}"),
@@ -2818,7 +2832,11 @@ async fn run_six_member_child() {
                     .unwrap()
                     .unwrap();
                 assert_eq!(invalidated.status, "failed");
-                assert!(invalidated.error.unwrap().contains("was revoked"));
+                let invalidation_error = invalidated.error.unwrap_or_default();
+                assert!(
+                    invalidation_error.contains("was revoked"),
+                    "unexpected post-revocation archive error: {invalidation_error}"
+                );
                 let probe_invalidated = store
                     .get_audit_archive_verification(&cluster, &format!("{peer_id}-retention-probe"))
                     .await
