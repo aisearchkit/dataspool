@@ -36,9 +36,14 @@ fn applied_raft_log_index_from_bytes(bytes: Option<&[u8]>) -> Result<u64> {
     };
     let state: serde_json::Value = serde_json::from_slice(bytes)?;
     let Some(last_applied) = state.get("last_applied_log") else {
-        return Err(crate::error::DatspoolError::Configuration(
-            "persisted Raft applied-state marker is missing last_applied_log; refusing recovery anchor".into(),
-        ));
+        // Older test/backup markers used a scalar `last_applied` field.
+        // Preserve its monotonic index rather than silently treating it as zero.
+        return state
+            .get("last_applied")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| crate::error::DatspoolError::Configuration(
+                "persisted Raft applied-state marker is missing a valid applied log index; refusing recovery anchor".into(),
+            ));
     };
     if last_applied.is_null() {
         return Ok(0);
