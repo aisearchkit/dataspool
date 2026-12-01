@@ -127,6 +127,10 @@ Trust Rotation Operator UI 位于 `web/trust-rotations.html`，由 Axum 内嵌�
 
 新增/更新技能后运行 `python3 scripts/check_agent_skills.py`，检查 frontmatter、500 行限制和本地引用；CI 自动执行该检查。技能中的 Rust 1.97.1 版本信息只是上游资料快照，Dataspool 必须以自身 toolchain/MSRV 和 `Cargo.lock` 为准。
 
+## 5.5 阶段规划与范围收敛
+
+项目阶段的业务交付优先级、验收范围、结束标准，以及 Phase 2.9 收尾和 Phase 3.0 启动顺序，统一记录在 [`docs/development-roadmap.md`](docs/development-roadmap.md)。所有开发阶段必须遵守其中的范围收敛规则；不得为了证明基础设施能力而无限追加测试场景。
+
 ## 6. 配置文件规范
 
 ### 5.1 集群配置示例 (config/dataspool-cluster.yaml)
