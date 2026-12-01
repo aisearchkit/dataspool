@@ -22,7 +22,7 @@ trap 'rm -rf "$workdir"' EXIT
 anchor="$workdir/retirement-anchor.json"
 curl -fsS -H "Authorization: Bearer ${DATASPOOL_TOKEN}" \
   "${DATASPOOL_URL%/}/api/v1/federation/retirement-anchor" > "$anchor"
-jq -e '.version == 3 and (.clusters | type == "object") and (.audit_archive_watermarks | type == "object") and (.audit_archive_proofs | type == "object") and all(.audit_archive_proofs[]; test("^[0-9a-f]{64}$")) and all(.audit_archive_watermarks[]; type == "number") and (.sha256 | test("^[0-9a-f]{64}$"))' "$anchor" >/dev/null
+jq -e '.version == 4 and (.auditor_trust_proofs | type == "object") and (.auditor_trust_raft_index | type == "number") and (.last_raft_log_index | type == "number") and (.auditor_policy_proof == null or (.auditor_policy_proof | test("^[0-9a-f]{64}$"))) and all(.auditor_trust_proofs[]; test("^[0-9a-f]{64}$")) and (.clusters | type == "object") and (.audit_archive_watermarks | type == "object") and (.audit_archive_proofs | type == "object") and all(.audit_archive_proofs[]; test("^[0-9a-f]{64}$")) and all(.audit_archive_watermarks[]; type == "number") and (.sha256 | test("^[0-9a-f]{64}$"))' "$anchor" >/dev/null
 
 digest="$(sha256sum "$anchor" | awk '{print $1}')"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"

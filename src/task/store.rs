@@ -30,6 +30,35 @@ fn default_audit_outcome() -> String {
     "committed".to_string()
 }
 
+fn applied_raft_log_index_from_bytes(bytes: Option<&[u8]>) -> Result<u64> {
+    let Some(bytes) = bytes else {
+        return Ok(0);
+    };
+    let state: serde_json::Value = serde_json::from_slice(bytes)?;
+    let Some(last_applied) = state.get("last_applied_log") else {
+        return Err(crate::error::DatspoolError::Configuration(
+            "persisted Raft applied-state marker is missing last_applied_log; refusing recovery anchor".into(),
+        ));
+    };
+    if last_applied.is_null() {
+        return Ok(0);
+    }
+    last_applied
+        .get("index")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| crate::error::DatspoolError::Configuration(
+            "persisted Raft applied-state marker has an invalid log index; refusing recovery anchor".into(),
+        ))
+}
+
+fn applied_raft_log_index(metadata: &[(Vec<u8>, Vec<u8>)]) -> Result<u64> {
+    let bytes = metadata
+        .iter()
+        .find(|(key, _)| key.as_slice() == b"system:raft_applied_state")
+        .map(|(_, value)| value.as_slice());
+    applied_raft_log_index_from_bytes(bytes)
+}
+
 /// Raft-committed proof that this cluster's audit stream is durably archived.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct AuditArchiveCheckpoint {
@@ -64,6 +93,18 @@ pub struct RetirementRestoreAnchor {
     pub audit_archive_watermarks: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
     pub audit_archive_proofs: std::collections::BTreeMap<String, String>,
+    /// Digests of the latest committed auditor trust-key records, including revoked tombstones.
+    #[serde(default)]
+    pub auditor_trust_proofs: std::collections::BTreeMap<String, String>,
+    /// Highest Raft index observed in the auditor trust store and policy.
+    #[serde(default)]
+    pub auditor_trust_raft_index: u64,
+    /// Last applied cluster Raft log index at anchor export time.
+    #[serde(default)]
+    pub last_raft_log_index: u64,
+    /// Digest of the committed auditor policy, including attestation_required.
+    #[serde(default)]
+    pub auditor_policy_proof: Option<String>,
     pub sha256: String,
 }
 
@@ -137,6 +178,12 @@ struct SnapshotRetirementManifest {
     audit_retention_sha256: String,
     #[serde(default)]
     audit_retention_enabled: bool,
+    #[serde(default)]
+    auditor_trust_sha256: String,
+    #[serde(default)]
+    auditor_trust_raft_index: u64,
+    #[serde(default)]
+    last_raft_log_index: u64,
 }
 
 /// Current task-level SLA status. Alerts are derived, never independently persisted.
@@ -588,17 +635,71 @@ impl<S: KvStore> TaskStore<S> {
                     .into(),
             ));
         }
+        let mut auditor_trust_proofs = std::collections::BTreeMap::new();
+        let mut auditor_trust_raft_index = 0u64;
+        for (key, value) in self
+            .store
+            .prefix_scan_cf(cf::META, b"auditor_trust_key:")
+            .await?
+        {
+            let record: crate::archive_attestation::AuditorTrustKey =
+                serde_json::from_slice(&value)?;
+            let key = String::from_utf8_lossy(&key).into_owned();
+            if key != format!("auditor_trust_key:{}", record.key_id) || record.raft_log_index == 0 {
+                return Err(crate::error::DatspoolError::Configuration("auditor trust record identity or Raft index is invalid while exporting recovery anchor".into()));
+            }
+            auditor_trust_raft_index = auditor_trust_raft_index.max(record.raft_log_index);
+            let digest = sha2::Sha256::digest(&value);
+            auditor_trust_proofs.insert(
+                key,
+                digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            );
+        }
+        let auditor_policy_proof = self
+            .store
+            .get_cf(cf::META, b"auditor_trust_policy:v1")
+            .await?
+            .map(|value| {
+                let policy: crate::archive_attestation::AuditorTrustPolicy =
+                    serde_json::from_slice(&value)?;
+                if policy.raft_log_index == 0 {
+                    return Err(crate::error::DatspoolError::Configuration(
+                        "auditor trust policy has no committed Raft index".into(),
+                    ));
+                }
+                auditor_trust_raft_index = auditor_trust_raft_index.max(policy.raft_log_index);
+                let digest = sha2::Sha256::digest(&value);
+                Ok::<String, crate::error::DatspoolError>(
+                    digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+                )
+            })
+            .transpose()?;
+        let applied_state = self
+            .store
+            .get_cf(cf::META, b"system:raft_applied_state")
+            .await?;
+        let last_raft_log_index = applied_raft_log_index_from_bytes(
+            applied_state.as_deref().map(|value| value.as_ref()),
+        )?;
         let canonical = serde_json::to_vec(&(
             clusters.clone(),
             audit_archive_watermarks.clone(),
             audit_archive_proofs.clone(),
+            auditor_trust_proofs.clone(),
+            auditor_trust_raft_index,
+            last_raft_log_index,
+            auditor_policy_proof.clone(),
         ))?;
         let digest = sha2::Sha256::digest(canonical);
         Ok(RetirementRestoreAnchor {
-            version: 3,
+            version: 4,
             clusters,
             audit_archive_watermarks,
             audit_archive_proofs,
+            auditor_trust_proofs,
+            auditor_trust_raft_index,
+            last_raft_log_index,
+            auditor_policy_proof,
             sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
         })
     }
@@ -1621,6 +1722,34 @@ impl<S: KvStore> TaskStore<S> {
         let retention_enabled = retention_state
             .iter()
             .any(|(key, _)| key.starts_with(b"audit_archive:policy:"));
+        let mut auditor_trust_state: Vec<(Vec<u8>, Vec<u8>)> = metadata
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with(b"auditor_trust_key:")
+                    || key.as_slice() == b"auditor_trust_policy:v1"
+            })
+            .cloned()
+            .collect();
+        auditor_trust_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let auditor_trust_sha256 = sha2::Sha256::digest(serde_json::to_vec(&auditor_trust_state)?);
+        let auditor_trust_sha256 = auditor_trust_sha256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let auditor_trust_raft_index =
+            auditor_trust_state
+                .iter()
+                .try_fold(0u64, |highest, (key, value)| -> Result<u64> {
+                    if key.starts_with(b"auditor_trust_key:") {
+                        let record: crate::archive_attestation::AuditorTrustKey =
+                            serde_json::from_slice(value)?;
+                        Ok(highest.max(record.raft_log_index))
+                    } else {
+                        let policy: crate::archive_attestation::AuditorTrustPolicy =
+                            serde_json::from_slice(value)?;
+                        Ok(highest.max(policy.raft_log_index))
+                    }
+                })?;
         let manifest = SnapshotRetirementManifest {
             version: 1,
             sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
@@ -1630,6 +1759,9 @@ impl<S: KvStore> TaskStore<S> {
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
             audit_retention_enabled: retention_enabled,
+            auditor_trust_sha256,
+            auditor_trust_raft_index,
+            last_raft_log_index: applied_raft_log_index(&metadata)?,
         };
         metadata.retain(|(key, _)| key.as_slice() != b"system:retirement_manifest");
         metadata.push((
@@ -1809,6 +1941,43 @@ impl<S: KvStore> TaskStore<S> {
                 )));
             }
         }
+        let mut incoming_auditor_trust_proofs = std::collections::BTreeMap::<String, String>::new();
+        let mut incoming_auditor_trust_index = 0u64;
+        let mut incoming_auditor_policy_proof = None;
+        for (key, value) in &snapshot.metadata {
+            if key.starts_with(b"auditor_trust_key:") {
+                let record: crate::archive_attestation::AuditorTrustKey =
+                    serde_json::from_slice(value)?;
+                let key_text = String::from_utf8_lossy(key).into_owned();
+                if key_text != format!("auditor_trust_key:{}", record.key_id)
+                    || record.raft_log_index == 0
+                {
+                    return Err(crate::error::DatspoolError::Configuration("snapshot auditor trust key identity or Raft index is invalid; refusing restore".into()));
+                }
+                incoming_auditor_trust_index =
+                    incoming_auditor_trust_index.max(record.raft_log_index);
+                let digest = sha2::Sha256::digest(value);
+                incoming_auditor_trust_proofs.insert(
+                    key_text,
+                    digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+                );
+            } else if key.as_slice() == b"auditor_trust_policy:v1" {
+                let policy: crate::archive_attestation::AuditorTrustPolicy =
+                    serde_json::from_slice(value)?;
+                if policy.raft_log_index == 0 {
+                    return Err(crate::error::DatspoolError::Configuration("snapshot auditor trust policy has no committed Raft index; refusing restore".into()));
+                }
+                incoming_auditor_trust_index =
+                    incoming_auditor_trust_index.max(policy.raft_log_index);
+                let digest = sha2::Sha256::digest(value);
+                incoming_auditor_policy_proof = Some(
+                    digest
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                );
+            }
+        }
         let mut incoming_archive_watermarks = std::collections::BTreeMap::<String, u64>::new();
         let mut incoming_archive_proofs = std::collections::BTreeMap::<String, String>::new();
         for (key, value) in &snapshot.metadata {
@@ -1907,8 +2076,27 @@ impl<S: KvStore> TaskStore<S> {
             let enabled = retention_state
                 .iter()
                 .any(|(key, _)| key.starts_with(b"audit_archive:policy:"));
+            let mut trust_state: Vec<(Vec<u8>, Vec<u8>)> = snapshot
+                .metadata
+                .iter()
+                .filter(|(key, _)| {
+                    key.starts_with(b"auditor_trust_key:")
+                        || key.as_slice() == b"auditor_trust_policy:v1"
+                })
+                .cloned()
+                .collect();
+            trust_state.sort_by(|a, b| a.0.cmp(&b.0));
+            let trust_digest = sha2::Sha256::digest(serde_json::to_vec(&trust_state)?);
+            let trust_digest = trust_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
             if manifest.audit_retention_sha256 != actual
                 || manifest.audit_retention_enabled != enabled
+                || (!manifest.auditor_trust_sha256.is_empty()
+                    && manifest.auditor_trust_sha256 != trust_digest)
+                || manifest.auditor_trust_raft_index != incoming_auditor_trust_index
+                || manifest.last_raft_log_index != applied_raft_log_index(&snapshot.metadata)?
             {
                 return Err(crate::error::DatspoolError::Configuration(
                     "snapshot audit-retention manifest mismatch; refusing restore".into(),
@@ -2019,7 +2207,17 @@ impl<S: KvStore> TaskStore<S> {
                 .metadata
                 .iter()
                 .any(|(key, _)| key.starts_with(b"audit_archive:policy:"));
-            let canonical = if anchor.version == 3 {
+            let canonical = if anchor.version == 4 {
+                serde_json::to_vec(&(
+                    anchor.clusters.clone(),
+                    anchor.audit_archive_watermarks.clone(),
+                    anchor.audit_archive_proofs.clone(),
+                    anchor.auditor_trust_proofs.clone(),
+                    anchor.auditor_trust_raft_index,
+                    anchor.last_raft_log_index,
+                    anchor.auditor_policy_proof.clone(),
+                ))?
+            } else if anchor.version == 3 {
                 serde_json::to_vec(&(
                     anchor.clusters.clone(),
                     anchor.audit_archive_watermarks.clone(),
@@ -2045,7 +2243,27 @@ impl<S: KvStore> TaskStore<S> {
                     "external retirement anchor checksum mismatch; refusing restore".into(),
                 ));
             }
-            if anchor.version == 3
+            if (!incoming_auditor_trust_proofs.is_empty()
+                || incoming_auditor_policy_proof.is_some())
+                && anchor.version < 4
+            {
+                return Err(crate::error::DatspoolError::Configuration("external recovery anchor predates Auditor Trust Store protection; refusing restore".into()));
+            }
+            if anchor.version >= 4 {
+                if applied_raft_log_index(&snapshot.metadata)? != anchor.last_raft_log_index {
+                    return Err(crate::error::DatspoolError::Configuration("snapshot Raft applied index differs from the independent recovery anchor; refusing restore".into()));
+                }
+                if incoming_auditor_trust_index != anchor.auditor_trust_raft_index {
+                    return Err(crate::error::DatspoolError::Configuration("snapshot Auditor Trust Store Raft index differs from the independent recovery anchor; refusing restore".into()));
+                }
+                if incoming_auditor_trust_proofs != anchor.auditor_trust_proofs {
+                    return Err(crate::error::DatspoolError::Configuration("snapshot auditor trust-key records or revocation tombstones differ from the independent recovery anchor; refusing restore".into()));
+                }
+                if incoming_auditor_policy_proof != anchor.auditor_policy_proof {
+                    return Err(crate::error::DatspoolError::Configuration("snapshot rollback would remove or change externally anchored auditor trust policy (including attestation_required); refusing restore".into()));
+                }
+            }
+            if anchor.version >= 3
                 && (anchor
                     .audit_archive_watermarks
                     .keys()
@@ -2059,7 +2277,7 @@ impl<S: KvStore> TaskStore<S> {
                     "external retirement anchor watermark/proof maps are incomplete; refusing restore".into(),
                 ));
             }
-            if anchor.version == 3 {
+            if anchor.version >= 3 {
                 for (_, value) in snapshot
                     .metadata
                     .iter()
@@ -2299,6 +2517,169 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let db = RocksDbStore::open(temp_dir.path()).unwrap();
         (TaskStore::new(db), temp_dir)
+    }
+
+    #[tokio::test]
+    async fn external_recovery_anchor_prevents_auditor_trust_and_policy_rollback() {
+        use crate::archive_attestation::{
+            AuditorTrustKey, AuditorTrustKeyState, AuditorTrustPolicy,
+        };
+        use base64::Engine;
+
+        let (store, _source_dir) = create_test_store().await;
+        let stale_snapshot = store.export_snapshot().await.unwrap();
+        let key = AuditorTrustKey {
+            key_id: "auditor-root-2026".into(),
+            registered_by: "bootstrap-operator".into(),
+            approved_by: Some("security-approver".into()),
+            activation_not_before_ms: 0,
+            public_key_base64: base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+            state: AuditorTrustKeyState::Revoked,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            raft_log_index: 71,
+            actor: "security-approver".into(),
+        };
+        store
+            .kv_store()
+            .put_cf(
+                cf::META,
+                b"auditor_trust_key:auditor-root-2026",
+                &serde_json::to_vec(&key).unwrap(),
+            )
+            .await
+            .unwrap();
+        let policy = AuditorTrustPolicy {
+            activation_cooldown_ms: 300_000,
+            require_distinct_approver: true,
+            attestation_required: Some(true),
+            updated_at_ms: 201,
+            raft_log_index: 72,
+            updated_by: "security-admin".into(),
+        };
+        store
+            .kv_store()
+            .put_cf(
+                cf::META,
+                b"auditor_trust_policy:v1",
+                &serde_json::to_vec(&policy).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let anchor = store.export_retirement_restore_anchor().await.unwrap();
+        assert_eq!(anchor.version, 4);
+        assert_eq!(anchor.auditor_trust_raft_index, 72);
+        assert_eq!(anchor.last_raft_log_index, 0);
+        assert!(anchor.auditor_policy_proof.is_some());
+        assert!(
+            anchor
+                .auditor_trust_proofs
+                .contains_key("auditor_trust_key:auditor-root-2026")
+        );
+        let restore_dir = TempDir::new().unwrap();
+        let anchor_path = restore_dir.path().join("recovery-anchor.json");
+        let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+        std::fs::write(&anchor_path, &anchor_bytes).unwrap();
+        let outer_digest = sha2::Sha256::digest(&anchor_bytes);
+        let outer_sha = outer_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+
+        let restored_db = RocksDbStore::open(restore_dir.path().join("restored-db")).unwrap();
+        let restored = TaskStore::new(restored_db);
+        let error = restored
+            .replace_snapshot_with_external_anchor(stale_snapshot, &anchor_path, &outer_sha)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Auditor Trust Store Raft index differs")
+                || error
+                    .to_string()
+                    .contains("externally anchored auditor trust state")
+        );
+
+        let mut revoked_key_snapshot = store.export_snapshot().await.unwrap();
+        let key_position = revoked_key_snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| key.as_slice() == b"auditor_trust_key:auditor-root-2026")
+            .unwrap();
+        let mut restored_key: AuditorTrustKey =
+            serde_json::from_slice(&revoked_key_snapshot.metadata[key_position].1).unwrap();
+        restored_key.state = AuditorTrustKeyState::Active;
+        revoked_key_snapshot.metadata[key_position].1 = serde_json::to_vec(&restored_key).unwrap();
+        refresh_auditor_trust_snapshot_manifest(&mut revoked_key_snapshot);
+        let revoked_restore =
+            TaskStore::new(RocksDbStore::open(restore_dir.path().join("revoked-db")).unwrap());
+        let error = revoked_restore
+            .replace_snapshot_with_external_anchor(revoked_key_snapshot, &anchor_path, &outer_sha)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("trust-key records or revocation tombstones")
+        );
+
+        let mut disabled_policy_snapshot = store.export_snapshot().await.unwrap();
+        let policy_position = disabled_policy_snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| key.as_slice() == b"auditor_trust_policy:v1")
+            .unwrap();
+        let mut restored_policy: AuditorTrustPolicy =
+            serde_json::from_slice(&disabled_policy_snapshot.metadata[policy_position].1).unwrap();
+        restored_policy.attestation_required = Some(false);
+        disabled_policy_snapshot.metadata[policy_position].1 =
+            serde_json::to_vec(&restored_policy).unwrap();
+        refresh_auditor_trust_snapshot_manifest(&mut disabled_policy_snapshot);
+        let policy_restore =
+            TaskStore::new(RocksDbStore::open(restore_dir.path().join("policy-db")).unwrap());
+        let error = policy_restore
+            .replace_snapshot_with_external_anchor(
+                disabled_policy_snapshot,
+                &anchor_path,
+                &outer_sha,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("externally anchored auditor trust policy")
+        );
+    }
+
+    fn refresh_auditor_trust_snapshot_manifest(snapshot: &mut TaskStoreSnapshot) {
+        let mut trust_state: Vec<_> = snapshot
+            .metadata
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with(b"auditor_trust_key:")
+                    || key.as_slice() == b"auditor_trust_policy:v1"
+            })
+            .cloned()
+            .collect();
+        trust_state.sort_by(|a, b| a.0.cmp(&b.0));
+        let digest = sha2::Sha256::digest(serde_json::to_vec(&trust_state).unwrap());
+        let digest = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let manifest_index = snapshot
+            .metadata
+            .iter()
+            .position(|(key, _)| key.as_slice() == b"system:retirement_manifest")
+            .unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&snapshot.metadata[manifest_index].1).unwrap();
+        manifest["auditor_trust_sha256"] = serde_json::Value::String(digest);
+        manifest["auditor_trust_raft_index"] = serde_json::Value::from(72u64);
+        snapshot.metadata[manifest_index].1 = serde_json::to_vec(&manifest).unwrap();
     }
 
     #[tokio::test]

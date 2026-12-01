@@ -2673,6 +2673,11 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "independent archive attestation enforcement is monotonic and cannot be disabled through the trust-policy update API",
             ));
         }
+        if previous_policy.require_distinct_approver && !require_distinct_approver {
+            return Ok(rejected(
+                "distinct auditor-key approval is a bootstrap security invariant and cannot be disabled through the trust-policy update API",
+            ));
+        }
         let policy = AuditorTrustPolicy {
             activation_cooldown_ms,
             require_distinct_approver,
@@ -9147,7 +9152,7 @@ mod tests {
 
         let snapshot = store.export_snapshot().await.unwrap();
         let anchor = store.export_retirement_restore_anchor().await.unwrap();
-        assert_eq!(anchor.version, 3);
+        assert_eq!(anchor.version, 4);
         assert!(
             anchor
                 .audit_archive_watermarks

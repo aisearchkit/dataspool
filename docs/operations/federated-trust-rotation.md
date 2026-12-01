@@ -332,3 +332,14 @@ curl -X PUT "$DATASPOOL_URL/api/v1/federation/auditor-trust-policy" \
   -H "Content-Type: application/json" \
   -d '{"activation_cooldown_ms":300000,"require_distinct_approver":true,"attestation_required":true,"request_id":"auditor-policy-2026-01"}'
 ```
+
+
+### Phase 2.9.14: Auditor trust bootstrap and disaster-recovery anchor
+
+The retirement-anchor API now emits version 4. In addition to CA retirement fingerprints and bilateral archive proofs, it includes a SHA-256 proof for every Raft-committed Auditor Trust Store key record (including `revoked` tombstones), the highest key/policy Raft log index, the last applied cluster Raft log index, and the exact committed policy digest. The digest covers `attestation_required`; a recovery snapshot cannot remove the policy, lower its Raft index, reactivate a revoked key, or substitute a key record without failing closed. Snapshot metadata also carries a trust-state digest and highest trust Raft index so corruption or omission is detected before installation.
+
+Export version-4 anchors after every auditor key registration, activation, revocation, or policy change, and retain the exact S3 object version under Object Lock COMPLIANCE in the independent recovery account. The exporter rejects older anchor formats and validates the new trust proof fields. Full-cluster disaster recovery requires the exact externally inventoried anchor file and outer SHA-256; do not regenerate the anchor from the backup being restored. A version-1/2/3 anchor is insufficient when the snapshot contains auditor trust state. A clean recovery target must also use the version-4 anchor, even when the incoming snapshot is empty, so an old backup cannot establish a new trust root.
+
+Initial auditor-root registration is an administrative ceremony: an authenticated `admin` registers the raw Ed25519 public key as `pending`; after the committed cooling-off period, a different authenticated admin/approver activates it. Registration, activation, and revocation endpoints reject non-admin callers, and the Raft policy enforces distinct approvers by default. Do not activate a key merely because it was included in an attestation response. Verify its KMS public key fingerprint and auditor identity through the independent deployment channel before the second operator approves it. Commit `attestation_required=true` before enabling production archive ACK or CA lifecycle operations.
+
+The recovery anchor is a digest and rollback witness, not a substitute for a signed external inventory: protect the anchor pointer, exact S3 VersionId, and outer SHA-256 in the independent recovery account. The local restore path verifies the externally supplied digest and canonical anchor; loss of both the independent anchor and its inventory is an unrecoverable trust-root incident and must remain fail-closed.

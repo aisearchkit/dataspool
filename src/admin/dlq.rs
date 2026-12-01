@@ -438,6 +438,15 @@ async fn register_auditor_trust_key<S: KvStore + Clone>(
     headers: axum::http::HeaderMap,
     Json(body): Json<RegisterAuditorTrustKeyRequest>,
 ) -> Response {
+    if request_role(&headers) != "admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiError::new(
+                "admin role required for auditor trust ceremony",
+            )),
+        )
+            .into_response();
+    }
     let Some(raft) = state.raft.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -473,6 +482,15 @@ async fn activate_auditor_trust_key<S: KvStore + Clone>(
     headers: axum::http::HeaderMap,
     Json(body): Json<AuditRequestId>,
 ) -> Response {
+    if !matches!(request_role(&headers).as_str(), "admin" | "approver") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiError::new(
+                "admin role required for auditor trust ceremony",
+            )),
+        )
+            .into_response();
+    }
     let Some(raft) = state.raft.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -507,6 +525,15 @@ async fn revoke_auditor_trust_key<S: KvStore + Clone>(
     headers: axum::http::HeaderMap,
     Json(body): Json<AuditRequestId>,
 ) -> Response {
+    if request_role(&headers) != "admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiError::new(
+                "admin role required for auditor trust ceremony",
+            )),
+        )
+            .into_response();
+    }
     let Some(raft) = state.raft.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
