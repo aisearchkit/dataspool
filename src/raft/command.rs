@@ -358,6 +358,14 @@ pub enum Command {
         request_id: String,
         actor: String,
     },
+    /// Update the cluster-wide auditor trust policy through Raft.
+    SetAuditorTrustPolicy {
+        activation_cooldown_ms: u64,
+        require_distinct_approver: bool,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
     /// Register an auditor key in Pending state; activation is a separate committed operation.
     RegisterAuditorTrustKey {
         key_id: String,
@@ -645,6 +653,7 @@ impl Command {
                     report.source_cluster_id, report.peer_cluster_id, report.status
                 )
             }
+            Command::SetAuditorTrustPolicy { .. } => "SetAuditorTrustPolicy".into(),
             Command::RegisterAuditorTrustKey { key_id, .. } => {
                 format!("RegisterAuditorTrustKey({key_id})")
             }

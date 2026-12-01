@@ -764,6 +764,22 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 self.apply_audit_archive_verification(*report, request_id, actor)
                     .await
             }
+            Command::SetAuditorTrustPolicy {
+                activation_cooldown_ms,
+                require_distinct_approver,
+                at_ms,
+                request_id,
+                actor,
+            } => {
+                self.apply_auditor_trust_policy(
+                    activation_cooldown_ms,
+                    require_distinct_approver,
+                    at_ms,
+                    request_id,
+                    actor,
+                )
+                .await
+            }
             Command::RegisterAuditorTrustKey {
                 key_id,
                 public_key_base64,
@@ -2600,6 +2616,83 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         ))
     }
 
+    async fn apply_auditor_trust_policy(
+        &self,
+        activation_cooldown_ms: u64,
+        require_distinct_approver: bool,
+        at_ms: i64,
+        request_id: String,
+        actor: String,
+    ) -> Result<CommandResponse> {
+        use crate::archive_attestation::AuditorTrustPolicy;
+        if !(1_000..=30 * 24 * 60 * 60 * 1000).contains(&activation_cooldown_ms)
+            || request_id.trim().is_empty()
+            || request_id.len() > 256
+            || actor.trim().is_empty()
+            || actor.len() > 256
+        {
+            return Ok(rejected(
+                "invalid auditor trust policy; cooldown must be 1 second to 30 days",
+            ));
+        }
+        let payload =
+            format!("auditor-trust-policy:{activation_cooldown_ms}:{require_distinct_approver}");
+        if let Some(existing) = self.task_store.get_control_request(&request_id).await? {
+            return if existing == payload {
+                Ok(accepted(
+                    "Auditor trust policy update already committed",
+                    serde_json::json!({"request_id": request_id}),
+                ))
+            } else {
+                Ok(rejected(
+                    "request_id was already used with a different auditor trust policy",
+                ))
+            };
+        }
+        let log_index = self.applied_log_index.unwrap_or_default();
+        if log_index == 0 {
+            return Ok(rejected(
+                "auditor trust policy requires a committed Raft log index",
+            ));
+        }
+        let policy = AuditorTrustPolicy {
+            activation_cooldown_ms,
+            require_distinct_approver,
+            updated_at_ms: at_ms,
+            raft_log_index: log_index,
+            updated_by: actor.clone(),
+        };
+        let event = crate::task::AuditEvent {
+            log_index,
+            actor,
+            request_id: request_id.clone(),
+            action: "auditor_trust_policy.updated".into(),
+            resource_id: "auditor-trust-policy".into(),
+            from_state: "previous".into(),
+            to_state: "active".into(),
+            occurred_at_ms: at_ms,
+            outcome: "committed".into(),
+            details: Some(format!(
+                "activation_cooldown_ms={activation_cooldown_ms};require_distinct_approver={require_distinct_approver}"
+            )),
+        };
+        self.task_store
+            .save_control_batch(
+                &request_id,
+                &payload,
+                vec![(
+                    "auditor_trust_policy:v1".into(),
+                    serde_json::to_vec(&policy)?,
+                )],
+                Some(event),
+            )
+            .await?;
+        Ok(accepted(
+            "Auditor trust policy committed",
+            serde_json::to_value(policy)?,
+        ))
+    }
+
     async fn apply_auditor_trust_key(
         &mut self,
         key_id: String,
@@ -2674,8 +2767,22 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             if let Err(error) = AuditorTrustKey::validate(&key_id, public_key_base64, &actor) {
                 return Ok(rejected(&error.to_string()));
             }
+            let policy = self
+                .task_store
+                .kv_store()
+                .get_cf(cf::META, b"auditor_trust_policy:v1")
+                .await?
+                .map(|bytes| {
+                    serde_json::from_slice::<crate::archive_attestation::AuditorTrustPolicy>(&bytes)
+                })
+                .transpose()?
+                .unwrap_or_default();
             AuditorTrustKey {
                 key_id: key_id.clone(),
+                registered_by: actor.clone(),
+                approved_by: None,
+                activation_not_before_ms: at_ms
+                    .saturating_add(policy.activation_cooldown_ms.min(i64::MAX as u64) as i64),
                 public_key_base64: public_key_base64.clone(),
                 state: AuditorTrustKeyState::Pending,
                 created_at_ms: at_ms,
@@ -2691,7 +2798,42 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             true
         } else {
             match (record.state, next) {
-                (AuditorTrustKeyState::Pending, AuditorTrustKeyState::Active) => true,
+                (AuditorTrustKeyState::Pending, AuditorTrustKeyState::Active) => {
+                    let registered_by = if record.registered_by.is_empty() {
+                        record.actor.as_str()
+                    } else {
+                        record.registered_by.as_str()
+                    };
+                    let policy =
+                        self.task_store
+                            .kv_store()
+                            .get_cf(cf::META, b"auditor_trust_policy:v1")
+                            .await?
+                            .map(|bytes| {
+                                serde_json::from_slice::<
+                                    crate::archive_attestation::AuditorTrustPolicy,
+                                >(&bytes)
+                            })
+                            .transpose()?
+                            .unwrap_or_default();
+                    if policy.require_distinct_approver && actor == registered_by {
+                        return Ok(rejected(
+                            "auditor key activation requires a different authenticated approver",
+                        ));
+                    }
+                    let required_activation_at =
+                        record
+                            .activation_not_before_ms
+                            .max(record.created_at_ms.saturating_add(
+                                policy.activation_cooldown_ms.min(i64::MAX as u64) as i64,
+                            ));
+                    if at_ms < required_activation_at {
+                        return Ok(rejected(
+                            "auditor key activation cooling-off period has not elapsed",
+                        ));
+                    }
+                    true
+                }
                 (
                     AuditorTrustKeyState::Pending | AuditorTrustKeyState::Active,
                     AuditorTrustKeyState::Revoked,
@@ -2714,10 +2856,13 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ));
             }
         }
+        if next == AuditorTrustKeyState::Active {
+            record.approved_by = Some(actor.clone());
+        }
         record.state = next;
         record.updated_at_ms = at_ms;
         record.raft_log_index = self.applied_log_index.unwrap_or_default();
-        record.actor = actor;
+        record.actor = actor.clone();
         let log_index = self.applied_log_index.unwrap_or_default();
         let from_state = match existing.as_ref() {
             Some(bytes) => format!(
@@ -2739,17 +2884,40 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             outcome: "committed".into(),
             details: Some(format!("raft_log_index={log_index}")),
         };
+        let mut updates = vec![(key, serde_json::to_vec(&record)?)];
+        let mut invalidated_reports = 0usize;
+        if next == AuditorTrustKeyState::Revoked {
+            for mut report in self.task_store.list_audit_archive_verifications().await? {
+                let signed_by_revoked_key = report
+                    .independent_attestation
+                    .as_ref()
+                    .is_some_and(|attestation| attestation.key_id == key_id);
+                if signed_by_revoked_key && report.status == "verified" {
+                    report.status = "failed".into();
+                    report.error = Some(format!(
+                        "auditor signing key {key_id} was revoked at Raft index {log_index}; historical proof requires re-verification"
+                    ));
+                    let report_key = format!(
+                        "audit_archive:verification:{}:{}",
+                        report.source_cluster_id, report.peer_cluster_id
+                    );
+                    updates.push((report_key, serde_json::to_vec(&report)?));
+                    invalidated_reports += 1;
+                }
+            }
+        }
+        let mut event = event;
+        if next == AuditorTrustKeyState::Revoked {
+            event.details = Some(format!(
+                "raft_log_index={log_index};historical_verified_reports_invalidated={invalidated_reports};revocation_requires_quorum_commit=true"
+            ));
+        }
         self.task_store
-            .save_control_batch(
-                &request_id,
-                &payload,
-                vec![(key, serde_json::to_vec(&record)?)],
-                Some(event),
-            )
+            .save_control_batch(&request_id, &payload, updates, Some(event))
             .await?;
         Ok(accepted(
             "Auditor trust key lifecycle state committed",
-            serde_json::json!({"key_id": key_id, "state": record.state, "raft_log_index": record.raft_log_index, "request_id": request_id}),
+            serde_json::json!({"key_id": key_id, "state": record.state, "raft_log_index": record.raft_log_index, "historical_reports_invalidated": invalidated_reports, "request_id": request_id}),
         ))
     }
 
@@ -10092,6 +10260,34 @@ mod tests {
         let key: AuditorTrustKey = serde_json::from_slice(&key_bytes).unwrap();
         assert_eq!(key.state, AuditorTrustKeyState::Pending);
         assert_eq!(key.raft_log_index, 41);
+        assert_eq!(key.registered_by, "security-admin");
+        assert_eq!(key.activation_not_before_ms, 300_100);
+        let self_approval = sm
+            .apply_command_at(
+                Command::ActivateAuditorTrustKey {
+                    key_id: "auditor-key-v1".into(),
+                    at_ms: 300_100,
+                    request_id: "self-approve-v1".into(),
+                    actor: "security-admin".into(),
+                },
+                42,
+            )
+            .await
+            .unwrap();
+        assert!(!self_approval.success, "registrant cannot approve own key");
+        let early_approval = sm
+            .apply_command_at(
+                Command::ActivateAuditorTrustKey {
+                    key_id: "auditor-key-v1".into(),
+                    at_ms: 300_099,
+                    request_id: "early-approve-v1".into(),
+                    actor: "security-approver".into(),
+                },
+                42,
+            )
+            .await
+            .unwrap();
+        assert!(!early_approval.success, "cooling-off period is enforced");
         let duplicate_registration = sm
             .apply_command_at(
                 Command::RegisterAuditorTrustKey {
@@ -10131,35 +10327,93 @@ mod tests {
             .apply_command_at(
                 Command::ActivateAuditorTrustKey {
                     key_id: "auditor-key-v1".into(),
-                    at_ms: 200,
+                    at_ms: 300_100,
                     request_id: "activate-v1".into(),
-                    actor: "security-admin".into(),
+                    actor: "security-approver".into(),
                 },
                 42,
             )
             .await
             .unwrap();
         assert!(activated.success, "{}", activated.message);
+        let activated_bytes = store
+            .get_cf(cf::META, b"auditor_trust_key:auditor-key-v1")
+            .await
+            .unwrap()
+            .unwrap();
+        let activated_key: AuditorTrustKey = serde_json::from_slice(&activated_bytes).unwrap();
+        assert_eq!(activated_key.registered_by, "security-admin");
+        assert_eq!(
+            activated_key.approved_by.as_deref(),
+            Some("security-approver")
+        );
+
+        let historical_report = crate::task::AuditArchiveVerification {
+            source_cluster_id: "source".into(),
+            peer_cluster_id: "peer".into(),
+            through_log_index: 10,
+            manifest_id: "https://archive.example/manifest?versionId=v1".into(),
+            sha256: "a".repeat(64),
+            verified_at_ms: 4_000,
+            duration_ms: 10,
+            status: "verified".into(),
+            objects_checked: 1,
+            bytes_checked: 10,
+            missing_objects: 0,
+            tampered_objects: 0,
+            immutable_objects: 1,
+            watermark_regressed: false,
+            error: None,
+            request_id: "historical-report".into(),
+            raft_log_index: 40,
+            independent_attestation: Some(
+                crate::archive_attestation::IndependentArchiveAttestation {
+                    version: 1,
+                    key_id: "auditor-key-v1".into(),
+                    signature: "historical-signature".into(),
+                    auditor_identity: "independent-auditor".into(),
+                    storage_proofs: Vec::new(),
+                    attested_at_ms: 4_001,
+                },
+            ),
+        };
+        store
+            .put_cf(
+                cf::META,
+                b"audit_archive:verification:source:peer",
+                &serde_json::to_vec(&historical_report).unwrap(),
+            )
+            .await
+            .unwrap();
         let revoked = sm
             .apply_command_at(
                 Command::RevokeAuditorTrustKey {
                     key_id: "auditor-key-v1".into(),
-                    at_ms: 300,
+                    at_ms: 300_200,
                     request_id: "revoke-v1".into(),
-                    actor: "security-admin".into(),
+                    actor: "security-approver".into(),
                 },
                 43,
             )
             .await
             .unwrap();
         assert!(revoked.success, "{}", revoked.message);
+        let invalidated = store
+            .get_cf(cf::META, b"audit_archive:verification:source:peer")
+            .await
+            .unwrap()
+            .unwrap();
+        let invalidated: crate::task::AuditArchiveVerification =
+            serde_json::from_slice(&invalidated).unwrap();
+        assert_eq!(invalidated.status, "failed");
+        assert!(invalidated.error.unwrap().contains("was revoked"));
         let replay = sm
             .apply_command_at(
                 Command::ActivateAuditorTrustKey {
                     key_id: "auditor-key-v1".into(),
-                    at_ms: 400,
+                    at_ms: 300_300,
                     request_id: "reactivate-v1".into(),
-                    actor: "security-admin".into(),
+                    actor: "security-approver".into(),
                 },
                 44,
             )

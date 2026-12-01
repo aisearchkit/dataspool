@@ -314,3 +314,21 @@ The CI suite compiles the standalone binary and covers signature revocation/tamp
 ### Raft-managed independent auditor trust keys
 
 Auditor key lifecycle is committed through the Dataspool Raft control plane. Register creates `Pending`; activation requires a separate authorized proposal; revocation is terminal. Each state transition is recorded with its Raft log index and operator identity. Use `GET /api/v1/federation/auditor-trust-keys` for a linearizable view and the corresponding register/activate/revoke endpoints for changes. Do not rely on per-node environment-variable trust maps for production lifecycle management. Key state is part of the replicated metadata snapshot, so snapshot installation and member catch-up restore revoked status as well as active keys.
+
+
+## Auditor trust-key approval policy
+
+Auditor keys are registered by an operator and remain `pending` for a five-minute default cooling-off interval. The cluster-wide `AuditorTrustPolicy` is itself Raft-managed and snapshot-persistent; an administrator can update it with `PUT /api/v1/federation/auditor-trust-policy` (`activation_cooldown_ms` from 1 second to 30 days and `require_distinct_approver`). Activation requires a separately authenticated `approver` or `admin` principal whose identity differs from the registering actor when the policy requires it. The committed key record preserves `registered_by`, `approved_by`, and `activation_not_before_ms`; these fields are replicated and included in snapshots. A key cannot be activated before its committed cooling-off deadline. The short five-second policy is used only by deterministic process-test fixtures.
+
+Revocation remains a Raft write and therefore requires a live voting quorum. A partition without quorum cannot revoke or otherwise mutate trust state. When revocation commits, the same state-machine batch marks every stored `verified` archive report signed by that key as `failed`, records the revocation log index and invalidation count in the audit event, and prevents those historical reports from satisfying Archive ACK, CA lifecycle, or audit-retention gates. Re-verification requires a currently active auditor key and a new attestation.
+
+The effective policy is returned as the `policy` field by `GET /api/v1/federation/auditor-trust-keys`. A policy increase also extends the activation deadline of already-pending keys; a policy decrease never shortens a deadline already committed into a key record.
+
+Example policy update (admin credential only):
+
+```bash
+curl -X PUT "$DATASPOOL_URL/api/v1/federation/auditor-trust-policy" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"activation_cooldown_ms":300000,"require_distinct_approver":true,"request_id":"auditor-policy-2026-01"}'
+```

@@ -2351,6 +2351,13 @@ async fn run_six_member_child() {
                 let public_key_base64 =
                     base64::engine::general_purpose::STANDARD.encode([cluster.as_bytes()[0]; 32]);
                 for command in [
+                    Command::SetAuditorTrustPolicy {
+                        activation_cooldown_ms: 5_000,
+                        require_distinct_approver: true,
+                        at_ms: 0,
+                        request_id: format!("auditor-policy-{cluster}"),
+                        actor: "process-security-admin".into(),
+                    },
                     Command::RegisterAuditorTrustKey {
                         key_id: key_id.clone(),
                         public_key_base64,
@@ -2360,9 +2367,9 @@ async fn run_six_member_child() {
                     },
                     Command::ActivateAuditorTrustKey {
                         key_id: key_id.clone(),
-                        at_ms: 2,
+                        at_ms: 300_002,
                         request_id: format!("activate-{key_id}"),
-                        actor: "process-security-admin".into(),
+                        actor: "process-security-approver".into(),
                     },
                     Command::RevokeAuditorTrustKey {
                         key_id: key_id.clone(),
@@ -2371,6 +2378,9 @@ async fn run_six_member_child() {
                         actor: "process-security-admin".into(),
                     },
                 ] {
+                    if matches!(&command, Command::ActivateAuditorTrustKey { .. }) {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
                     let result = node
                         .propose(command)
                         .await

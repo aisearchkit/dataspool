@@ -93,12 +93,39 @@ fn signed_claims<'a>(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditorTrustKey {
     pub key_id: String,
+    #[serde(default)]
+    pub registered_by: String,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub activation_not_before_ms: i64,
     pub public_key_base64: String,
     pub state: AuditorTrustKeyState,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub raft_log_index: u64,
     pub actor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditorTrustPolicy {
+    pub activation_cooldown_ms: u64,
+    pub require_distinct_approver: bool,
+    pub updated_at_ms: i64,
+    pub raft_log_index: u64,
+    pub updated_by: String,
+}
+
+impl Default for AuditorTrustPolicy {
+    fn default() -> Self {
+        Self {
+            activation_cooldown_ms: 5 * 60 * 1000,
+            require_distinct_approver: true,
+            updated_at_ms: 0,
+            raft_log_index: 0,
+            updated_by: "system:default".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

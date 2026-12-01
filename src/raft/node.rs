@@ -62,7 +62,8 @@ pub(crate) fn normalize_command_timestamp(command: &mut Command) -> Result<()> {
         | Command::RecordCdcCutover { issued_at_ms, .. }
         | Command::RecordCdcPartitionedCutover { issued_at_ms, .. }
         | Command::FailShard { issued_at_ms, .. } => *issued_at_ms = now,
-        Command::RegisterAuditorTrustKey { at_ms, .. }
+        Command::SetAuditorTrustPolicy { at_ms, .. }
+        | Command::RegisterAuditorTrustKey { at_ms, .. }
         | Command::ActivateAuditorTrustKey { at_ms, .. }
         | Command::RevokeAuditorTrustKey { at_ms, .. } => *at_ms = now,
         Command::UpdateFederatedMigrationProgress { at_ms, .. } => *at_ms = now,
@@ -684,6 +685,13 @@ mod cluster_tests {
         use base64::Engine as _;
         let auditor_public_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
         for command in [
+            Command::SetAuditorTrustPolicy {
+                activation_cooldown_ms: 5_000,
+                require_distinct_approver: true,
+                at_ms: 0,
+                request_id: "test-auditor-policy".into(),
+                actor: "security-admin".into(),
+            },
             Command::RegisterAuditorTrustKey {
                 key_id: "process-auditor-key".into(),
                 public_key_base64: auditor_public_key,
@@ -693,9 +701,9 @@ mod cluster_tests {
             },
             Command::ActivateAuditorTrustKey {
                 key_id: "process-auditor-key".into(),
-                at_ms: 2,
+                at_ms: 300_002,
                 request_id: "raft-activate-auditor".into(),
-                actor: "security-admin".into(),
+                actor: "security-approver".into(),
             },
             Command::RevokeAuditorTrustKey {
                 key_id: "process-auditor-key".into(),
@@ -704,6 +712,9 @@ mod cluster_tests {
                 actor: "security-admin".into(),
             },
         ] {
+            if matches!(&command, Command::ActivateAuditorTrustKey { .. }) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
             let response = leader.propose(command).await.unwrap();
             assert!(response.success, "{}", response.message);
         }
@@ -1056,6 +1067,13 @@ mod cluster_tests {
         // Commit a second auditor lifecycle while one member is isolated, then compact it into a snapshot.
         let snapshot_key = "snapshot-catchup-auditor".to_string();
         for command in [
+            Command::SetAuditorTrustPolicy {
+                activation_cooldown_ms: 5_000,
+                require_distinct_approver: true,
+                at_ms: 0,
+                request_id: "snapshot-auditor-policy".into(),
+                actor: "security-admin".into(),
+            },
             Command::RegisterAuditorTrustKey {
                 key_id: snapshot_key.clone(),
                 public_key_base64: base64::engine::general_purpose::STANDARD.encode([5u8; 32]),
@@ -1065,9 +1083,9 @@ mod cluster_tests {
             },
             Command::ActivateAuditorTrustKey {
                 key_id: snapshot_key.clone(),
-                at_ms: 12,
+                at_ms: 300_012,
                 request_id: "snapshot-auditor-activate".into(),
-                actor: "security-admin".into(),
+                actor: "security-approver".into(),
             },
             Command::RevokeAuditorTrustKey {
                 key_id: snapshot_key.clone(),
@@ -1076,6 +1094,9 @@ mod cluster_tests {
                 actor: "security-admin".into(),
             },
         ] {
+            if matches!(&command, Command::ActivateAuditorTrustKey { .. }) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
             let response = worker_node.propose(command).await.unwrap();
             assert!(response.success, "{}", response.message);
         }
@@ -1118,6 +1139,32 @@ mod cluster_tests {
                 "snapshot must retain terminal revocation"
             );
         }
+
+        // Keep one active auditor key to prove emergency revocation cannot
+        // bypass Raft quorum even when the operator requests immediate removal.
+        let quorum_guard_key = "quorum-guard-auditor";
+        let registered_guard = nodes[leader_index]
+            .propose(Command::RegisterAuditorTrustKey {
+                key_id: quorum_guard_key.into(),
+                public_key_base64: base64::engine::general_purpose::STANDARD.encode([6u8; 32]),
+                at_ms: 0,
+                request_id: "quorum-guard-register".into(),
+                actor: "security-admin".into(),
+            })
+            .await
+            .unwrap();
+        assert!(registered_guard.success, "{}", registered_guard.message);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let activated_guard = nodes[leader_index]
+            .propose(Command::ActivateAuditorTrustKey {
+                key_id: quorum_guard_key.into(),
+                at_ms: 0,
+                request_id: "quorum-guard-activate".into(),
+                actor: "security-approver".into(),
+            })
+            .await
+            .unwrap();
+        assert!(activated_guard.success, "{}", activated_guard.message);
 
         // Remove every inter-member path and verify that the current leader
         // cannot report a quorum-confirmed read. This is distinct from a
@@ -1162,6 +1209,37 @@ mod cluster_tests {
                     .unwrap()
                     .is_none(),
                 "partitioned auditor key must not appear in any replica"
+            );
+        }
+        let emergency_revoke = tokio::time::timeout(
+            Duration::from_secs(5),
+            nodes[leader_index].propose(Command::RevokeAuditorTrustKey {
+                key_id: quorum_guard_key.into(),
+                at_ms: 0,
+                request_id: "quorum-guard-emergency-revoke".into(),
+                actor: "security-approver".into(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(emergency_revoke, Ok(Err(_)) | Err(_)),
+            "emergency revocation must not bypass the voting quorum"
+        );
+        for store in &stores {
+            let bytes = store
+                .get_cf(
+                    crate::storage::cf::META,
+                    b"auditor_trust_key:quorum-guard-auditor",
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let key: crate::archive_attestation::AuditorTrustKey =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                key.state,
+                crate::archive_attestation::AuditorTrustKeyState::Active,
+                "quorum loss must leave the auditor key active on every replica"
             );
         }
         let isolated_follower_index = (leader_index + 1) % nodes.len();
@@ -1236,6 +1314,15 @@ mod cluster_tests {
             crate::archive_attestation::AuditorTrustKeyState::Revoked,
             "snapshot install must restore auditor key revocation"
         );
+        let restored_policy = stores[isolated_index]
+            .get_cf(crate::storage::cf::META, b"auditor_trust_policy:v1")
+            .await
+            .unwrap()
+            .unwrap();
+        let restored_policy: crate::archive_attestation::AuditorTrustPolicy =
+            serde_json::from_slice(&restored_policy).unwrap();
+        assert_eq!(restored_policy.activation_cooldown_ms, 5_000);
+        assert!(restored_policy.require_distinct_approver);
 
         // Crash the leader. The remaining quorum must elect a new leader and
         // accept writes through a follower client without losing committed state.

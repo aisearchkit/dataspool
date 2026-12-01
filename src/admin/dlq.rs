@@ -10,7 +10,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -168,6 +168,10 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 get(list_auditor_trust_keys).post(register_auditor_trust_key),
             )
             .route(
+                "/api/v1/federation/auditor-trust-policy",
+                put(update_auditor_trust_policy),
+            )
+            .route(
                 "/api/v1/federation/auditor-trust-keys/{key_id}/activate",
                 post(activate_auditor_trust_key),
             )
@@ -304,6 +308,56 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
 }
 
 #[derive(Debug, Deserialize)]
+struct UpdateAuditorTrustPolicyRequest {
+    activation_cooldown_ms: u64,
+    require_distinct_approver: bool,
+    request_id: String,
+}
+
+async fn update_auditor_trust_policy<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<UpdateAuditorTrustPolicyRequest>,
+) -> Response {
+    if request_role(&headers) != "admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiError::new(
+                "admin role required to change auditor trust policy",
+            )),
+        )
+            .into_response();
+    }
+    let Some(raft) = state.raft.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(
+                "Raft is required for auditor trust policy writes",
+            )),
+        )
+            .into_response();
+    };
+    match raft
+        .propose(Command::SetAuditorTrustPolicy {
+            activation_cooldown_ms: body.activation_cooldown_ms,
+            require_distinct_approver: body.require_distinct_approver,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: body.request_id,
+            actor: request_actor(&headers),
+        })
+        .await
+    {
+        Ok(response) if response.success => (StatusCode::OK, Json(response)).into_response(),
+        Ok(response) => (StatusCode::CONFLICT, Json(response)).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new(error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct RegisterAuditorTrustKeyRequest {
     key_id: String,
     public_key_base64: String,
@@ -337,6 +391,28 @@ async fn list_auditor_trust_keys<S: KvStore + Clone>(
         .await
     {
         Ok(rows) => {
+            let policy = match state
+                .tasks
+                .kv_store()
+                .get_cf(crate::storage::cf::META, b"auditor_trust_policy:v1")
+                .await
+            {
+                Ok(Some(bytes)) => match serde_json::from_slice::<
+                    crate::archive_attestation::AuditorTrustPolicy,
+                >(&bytes)
+                {
+                    Ok(policy) => policy,
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                },
+                Ok(None) => crate::archive_attestation::AuditorTrustPolicy::default(),
+                Err(error) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ApiError::new(error.to_string())),
+                    )
+                        .into_response();
+                }
+            };
             let mut keys = Vec::with_capacity(rows.len());
             for (_, bytes) in rows {
                 match serde_json::from_slice::<crate::archive_attestation::AuditorTrustKey>(&bytes)
@@ -345,7 +421,7 @@ async fn list_auditor_trust_keys<S: KvStore + Clone>(
                     Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 }
             }
-            (StatusCode::OK, Json(serde_json::json!({"keys": keys, "actor": request_actor(&headers), "raft_log_index": raft.last_applied_log_index()}))).into_response()
+            (StatusCode::OK, Json(serde_json::json!({"keys": keys, "policy": policy, "actor": request_actor(&headers), "raft_log_index": raft.last_applied_log_index()}))).into_response()
         }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3228,6 +3304,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(trust_ui.status(), StatusCode::OK);
+        let admin_policy_update_requires_raft = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/federation/auditor-trust-policy")
+                    .header(
+                        "authorization",
+                        "Bearer a-secure-test-token-with-at-least-32-bytes",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"activation_cooldown_ms":300000,"require_distinct_approver":true,"request_id":"non-admin-policy"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_policy_update_requires_raft.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the legacy single credential is admin and reaches the Raft-required handler"
+        );
         let trust_ui_body = axum::body::to_bytes(trust_ui.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -3325,6 +3424,29 @@ mod tests {
         )
         .unwrap()
         .router();
+        let operator_cannot_change_auditor_policy = role_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/federation/auditor-trust-policy")
+                    .header(
+                        "authorization",
+                        "Bearer operator-role-token-with-at-least-32-bytes",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"activation_cooldown_ms":300000,"require_distinct_approver":true,"request_id":"operator-policy"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            operator_cannot_change_auditor_policy.status(),
+            StatusCode::FORBIDDEN
+        );
+
         let operator_cannot_handoff = role_app
             .clone()
             .oneshot(
