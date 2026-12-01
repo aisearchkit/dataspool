@@ -624,6 +624,11 @@ fn six_member_child_process(
         .env("DATASPOOL_TRUST_HA_READY_DIR", ready_dir)
         .env("DATASPOOL_TRUST_HA_CONTROL", control)
         .env("DATASPOOL_TRUST_HA_MARKERS", markers)
+        .env(
+            "DATASPOOL_RUNTIME_CLOUD_ACCOUNT_ID",
+            "dataspool-runtime-test-account",
+        )
+        .env("DATASPOOL_AUDIT_ARCHIVE_MIN_RETENTION_SECS", "0")
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
@@ -1586,6 +1591,77 @@ async fn run_six_member_child() {
             last_command = command.clone();
         }
         if command != last_command
+            && command == "replay-historical-attestation"
+            && node.is_current_leader().await
+        {
+            let bytes =
+                std::fs::read(markers.join(format!("{cluster}.historical-signed-report.json")))
+                    .unwrap();
+            let report: dataspool::task::AuditArchiveVerification =
+                serde_json::from_slice(&bytes).unwrap();
+            let replay = node
+                .propose(Command::RecordAuditArchiveVerification {
+                    report: Box::new(report),
+                    request_id: format!("historical-signature-replay-{cluster}"),
+                    actor: "system:audit-archive-verifier".into(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                replay.success,
+                "replayed proof should be durably recorded as failed: {}",
+                replay.message
+            );
+            let current = store
+                .get_audit_archive_verification(&cluster, peer_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.status, "failed");
+            assert!(
+                current
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("revoked")
+            );
+            let checkpoint = store
+                .get_audit_archive_checkpoint(&cluster)
+                .await
+                .unwrap()
+                .unwrap();
+            let ack = node
+                .propose(Command::AcknowledgePeerAuditArchive {
+                    source_cluster_id: cluster.clone(),
+                    peer_cluster_id: peer_id.into(),
+                    through_log_index: checkpoint.through_log_index,
+                    sha256: checkpoint.sha256,
+                    manifest_id: checkpoint.manifest_id,
+                    peer_raft_log_index: 1,
+                    at_ms: chrono::Utc::now().timestamp_millis(),
+                    request_id: format!("revoked-auditor-peer-ack-{cluster}"),
+                    actor: format!("federation-peer:{peer_id}"),
+                })
+                .await
+                .unwrap();
+            assert!(
+                !ack.success,
+                "revoked historical proof must not authorize a peer ACK"
+            );
+            assert!(
+                ack.message
+                    .contains("attestation is missing, invalid or revoked"),
+                "{}",
+                ack.message
+            );
+            std::fs::write(
+                markers.join(format!("{cluster}.historical-signature-replay-rejected")),
+                b"rejected",
+            )
+            .unwrap();
+            last_command = command.clone();
+        }
+        if command != last_command
             && let Some(expected) = command.strip_prefix("verify-partial-recovery:")
         {
             let expected_expiry: i64 = expected.parse().unwrap();
@@ -2398,13 +2474,16 @@ async fn run_six_member_child() {
             } else if command == "auditor-lifecycle" {
                 use base64::Engine as _;
                 let key_id = format!("process-auditor-key-{cluster}");
-                let public_key_base64 =
-                    base64::engine::general_purpose::STANDARD.encode([cluster.as_bytes()[0]; 32]);
+                use ring::signature::{Ed25519KeyPair, KeyPair};
+                let signing_seed = [cluster.as_bytes()[0]; 32];
+                let signing_key = Ed25519KeyPair::from_seed_unchecked(&signing_seed).unwrap();
+                let public_key_base64 = base64::engine::general_purpose::STANDARD
+                    .encode(signing_key.public_key().as_ref());
                 for command in [
                     Command::SetAuditorTrustPolicy {
                         activation_cooldown_ms: 5_000,
                         require_distinct_approver: true,
-                        attestation_required: Some(false),
+                        attestation_required: Some(true),
                         at_ms: 0,
                         request_id: format!("auditor-policy-{cluster}"),
                         actor: "process-security-admin".into(),
@@ -2422,12 +2501,6 @@ async fn run_six_member_child() {
                         request_id: format!("activate-{key_id}"),
                         actor: "process-security-approver".into(),
                     },
-                    Command::RevokeAuditorTrustKey {
-                        key_id: key_id.clone(),
-                        at_ms: 3,
-                        request_id: format!("revoke-{key_id}"),
-                        actor: "process-security-admin".into(),
-                    },
                 ] {
                     if matches!(&command, Command::ActivateAuditorTrustKey { .. }) {
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -2438,6 +2511,129 @@ async fn run_six_member_child() {
                         .expect("commit auditor trust lifecycle through Raft");
                     assert!(result.success, "{}", result.message);
                 }
+                let manifest_id =
+                    format!("https://archive.example/{cluster}/manifest.json?versionId=auditor-v1");
+                let events = store.list_all_audit_events().await.unwrap();
+                let segment_digest = sha2::Sha256::digest(serde_json::to_vec(&events).unwrap());
+                let segment_hex = segment_digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let chain_digest =
+                    sha2::Sha256::digest(format!("{}:{segment_hex}", "0".repeat(64)).as_bytes());
+                let archive_sha = chain_digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let checkpoint = node
+                    .propose(Command::RecordAuditArchiveCheckpoint {
+                        source_cluster_id: cluster.clone(),
+                        through_log_index: events.last().map_or(0, |event| event.log_index),
+                        sha256: archive_sha.clone(),
+                        manifest_id: manifest_id.clone(),
+                        at_ms: chrono::Utc::now().timestamp_millis(),
+                        request_id: format!("auditor-checkpoint-{cluster}"),
+                        actor: "process-audit-archiver".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(checkpoint.success, "{}", checkpoint.message);
+                let verified_at_ms = chrono::Utc::now().timestamp_millis();
+                let mut report = dataspool::task::AuditArchiveVerification {
+                    source_cluster_id: cluster.clone(),
+                    peer_cluster_id: peer_id.into(),
+                    through_log_index: events.last().map_or(0, |event| event.log_index),
+                    manifest_id,
+                    sha256: archive_sha,
+                    verified_at_ms,
+                    duration_ms: 17,
+                    status: "verified".into(),
+                    objects_checked: 1,
+                    bytes_checked: 128,
+                    missing_objects: 0,
+                    tampered_objects: 0,
+                    immutable_objects: 1,
+                    watermark_regressed: false,
+                    error: None,
+                    request_id: String::new(),
+                    raft_log_index: 0,
+                    independent_attestation: None,
+                };
+                let mut attestation =
+                    dataspool::archive_attestation::IndependentArchiveAttestation {
+                        version: 1,
+                        key_id: key_id.clone(),
+                        signature: String::new(),
+                        auditor_identity: format!("process-auditor:{cluster}"),
+                        storage_proofs: vec![
+                            dataspool::archive_attestation::ExternalWormStorageProof {
+                                provider: "aws".into(),
+                                cloud_account: "archive-account-a".into(),
+                                region: "us-east-1".into(),
+                                bucket: "audit-primary".into(),
+                                objects_checked: 1,
+                                compliance_locked_objects: 1,
+                                versioned_objects: 1,
+                                earliest_retain_until_ms: verified_at_ms + 31 * 24 * 60 * 60 * 1000,
+                                control_plane_verified: true,
+                            },
+                            dataspool::archive_attestation::ExternalWormStorageProof {
+                                provider: "gcp".into(),
+                                cloud_account: "archive-account-b".into(),
+                                region: "us-central1".into(),
+                                bucket: "audit-secondary".into(),
+                                objects_checked: 1,
+                                compliance_locked_objects: 1,
+                                versioned_objects: 1,
+                                earliest_retain_until_ms: verified_at_ms + 31 * 24 * 60 * 60 * 1000,
+                                control_plane_verified: true,
+                            },
+                        ],
+                        attested_at_ms: verified_at_ms + 1,
+                    };
+                let signing_payload =
+                    dataspool::archive_attestation::signing_payload(&report, &attestation).unwrap();
+                attestation.signature = base64::engine::general_purpose::STANDARD
+                    .encode(signing_key.sign(&signing_payload).as_ref());
+                report.independent_attestation = Some(attestation);
+                std::fs::write(
+                    markers.join(format!("{cluster}.historical-signed-report.json")),
+                    serde_json::to_vec(&report).unwrap(),
+                )
+                .unwrap();
+                let verification = node
+                    .propose(Command::RecordAuditArchiveVerification {
+                        report: Box::new(report),
+                        request_id: format!("auditor-verification-{cluster}"),
+                        actor: "system:audit-archive-verifier".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(verification.success, "{}", verification.message);
+                let committed = store
+                    .get_audit_archive_verification(&cluster, peer_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(committed.status, "verified", "{:?}", committed.error);
+
+                let revoke = node
+                    .propose(Command::RevokeAuditorTrustKey {
+                        key_id: key_id.clone(),
+                        at_ms: verified_at_ms + 2,
+                        request_id: format!("revoke-{key_id}"),
+                        actor: "process-security-admin".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(revoke.success, "{}", revoke.message);
+                let invalidated = store
+                    .get_audit_archive_verification(&cluster, peer_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(invalidated.status, "failed");
+                assert!(invalidated.error.unwrap().contains("was revoked"));
                 node.trigger_snapshot_and_purge()
                     .await
                     .expect("snapshot committed auditor revocation before leader crash");
@@ -2656,6 +2852,15 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
         )
         .await;
     }
+    for (cluster, _, control, children) in &mut groups {
+        write_control(control, "replay-historical-attestation");
+        wait_for_file(
+            &markers.join(format!("{cluster}.historical-signature-replay-rejected")),
+            children,
+        )
+        .await;
+    }
+
     let mut first_leaders = Vec::new();
     for (cluster, _, _, children) in &mut groups {
         let member: usize =

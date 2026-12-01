@@ -2510,6 +2510,26 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             Some(value) => value,
             None => return Ok(rejected("local archive checkpoint is missing")),
         };
+        if crate::archive_attestation::required_with_raft_store(self.task_store.kv_store()).await? {
+            let verification = self
+                .task_store
+                .get_audit_archive_verification(&source_cluster_id, &peer_cluster_id)
+                .await?;
+            if !matches!(verification, Some(ref report)
+                if report.status == "verified"
+                    && crate::archive_attestation::valid_or_not_required_with_raft_store(report, self.task_store.kv_store()).await
+                    && report.source_cluster_id == source_cluster_id
+                    && report.peer_cluster_id == peer_cluster_id
+                    && report.through_log_index == checkpoint.through_log_index
+                    && report.sha256 == checkpoint.sha256
+                    && report.manifest_id == checkpoint.manifest_id
+                    && report.error.is_none())
+            {
+                return Ok(rejected(
+                    "current Raft-committed independent archive attestation is missing, invalid or revoked; peer ACK refused",
+                ));
+            }
+        }
         if checkpoint.through_log_index != through_log_index
             || checkpoint.sha256 != sha256
             || checkpoint.manifest_id != manifest_id
