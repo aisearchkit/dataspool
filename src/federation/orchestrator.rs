@@ -91,8 +91,7 @@ impl FederatedOrchestrator {
     }
 
     async fn reconcile_migration(&self, migration: FederatedMigration) -> crate::Result<()> {
-        if migration.state == MigrationState::Completed || migration.state == MigrationState::Paused
-        {
+        if migration.state == MigrationState::Completed {
             return Ok(());
         }
         if matches!(
@@ -100,6 +99,9 @@ impl FederatedOrchestrator {
             MigrationState::Cancelled | MigrationState::Failed
         ) {
             return self.compensate_terminal_migration(&migration).await;
+        }
+        if migration.state == MigrationState::Paused {
+            return self.pause_remote_task(&migration).await;
         }
 
         if self.sla_exceeded(&migration) {
@@ -147,6 +149,47 @@ impl FederatedOrchestrator {
             | MigrationState::Paused => {}
         }
         Ok(())
+    }
+
+    async fn pause_remote_task(&self, migration: &FederatedMigration) -> crate::Result<()> {
+        let Some(remote_task_id) = migration.remote_task_id.as_deref() else {
+            // A migration paused before target provisioning has no remote side effect.
+            return Ok(());
+        };
+        let mut peer = self.connect_target(&migration.target_cluster).await?;
+        let remote = peer
+            .get_remote_task(remote_task_id, &self.local_cluster_id)
+            .await?
+            .ok_or_else(|| {
+                crate::DatspoolError::Internal(format!(
+                    "Paused migration target task '{remote_task_id}' is missing"
+                ))
+            })?;
+        let remote_state = remote
+            .task
+            .as_ref()
+            .map(|task| task.state.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(remote_state.as_str(), "completed" | "failed" | "cancelled") {
+            // The target crossed a terminal boundary before the pause arrived.
+            // Reconcile its durable result instead of trying to pause a terminal task.
+            return self.reconcile_remote_task(migration).await;
+        }
+        let request_id = format!(
+            "federation:{}:g{}:pause",
+            migration.migration_id, migration.generation
+        );
+        let response = peer
+            .control_remote_task(remote_task_id, &request_id, &self.local_cluster_id, "pause")
+            .await?;
+        if !response.success {
+            return Err(crate::DatspoolError::Internal(format!(
+                "Target task pause rejected: {}",
+                response.message
+            )));
+        }
+        // Persist the target's observed Paused/Pausing state and latest checkpoint.
+        self.reconcile_remote_task(migration).await
     }
 
     fn sla_exceeded(&self, migration: &FederatedMigration) -> bool {
@@ -377,7 +420,12 @@ impl FederatedOrchestrator {
         .await?;
 
         match remote_state.as_str() {
-            "completed" if migration.state == MigrationState::Running => {
+            "completed"
+                if matches!(
+                    &migration.state,
+                    MigrationState::Running | MigrationState::Paused
+                ) =>
+            {
                 let request_id = format!(
                     "federation:{}:g{}:prepare-commit",
                     migration.migration_id, migration.generation

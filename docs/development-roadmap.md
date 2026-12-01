@@ -15,13 +15,13 @@
 5. **控制范围变更**：只有影响数据正确性、安全边界、恢复能力或发布阻断项的问题，才允许扩大当前阶段范围；新增范围必须说明原因、影响和新的结束条件。
 6. **避免基础设施自我扩张**：基础设施能力达到业务所需的可靠性后应冻结接口和协议，后续只处理缺陷、兼容性和明确的业务需求。
 
-## 2. Phase 2.9 — 联邦信任与审计安全收尾
+## 2. Phase 2.9 — 联邦信任与审计安全收尾（已完成并冻结）
 
 ### 2.1 阶段目标
 
-完成现有 Raft 管理的 Auditor Trust Store、审计归档证明和 CA 生命周期之间的安全闭环。此阶段只做剩余安全门禁，不再扩展 Auditor、Trust Store 或 CA 协议本身。
+已完成现有 Raft 管理的 Auditor Trust Store、审计归档证明和 CA 生命周期之间的安全闭环。Phase 2.9 于 2026-12-02 关闭并冻结；不再扩展 Auditor、Trust Store 或 CA 协议本身。
 
-### 2.2 剩余交付与验收条件
+### 2.2 已交付安全门禁与验收条件
 
 | 安全门禁 | 必须交付的行为 | 验收条件 |
 |---|---|---|
@@ -45,32 +45,61 @@
 - 不要求配置或连接 AWS、GCP，也不把云端资源验证列为当前阶段验收条件。
 - **现有 AWS、GCP 相关代码、配置、依赖、部署文件和文档暂时保留**；本阶段不启用、不删除、不重构，也不要求实际云端验证。未来是否使用由独立需求决定。
 
-### 2.5 阶段结束标准
+### 2.5 阶段结束标准与完成记录
 
-上述三个安全门禁均有明确的拒绝路径和持久化行为证明；约定的进程级 E2E 与相关 CI 通过；运维文档与实际行为一致；代码已提交并推送。满足这些条件后，Phase 2.9 关闭并冻结。后续只接受缺陷修复、安全修复和兼容性修复，不继续扩展该阶段的协议与功能。
+上述三个安全门禁均有明确的拒绝路径和持久化行为证明；约定的进程级 E2E 与相关 CI 通过；运维文档与实际行为一致；代码已提交并推送。**本阶段验收已完成**：
 
-## 3. Phase 3.0 — Federated Migration Orchestration
+- 密钥吊销后的历史签名重放、Peer ACK、Retention 启用、Prune 和 CA Stage 均由真实 Raft 状态拒绝。
+- 两个独立三成员 Raft 集群完成 Leader 故障、重启、旧快照注入和恢复锚点校验。
+- 修复 CA 生命周期命令在“提交成功但 ACK 丢失”后的幂等重放：已提交请求先由原命令处理器验证 payload，新的生命周期变更仍必须通过当前归档门禁。
+- CI：<https://github.com/aisearchkit/dataspool/actions/runs/46772901104>，成功。
+- Federation Process E2E：<https://github.com/aisearchkit/dataspool/actions/runs/46772901125>，8 项通过，0 项失败。
+
+Phase 2.9 现已关闭并冻结。后续只接受缺陷修复、安全修复和兼容性修复，不继续扩展该阶段的协议与功能。
+
+## 3. Phase 3.0 — Federated Migration Orchestration（已启动）
 
 ### 3.1 启动条件
 
-Phase 2.9 达到上述结束标准后，正式启动 Phase 3.0。Phase 3.0 的工作重心从信任基础设施转回 Dataspool 的核心业务：跨集群 Elasticsearch 数据迁移的编排、执行和恢复。
+Phase 2.9 的三个安全门禁和阶段验收条件均已通过，因此 Phase 3.0 于 2026-12-02 正式启动。工作重心从信任基础设施转回 Dataspool 的核心业务：跨集群 Elasticsearch 数据迁移的编排、执行和恢复。
 
-### 3.2 业务目标
+### 3.2 已有业务能力基线（避免重复建设）
+
+代码盘点确认以下能力已有实现；后续只补齐明确的业务缺口，不重新建设同类基础设施：
+
+- **3.0.1 Cluster Registry：已完成基线**。`/api/v1/federation/clusters` 提供注册和列表，heartbeat 更新健康状态；Raft 状态机固定集群身份指纹，并覆盖幂等注册、身份变更拒绝和快照恢复。
+- **3.0.2 Migration Orchestration：核心路径已实现，操作闭环正在补齐**。Leader 驱动的 `FederatedOrchestrator` 通过 mTLS gRPC 在目标集群创建任务，使用 generation-scoped 幂等请求、Prepare/Commit 两阶段提交、失败补偿和 SLA 策略。当前发现并正在修复手动 Pause 没有传递到目标任务的问题。
+- **3.0.3 Recovery：已有 Raft 组级验证，OS 进程级验收尚未完成**。现有测试覆盖独立 Raft 组、网络分区、Prepare/Commit ACK 丢失、Raft 节点重启和 Leader 切换；这些测试不等同于独立操作系统进程的崩溃恢复 E2E。
+- **3.0.4 Migration Operations：API 基线已存在**。现有接口提供迁移列表、详情和带 `expected_generation` 的状态转换；远端进度、checkpoint、失败原因和 SLA 告警已有数据模型或查询入口。先修复操作语义，不为已有能力重复增加 API。
+
+### 3.3 业务目标
 
 让用户能够在两个独立 Dataspool 集群之间创建、观察、控制并恢复迁移任务；源端、目标端和协调流程在进程崩溃、Leader 切换或网络短暂中断后能够收敛到可解释、可恢复的状态。
 
-### 3.3 建议交付顺序
+### 3.4 当前交付：Cross-Cluster Migration 操作闭环
 
-| 里程碑 | 业务交付物 | 完成标准 |
+当前先完成一个明确的业务缺口，不扩展新的通用协议或测试框架：
+
+- Pause：源端进入 Paused 后，协调器必须通过 mTLS 将目标任务暂停，并持久化目标侧观测状态。
+- Resume：源端从 Paused 进入 Preparing 后，协调器必须恢复目标任务，再将源端推进到 Running。
+- 目标任务在 Pause 到达前已 Completed、Failed 或 Cancelled 时，协调器必须对账终态，不能对终态任务重复发送 Pause 并把迁移永久卡住。
+- Cancel / Failed：继续使用已有远端补偿协议，保证目标侧不会遗留未处理的迁移副作用。
+- Retry：使用新 generation 和新的远端任务幂等键，不能复用上一代执行结果。
+
+**本次有限验收**：在真实 mTLS gRPC 下完成 Running → Paused → Preparing → Running；验证源端状态、目标任务状态和远端进度一致；再完成现有 Prepare/Commit ACK 丢失和源端恢复测试。该交付通过后关闭本项，不再为 Pause/Resume 增加相似测试场景。
+
+### 3.5 后续里程碑与状态
+
+| 里程碑 | 业务交付物 | 当前状态与结束标准 |
 |---|---|---|
-| 3.0.1 Federated Cluster Registry | 集群注册、身份绑定、Peer 关系和健康/能力视图 | 集群身份唯一且可验证；离线、重连和重新加入状态可查询；不依赖人工修改 Raft 内部状态 |
-| 3.0.2 Cross-Cluster Migration | 跨集群迁移任务创建、阶段推进、源/目标状态关联和幂等请求处理 | 用户可创建并跟踪一项真实迁移；重复请求不会产生重复任务或重复写入副作用；两端状态可关联 |
-| 3.0.3 Recovery & Reconciliation | 崩溃恢复、双侧状态对账、失败重试和不确定结果处理 | 在约定的关键提交边界注入进程故障后，重启可继续或明确进入人工处理状态；不得静默丢失或重复确认迁移进度 |
-| 3.0.4 Migration Operations | 任务列表、详情、暂停/恢复/取消/重试、进度和失败诊断 | 运维人员可通过 API 查询并控制迁移；状态、操作结果和审计信息一致且可追踪 |
+| 3.0.1 Federated Cluster Registry | 集群注册、身份绑定、Peer 关系和健康/能力视图 | **已有实现**；只修复发现的缺陷，不重复开发 |
+| 3.0.2 Cross-Cluster Migration | 跨集群任务创建、执行、Pause/Resume、幂等提交和补偿 | **当前进行中**；上述 mTLS Pause/Resume 验收通过后关闭 |
+| 3.0.3 Recovery & Reconciliation | 独立源端进程在目标端提交后、源端 ACK 前崩溃；重启后自动对账 | **后续唯一重点**；一个专用进程级 E2E 覆盖该提交边界，验证不重复创建任务并最终收敛为 Completed |
+| 3.0.4 Migration Operations | 任务列表、详情、暂停/恢复/取消/重试、进度和失败诊断 | **已有 API 基线**；只有当现有状态转换 API 无法表达业务操作时，才增加专用端点 |
 
-各里程碑开始时再细化接口和有限验收用例，不预先建设与交付无关的通用平台能力。优先复用现有 Raft 控制面、任务状态、调度、租约 fencing、checkpoint、DLQ 和 Elasticsearch Source/Sink。
+各里程碑开始时再细化有限验收用例，不预先建设与交付无关的通用平台能力。优先复用现有 Raft 控制面、任务状态、调度、租约 fencing、checkpoint、DLQ 和 Elasticsearch Source/Sink。
 
-### 3.4 Phase 3.0 阶段结束标准
+### 3.6 Phase 3.0 阶段结束标准
 
 至少完成一条端到端的跨集群 Elasticsearch 迁移业务路径：能够注册并识别两端集群、创建迁移、执行数据传输、持久化进度、处理可恢复故障，并通过运维 API 查询和控制任务。关键故障边界有针对性的自动化验证，相关 CI 通过，部署与运维文档齐备。达到该标准后再规划后续阶段，不以持续增加基础设施测试或抽象作为完成目标。
 

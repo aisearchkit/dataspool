@@ -848,6 +848,65 @@ async fn independent_raft_clusters_recover_from_partition_lost_acks_and_source_c
     let remote_task_id = persisted.remote_task_id.clone().unwrap();
     assert_eq!(target.task_store.list_tasks().await.unwrap().len(), 1);
 
+    // A manual pause is a bilateral operation: the source state transition
+    // must be reconciled to the target over the real mTLS TaskService channel.
+    let paused = source
+        .node()
+        .propose(Command::TransitionFederatedMigration {
+            migration_id: "e2e-migration-commit-loss".into(),
+            next_state: MigrationState::Paused,
+            expected_generation: 0,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            error: None,
+            request_id: "e2e-manual-pause".into(),
+            actor: "e2e-operator".into(),
+        })
+        .await
+        .unwrap();
+    assert!(paused.success, "{}", paused.message);
+    orchestrator.reconcile_once().await.unwrap();
+    let remote_task = target.task_store.list_tasks().await.unwrap().remove(0);
+    assert_eq!(remote_task.state, crate::types::TaskState::Paused);
+    assert_eq!(
+        source
+            .task_store
+            .get_federated_migration("e2e-migration-commit-loss")
+            .await
+            .unwrap()
+            .unwrap()
+            .remote_task_state
+            .as_deref(),
+        Some("paused")
+    );
+
+    let resumed = source
+        .node()
+        .propose(Command::TransitionFederatedMigration {
+            migration_id: "e2e-migration-commit-loss".into(),
+            next_state: MigrationState::Preparing,
+            expected_generation: 0,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            error: None,
+            request_id: "e2e-manual-resume".into(),
+            actor: "e2e-operator".into(),
+        })
+        .await
+        .unwrap();
+    assert!(resumed.success, "{}", resumed.message);
+    orchestrator.reconcile_once().await.unwrap();
+    let remote_task = target.task_store.list_tasks().await.unwrap().remove(0);
+    assert!(matches!(
+        remote_task.state,
+        crate::types::TaskState::Running { .. }
+    ));
+    persisted = source
+        .task_store
+        .get_federated_migration("e2e-migration-commit-loss")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.state, MigrationState::Running);
+
     complete_remote_task(&target, &remote_task_id).await;
 
     // Drop the real gRPC Prepare response only after the target handler has
