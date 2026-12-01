@@ -10323,7 +10323,7 @@ mod tests {
                     request_id: "register-v1".into(),
                     actor: "security-admin".into(),
                 },
-                45,
+                42,
             )
             .await
             .unwrap();
@@ -10373,7 +10373,7 @@ mod tests {
                     request_id: "register-v1".into(),
                     actor: "security-admin".into(),
                 },
-                42,
+                45,
             )
             .await
             .unwrap();
