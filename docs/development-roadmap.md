@@ -152,6 +152,7 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 - 原 `/admin/migrations`、`/admin/dlq`、`/admin/trust-rotations` 保留，并增加返回 Dashboard 的导航。
 - Cluster Management 首个增量：新增 `/admin/clusters`，复用 overview 安全投影展示集群状态、endpoint、版本、能力、身份指纹前缀和心跳时间；通过现有注册 API 添加 Peer。未提供编辑、删除或主动连通性探测，因为后端目前没有对应的安全业务 API。
 - Migration Wizard 首个修正：不再要求运维人员手写 JSON，使用结构化 ES URL、索引、批大小和 TLS/Scroll 选项生成 `type: document` 驱动配置；联邦能力默认值改为 `task-provisioning,distributed-commit`。由于迁移配置复制进 Raft，向导不收集密码/API Key，避免把明文凭据写入复制状态。
+- Migration Monitor 首个增量：联邦 Orchestrator 将目标端已对账的 Task/Shard checkpoint 汇总（Shard 状态、节点、文档/字节数、耗时和吞吐）写入现有迁移进度记录；详情页用真实 checkpoint 展示进度条和 Shard 明细，不声称这是未对账的实时采样。
 - 静态 JS 语法、Rust 格式和 diff 检查通过；新增页面路由和 overview API 认证/敏感配置脱敏断言。CI 尚待验证。
 
 ### 5.2 本阶段有限交付范围与实施顺序

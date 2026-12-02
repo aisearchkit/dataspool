@@ -334,6 +334,7 @@ The UI supports:
 - Reviewing registered cluster health and capabilities.
 - Creating a migration plan by selecting two registered, non-offline clusters and entering the Elasticsearch source and sink configuration JSON objects.
 - Inspecting migration generation, state, remote task ID/state, last reconciliation time, checkpoint and last error.
+- Inspecting the latest target Task/Shard checkpoint persisted by the federated reconciler, including shard state, assigned node, processed document/byte counts, elapsed time and reported throughput. This is the latest reconciled snapshot, not a direct live query to Elasticsearch.
 - Requesting Start, Pause, Resume, Retry or Cancel where the current state allows it. Every transition carries the observed generation and a unique request ID; the Raft state machine remains authoritative and can reject stale or invalid actions.
 
 The UI does not provision Elasticsearch credentials, bypass peer mTLS, or directly execute data-plane work. The elected `FederatedOrchestrator` remains responsible for provisioning and advancing the migration. API authentication and role checks apply to all operations. Navigation is also available from the DLQ and trust-rotation pages.
