@@ -57,7 +57,7 @@
 
 Phase 2.9 现已关闭并冻结。后续只接受缺陷修复、安全修复和兼容性修复，不继续扩展该阶段的协议与功能。
 
-## 3. Phase 3.0 — Federated Migration Orchestration（已启动）
+## 3. Phase 3.0 — Federated Migration Orchestration（已完成并关闭）
 
 ### 3.1 启动条件
 
@@ -113,9 +113,25 @@ Phase 2.9 的三个安全门禁和阶段验收条件均已通过，因此 Phase 
 
 各里程碑开始时再细化有限验收用例，不预先建设与交付无关的通用平台能力。优先复用现有 Raft 控制面、任务状态、调度、租约 fencing、checkpoint、DLQ 和 Elasticsearch Source/Sink。
 
-### 3.7 Phase 3.0 阶段结束标准
+### 3.7 已完成：Migration Operations REST API 业务契约
 
-至少完成一条端到端的跨集群 Elasticsearch 迁移业务路径：能够注册并识别两端集群、创建迁移、执行数据传输、持久化进度、处理可恢复故障，并通过运维 API 查询和控制任务。关键故障边界有针对性的自动化验证，相关 CI 通过，部署与运维文档齐备。达到该标准后再规划后续阶段，不以持续增加基础设施测试或抽象作为完成目标。
+已补齐真实单节点 Raft + RocksDB 下的 HTTP 业务生命周期验收，使用认证后的 REST 请求而非直接调用状态机：
+
+- 注册 Source / Target 集群后，通过 `POST /api/v1/federation/migrations` 创建迁移。
+- 通过列表与详情 API 观察迁移记录和状态。
+- 通过状态转换 API 完成 Planned → Preparing → Paused → Preparing。
+- 验证失败后 Retry 使用新 generation，旧 generation 的写请求返回 `409 Conflict`。
+- 保留未认证 `401`、不存在资源 `404`、Raft 不可用 `503` 的既有契约测试。
+
+**有限验收已通过**：CI <https://github.com/aisearchkit/dataspool/actions/runs/46837773983>，全部 Unit Tests 通过；新增 API 生命周期测试包含在其中。该测试不模拟或替代跨集群 mTLS/真实 ES 数据面验收，后两者分别由 3.0.2 和 3.0.4 的既有 E2E 覆盖。
+
+### 3.8 Phase 3.0 阶段关闭记录
+
+Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与控制、失败重试、远端进度对账、进程崩溃恢复、真实 Elasticsearch 数据传输，以及经过认证的运维 REST 查询和状态控制均已有实现及对应验收。**Phase 3.0 正式关闭。**
+
+后续不自动扩展相似测试、Raft/Registry/审计基础设施或通用运维 API。Phase 3.1 暂不预设技术任务，须由明确的下一项业务需求驱动。
+
+说明：本次提交触发的 Federation Process E2E 工作流中，迁移进程恢复相关测试通过，但整体工作流仍被既有 `federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_raft_leaders` 测试失败阻断。该失败属于已冻结的 Trust Bundle/CA 范围，不是本次 API 变更；不将其伪装成全绿，也不借此扩展 Phase 2.9。Phase 3.0.3 的独立进程恢复验收已有专用通过记录（见 3.5）。
 
 ## 4. 阶段计划维护
 
