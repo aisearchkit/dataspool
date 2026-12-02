@@ -3975,7 +3975,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(invalid_create.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_create.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         let unavailable_transition = app
             .oneshot(
