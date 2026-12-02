@@ -3493,7 +3493,7 @@ mod tests {
         let migration_ui_body = axum::body::to_bytes(migration_ui.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(String::from_utf8_lossy(&migration_ui_body).contains("Migration operations."));
+        assert!(String::from_utf8_lossy(&migration_ui_body).contains("Migration<br>operations."));
         let admin_policy_update_requires_raft = app
             .clone()
             .oneshot(
