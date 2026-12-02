@@ -313,6 +313,12 @@ Authenticated TaskService peer RPCs require both a verified mTLS client certific
 
 `POST /api/v1/federation/clusters/{cluster_id}/heartbeat` accepts `identity_fingerprint`, `status` (`healthy`, `degraded`, or `offline`) and a unique `request_id`. Read endpoints are `GET /api/v1/federation/clusters`, `GET /api/v1/federation/migrations`, and `GET /api/v1/federation/migrations/{migration_id}`.
 
+### Dataspool operator console
+
+The unified operator overview is available at `/admin`. Authenticate with an operator bearer token to load the live overview API (`GET /api/v1/overview`). The dashboard combines Raft-backed task metrics, task aggregates, registered federation peers, federated migration state, SLA alerts, and worker-node records. The overview projection intentionally excludes Elasticsearch source/sink configuration and peer CA bundle material.
+
+The console navigation links to the existing migration, DLQ, and trust-rotation operator pages. Cluster, validation, worker, audit, and settings navigation entries are marked as planned in the console and are not clickable until their pages are delivered.
+
 ### Migration operations UI
 
 The embedded operator console is available at `/admin/migrations`. It uses the existing authenticated federation APIs; the page itself does not receive or store operator credentials on the server. Enter an operator bearer token to load the cluster registry and migration list.

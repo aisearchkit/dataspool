@@ -81,7 +81,7 @@ docker compose -f deploy/compose/elasticsearch-compat.yml down -v
 │   ├── storage/              # KV 与分层存储
 │   └── task/                # 任务与 Shard 元数据
 ├── tests/                  # 集成测试与测试集群脚本
-├── web/                    # Embedded operator UIs (migrations, DLQ, trust rotations)
+├── web/                    # Embedded Dataspool Console and operator UIs
 ├── Cargo.toml
 └── README.md
 ```

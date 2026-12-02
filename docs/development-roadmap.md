@@ -137,20 +137,33 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 
 每个阶段的计划文档至少记录：业务问题、交付物、范围内/范围外事项、验收条件、结束标准和已知限制。阶段关闭时记录实际结果与未完成事项；未完成但不阻断交付的增强项移入后续计划，不得默认为当前阶段永久扩项。
 
-## 5. Phase 3.1 — Migration Operations UI（进行中）
+## 5. Phase 3.1 — Dataspool Web Console（进行中）
 
 ### 5.1 业务目标
 
-让运维人员不必手工拼接 REST 请求，即可通过 Dataspool 内嵌 Web 控制台完成跨集群迁移的日常操作。复用 Phase 3.0 已关闭的 Registry、FederatedOrchestrator、Raft 和 REST API，不重建后端能力。
+提供统一、可实际用于日常运维的 Dataspool Web Console，覆盖集群、迁移、验证、执行器和运维管理。优先复用已有 API 和状态；只有界面缺少真实业务数据或操作入口时才补充必要 API，不重建 Phase 3.0 的 Registry、FederatedOrchestrator、Raft 能力。
 
-### 5.2 本阶段有限交付范围
+### 5.1.1 当前交付进度（Console increment 1）
 
-- `/admin/migrations` 独立迁移管理入口，并可从现有 DLQ / Trust Rotation 页面导航进入。
-- 集群注册与列表：填写控制面 endpoint、身份指纹、版本和能力；展示健康状态及能力。
-- 迁移创建：选择两个已注册且非 Offline 的 Dataspool 集群，填写 ES Source / Sink JSON 配置和迁移基本参数。
-- 迁移观察：列表、状态筛选、详情、generation、远端任务状态、checkpoint、最近对账时间和失败原因。
-- 迁移控制：按当前状态提供 Start、Pause、Resume、Retry、Cancel；每个请求携带当前 generation 和唯一 request ID，由后端再次校验。
-- Bearer Token 认证、操作错误反馈、响应式布局；前端不持有权威状态，不绕过 Raft 或 mTLS。
+- 新增统一入口 `/admin`，提供全局导航和 Dashboard。
+- 新增受 Bearer Token 保护的 `GET /api/v1/overview`，汇总 TaskStore 的 operational metrics、task aggregate、联邦集群（脱敏投影）、迁移（不包含 source/sink 配置）、SLA alerts 和 Worker node 状态。
+- Dashboard 展示集群数量/健康、联邦迁移状态、文档处理总量、Task/Shard 生命周期统计、SLA 告警、Worker 节点和已上报容量。
+- 页面每 15 秒读取真实 API；未上报的容量数据明确显示为空，不生成模拟指标。
+- 原 `/admin/migrations`、`/admin/dlq`、`/admin/trust-rotations` 保留，并增加返回 Dashboard 的导航。
+- 静态 JS 语法、Rust 格式和 diff 检查通过；新增页面路由和 overview API 认证/敏感配置脱敏断言。CI 尚待验证。
+
+### 5.2 本阶段有限交付范围与实施顺序
+
+| 增量 | 页面 / 能力 | 完成标准 |
+|---|---|---|
+| 3.1.1 | Dashboard + 统一导航 | 真实任务/分片指标、联邦集群与迁移概况、SLA 告警、节点和容量；无数据时明确显示未上报 |
+| 3.1.2 | Cluster Management | 集群列表/详情、注册、连接与身份检查、能力和版本信息、健康状态、编辑/下线/移除（仅在后端已有安全语义时提供） |
+| 3.1.3 | Migration Wizard & Monitor | 表单式创建、Source/Target 索引和配置检查、迁移前预检查、Shard 级进度、吞吐/文档/失败统计、日志/错误、阶段时间线和控制操作 |
+| 3.1.4 | Validation & Report | Source/Target 文档数量、ID/内容验证、Mapping/设置差异、失败清单、可导出的迁移报告；仅展示后端实际执行并持久化的验证结果 |
+| 3.1.5 | Workers & DLQ | Worker/节点状态、任务分配与容量、DLQ 筛选/查看/显式选择重放；复用现有任务和 DLQ API |
+| 3.1.6 | Audit & System Administration | 审计查询、现有角色能力说明和安全配置查看；只有已有明确后端权限模型时才开放变更入口 |
+
+各增量依序实施，完成一个就做对应真实 API 验收和浏览器操作验收；不以 mock 数据或纯静态截图作为完成依据。
 
 ### 5.3 范围外
 
@@ -161,7 +174,7 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 
 ### 5.4 结束标准
 
-- UI 页面由 Dataspool HTTP 服务提供，API 认证/角色约束保持有效。
-- 集群注册、迁移创建、列表/详情、状态筛选和允许的迁移控制均能通过真实 HTTP API 完成。
-- 静态 JS 语法检查、Rust 格式检查和相关 CI 通过。
-- 运维文档说明入口、操作和凭据边界；代码提交并推送后关闭 Phase 3.1。
+- 上述 3.1.1–3.1.6 页面/能力全部交付，所有可操作控件连接真实 API；未实现的能力不得伪装成可用。
+- 核心流程完成浏览器端验收：集群登记与查看、创建迁移、观察进度、暂停/恢复/重试、查看验证结果和处理 DLQ。
+- API 认证/角色约束保持有效；敏感配置不出现在概览和列表投影中。
+- 静态检查、相关 CI 和浏览器端业务验收通过；运维文档说明入口、操作和凭据边界。代码提交并推送后关闭 Phase 3.1。

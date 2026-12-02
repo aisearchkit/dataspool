@@ -34,6 +34,7 @@ use crate::{
 const UI: &str = include_str!("../../web/dlq.html");
 const TRUST_ROTATION_UI: &str = include_str!("../../web/trust-rotations.html");
 const MIGRATION_UI: &str = include_str!("../../web/migrations.html");
+const CONSOLE_UI: &str = include_str!("../../web/console.html");
 const MAX_PAGE_SIZE: usize = 200;
 const MAX_REPLAY_IDS: usize = 100;
 
@@ -207,6 +208,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 get(export_retirement_anchor),
             )
             .route("/api/v1/session", get(current_session))
+            .route("/api/v1/overview", get(overview))
             .route("/api/v1/alerts/sla", get(list_sla_alerts))
             .route(
                 "/api/v1/federation/clusters",
@@ -302,6 +304,8 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             ))
             .with_state(self.state);
         Router::new()
+            .route("/admin", get(console_ui))
+            .route("/admin/", get(console_ui))
             .route("/admin/dlq", get(ui))
             .route("/admin/trust-rotations", get(trust_rotation_ui))
             .route("/admin/migrations", get(migration_ui))
@@ -633,6 +637,10 @@ fn audit_page(events: Vec<crate::task::AuditEvent>, limit: usize) -> AuditPage {
         next_before_log_index,
         sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
     }
+}
+
+async fn console_ui() -> Html<&'static str> {
+    Html(CONSOLE_UI)
 }
 
 async fn current_session(headers: axum::http::HeaderMap) -> Json<AuthenticatedSession> {
@@ -2134,6 +2142,117 @@ async fn transition_federated_migration<S: KvStore + Clone>(
     }
 }
 
+async fn overview<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Response {
+    if let Some(raft) = state.raft.as_ref()
+        && let Err(error) = raft.ensure_linearizable().await
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
+    }
+    let metrics = match state.tasks.operational_metrics().await {
+        Ok(value) => value,
+        Err(error) => return internal_error(error),
+    };
+    let clusters = match state.tasks.list_federated_clusters().await {
+        Ok(value) => value,
+        Err(error) => return internal_error(error),
+    };
+    let migrations = match state.tasks.list_federated_migrations().await {
+        Ok(value) => value,
+        Err(error) => return internal_error(error),
+    };
+    let alerts = match state.tasks.sla_alerts().await {
+        Ok(value) => value,
+        Err(error) => return internal_error(error),
+    };
+    let nodes = match state.tasks.list_nodes().await {
+        Ok(value) => value,
+        Err(error) => return internal_error(error),
+    };
+    let tasks = match state.tasks.list_tasks().await {
+        Ok(value) => value,
+        Err(error) => return internal_error(error),
+    };
+    let docs_processed_total: u64 = tasks.iter().map(|task| task.aggregate.docs_processed).sum();
+    let bytes_processed_total: u64 = tasks
+        .iter()
+        .map(|task| task.aggregate.bytes_processed)
+        .sum();
+    let throughput_docs_per_sec: f64 = tasks
+        .iter()
+        .map(|task| task.aggregate.throughput_docs_per_sec)
+        .sum();
+    let task_progress: Vec<_> = tasks.into_iter().map(|task| serde_json::json!({
+        "task_id": task.task_id,
+        "name": task.name,
+        "state": task.state,
+        "shard_count": task.shard_count,
+        "completed_shards": task.aggregate.completed_shards,
+        "failed_shards": task.aggregate.failed_shards,
+        "docs_processed": task.aggregate.docs_processed,
+        "bytes_processed": task.aggregate.bytes_processed,
+        "throughput_docs_per_sec": task.aggregate.throughput_docs_per_sec,
+        "updated_at": task.updated_at.duration_since(std::time::UNIX_EPOCH).ok().map(|duration| duration.as_millis() as u64),
+    })).collect();
+    let clusters: Vec<_> = clusters.into_iter().map(|cluster| serde_json::json!({
+        "cluster_id": cluster.cluster_id,
+        "endpoint": cluster.endpoint,
+        "identity_fingerprint_prefix": cluster.identity_fingerprint.chars().take(12).collect::<String>(),
+        "version": cluster.version,
+        "capabilities": cluster.capabilities,
+        "status": cluster.status,
+        "last_seen_at_ms": cluster.last_seen_at_ms,
+        "updated_at_ms": cluster.updated_at_ms,
+    })).collect();
+    // Deliberately omit source/sink configuration and all credential-bearing payloads.
+    let migrations: Vec<_> = migrations
+        .into_iter()
+        .map(|migration| {
+            serde_json::json!({
+                "migration_id": migration.migration_id,
+                "task_name": migration.task_name,
+                "source_cluster": migration.source_cluster,
+                "target_cluster": migration.target_cluster,
+                "task_id": migration.task_id,
+                "state": migration.state,
+                "generation": migration.generation,
+                "created_at_ms": migration.created_at_ms,
+                "updated_at_ms": migration.updated_at_ms,
+                "last_error": migration.last_error,
+                "remote_task_id": migration.remote_task_id,
+                "remote_task_state": migration.remote_task_state,
+                "last_reconciled_at_ms": migration.last_reconciled_at_ms,
+                "deadline_at_ms": migration.deadline_at_ms,
+            })
+        })
+        .collect();
+    let nodes: Vec<_> = nodes
+        .into_iter()
+        .map(|node| {
+            serde_json::json!({
+                "node_id": node.node_id,
+                "address": node.address,
+                "status": node.status,
+                "last_heartbeat_ms": node.last_heartbeat_ms,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "collected_at_ms": chrono::Utc::now().timestamp_millis(),
+        "metrics": metrics,
+        "summary": {
+            "docs_processed_total": docs_processed_total,
+            "bytes_processed_total": bytes_processed_total,
+            "throughput_docs_per_sec": throughput_docs_per_sec,
+        },
+        "tasks": task_progress,
+        "clusters": clusters,
+        "migrations": migrations,
+        "alerts": alerts,
+        "nodes": nodes,
+    }))
+    .into_response()
+}
+
 async fn list_federated_clusters<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Response {
     if let Some(raft) = state.raft.as_ref()
         && let Err(error) = raft.ensure_linearizable().await
@@ -3332,6 +3451,22 @@ mod tests {
             .unwrap();
         assert_eq!(ui.status(), StatusCode::OK);
 
+        let console = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(console.status(), StatusCode::OK);
+        let console_body = axum::body::to_bytes(console.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&console_body).contains("Dataspool overview"));
+
         let trust_ui = app
             .clone()
             .oneshot(
@@ -3388,6 +3523,45 @@ mod tests {
         let trust_ui_html = String::from_utf8(trust_ui_body.to_vec()).unwrap();
         assert!(trust_ui_html.contains("Operator confirmation"));
         assert!(trust_ui_html.contains("ActivationBarrier is committed"));
+
+        let overview_unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overview_unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let overview_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/overview")
+                    .header(
+                        "authorization",
+                        "Bearer a-secure-test-token-with-at-least-32-bytes",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overview_response.status(), StatusCode::OK);
+        let overview_body = axum::body::to_bytes(overview_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let overview_json: serde_json::Value = serde_json::from_slice(&overview_body).unwrap();
+        assert!(overview_json.get("metrics").is_some());
+        assert!(overview_json.get("summary").is_some());
+        assert!(overview_json.get("clusters").is_some());
+        assert!(overview_json.get("migrations").is_some());
+        assert!(overview_json.get("nodes").is_some());
+        assert!(!String::from_utf8_lossy(&overview_body).contains("source_config"));
+        assert!(!String::from_utf8_lossy(&overview_body).contains("trust_bundle_pem"));
 
         let session_unauthorized = app
             .clone()
