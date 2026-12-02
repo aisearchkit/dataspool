@@ -61,7 +61,7 @@ env:
 
 jobs:
   federation-process-e2e:
-    name: Six-member Raft, bilateral CA, and browser recovery
+    name: Six-member Raft, CA rotation, migration process recovery, and browser recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -85,7 +85,7 @@ jobs:
             test rules /work/deploy/prometheus/federation-trust-rotation-alerts.test.yml
           docker run --rm --entrypoint /bin/promtool -v "$PWD:/work" prom/prometheus:v3.5.0 \
             test rules /work/deploy/prometheus/federated-audit-compliance-alerts.test.yml
-      - name: Run federated CA lifecycle process-crash integration
+      - name: Run federation and migration process-crash integrations
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: cargo test --test federation_rotation_process --all-features -- --nocapture --test-threads=1

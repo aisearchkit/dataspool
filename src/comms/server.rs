@@ -48,6 +48,10 @@ pub struct GrpcServer {
     rotation_event_ack_gate: Option<PathBuf>,
     #[cfg(feature = "test-fault-injection")]
     rotation_event_ack_drop_after: usize,
+    #[cfg(feature = "test-fault-injection")]
+    federated_commit_ack_drop_marker: Option<PathBuf>,
+    #[cfg(feature = "test-fault-injection")]
+    federated_commit_ack_gate: Option<PathBuf>,
 }
 
 impl GrpcServer {
@@ -75,6 +79,10 @@ impl GrpcServer {
             rotation_event_ack_gate: None,
             #[cfg(feature = "test-fault-injection")]
             rotation_event_ack_drop_after: 0,
+            #[cfg(feature = "test-fault-injection")]
+            federated_commit_ack_drop_marker: None,
+            #[cfg(feature = "test-fault-injection")]
+            federated_commit_ack_gate: None,
         })
     }
 
@@ -138,6 +146,15 @@ impl GrpcServer {
         self
     }
 
+    /// Drop the next target migration Commit response after the handler returns.
+    /// The gate keeps the RPC pending while the parent SIGKILLs the source process.
+    #[cfg(feature = "test-fault-injection")]
+    pub fn with_federated_commit_ack_drop_marker(mut self, marker: PathBuf, gate: PathBuf) -> Self {
+        self.federated_commit_ack_drop_marker = Some(marker);
+        self.federated_commit_ack_gate = Some(gate);
+        self
+    }
+
     /// Start the gRPC server until the process receives its shutdown signal.
     pub async fn serve(self) -> Result<()> {
         self.serve_until_cancelled(crate::CancellationToken::new())
@@ -160,6 +177,8 @@ impl GrpcServer {
             self.rotation_event_ack_drop_marker.clone(),
             self.rotation_event_ack_gate.clone(),
             self.rotation_event_ack_drop_after,
+            self.federated_commit_ack_drop_marker.clone(),
+            self.federated_commit_ack_gate.clone(),
         );
 
         loop {
@@ -297,9 +316,12 @@ struct DropRotationProofAckLayer {
     event_marker: Option<Arc<PathBuf>>,
     event_gate: Option<Arc<PathBuf>>,
     event_drop_after: usize,
+    commit_marker: Option<Arc<PathBuf>>,
+    commit_gate: Option<Arc<PathBuf>>,
     event_seen: Arc<AtomicUsize>,
     proof_dropped: Arc<AtomicBool>,
     event_dropped: Arc<AtomicBool>,
+    commit_dropped: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "test-fault-injection")]
@@ -309,15 +331,20 @@ impl DropRotationProofAckLayer {
         event_marker: Option<PathBuf>,
         event_gate: Option<PathBuf>,
         event_drop_after: usize,
+        commit_marker: Option<PathBuf>,
+        commit_gate: Option<PathBuf>,
     ) -> Self {
         Self {
             proof_marker: proof_marker.map(Arc::new),
             event_marker: event_marker.map(Arc::new),
             event_gate: event_gate.map(Arc::new),
             event_drop_after,
+            commit_marker: commit_marker.map(Arc::new),
+            commit_gate: commit_gate.map(Arc::new),
             event_seen: Arc::new(AtomicUsize::new(0)),
             proof_dropped: Arc::new(AtomicBool::new(false)),
             event_dropped: Arc::new(AtomicBool::new(false)),
+            commit_dropped: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -333,9 +360,12 @@ impl<S> Layer<S> for DropRotationProofAckLayer {
             event_marker: self.event_marker.clone(),
             event_gate: self.event_gate.clone(),
             event_drop_after: self.event_drop_after,
+            commit_marker: self.commit_marker.clone(),
+            commit_gate: self.commit_gate.clone(),
             event_seen: self.event_seen.clone(),
             proof_dropped: self.proof_dropped.clone(),
             event_dropped: self.event_dropped.clone(),
+            commit_dropped: self.commit_dropped.clone(),
         }
     }
 }
@@ -348,9 +378,12 @@ struct DropRotationProofAck<S> {
     event_marker: Option<Arc<PathBuf>>,
     event_gate: Option<Arc<PathBuf>>,
     event_drop_after: usize,
+    commit_marker: Option<Arc<PathBuf>>,
+    commit_gate: Option<Arc<PathBuf>>,
     event_seen: Arc<AtomicUsize>,
     proof_dropped: Arc<AtomicBool>,
     event_dropped: Arc<AtomicBool>,
+    commit_dropped: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "test-fault-injection")]
@@ -382,12 +415,20 @@ where
         let event_marker = self.event_marker.clone();
         let event_gate = self.event_gate.clone();
         let event_drop_after = self.event_drop_after;
+        let commit_marker = self.commit_marker.clone();
+        let commit_gate = self.commit_gate.clone();
         let event_seen = self.event_seen.clone();
         let proof_dropped = self.proof_dropped.clone();
         let event_dropped = self.event_dropped.clone();
+        let commit_dropped = self.commit_dropped.clone();
         Box::pin(async move {
             let response = inner.call(request).await?;
-            let marker = if path.contains("provefederatedcertificaterotation")
+            let marker = if path.contains("commitfederatedmigration")
+                && commit_marker.is_some()
+                && !commit_dropped.swap(true, Ordering::SeqCst)
+            {
+                commit_marker.as_ref()
+            } else if path.contains("provefederatedcertificaterotation")
                 && proof_marker.is_some()
                 && !proof_dropped.swap(true, Ordering::SeqCst)
             {
@@ -407,9 +448,14 @@ where
                     format!("{}-committed-response-dropped", path),
                 )
                 .expect("persist process-crash ACK-drop marker");
-                if path.contains("advancefederatedtrustrotation")
-                    && let Some(gate) = event_gate.as_ref()
-                {
+                let gate = if path.contains("commitfederatedmigration") {
+                    commit_gate.as_ref()
+                } else if path.contains("advancefederatedtrustrotation") {
+                    event_gate.as_ref()
+                } else {
+                    None
+                };
+                if let Some(gate) = gate {
                     while !gate.exists() {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Process-level certificate-rotation recovery across two independent Raft groups.
-//! Each Raft member is a real child process and is terminated with SIGKILL.
+//! Process-level federation recovery across independent Raft groups.
+//! Covers bilateral CA lifecycle and migration commit/ACK crash recovery with real child processes.
 
 #![cfg(unix)]
 
+use base64::Engine as _;
 use dataspool::{
     KvStore,
     comms::{GrpcClient, GrpcServer},
     federation::{
-        FederatedCluster, FederatedClusterStatus, FederatedTrustRotation,
-        FederatedTrustRotationEvent, FederatedTrustRotationPhase,
+        FederatedCluster, FederatedClusterStatus, FederatedMigration,
+        FederatedRemoteOperationState, FederatedTrustRotation, FederatedTrustRotationEvent,
+        FederatedTrustRotationPhase, MigrationState, MigrationTimeoutPolicy,
     },
     raft::{Command, RaftNode, raft_config},
     storage::RocksDbStore,
@@ -18,7 +20,7 @@ use dataspool::{
 use openraft::BasicNode;
 use sha2::Digest;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::{Child, Command as ProcessCommand, Stdio},
     time::Duration,
@@ -3251,6 +3253,525 @@ async fn federated_trust_bundle_rotation_survives_sigkill_of_both_three_member_r
             }
         }
     }
+}
+
+fn write_atomic_process_marker(path: &Path, bytes: &[u8]) {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes).expect("write temporary process marker");
+    std::fs::rename(temporary, path).expect("publish process marker atomically");
+}
+
+fn pem_certificate_der(pem: &[u8]) -> Vec<u8> {
+    let encoded = std::str::from_utf8(pem)
+        .expect("test certificate PEM is UTF-8")
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<String>();
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("decode test certificate DER")
+}
+
+fn migration_process_child(
+    role: &str,
+    phase: &str,
+    root: &Path,
+    raft_addr: &str,
+    grpc_addr: &str,
+    target_endpoint: &str,
+    control: &Path,
+    markers: &Path,
+) -> Child {
+    ProcessCommand::new(std::env::current_exe().expect("integration test executable"))
+        .args([
+            "--exact",
+            "federated_migration_recovers_after_source_sigkill_at_target_commit_ack_boundary",
+            "--nocapture",
+        ])
+        .env("DATASPOOL_MIGRATION_PROCESS_ROLE", role)
+        .env("DATASPOOL_MIGRATION_PROCESS_PHASE", phase)
+        .env("DATASPOOL_MIGRATION_PROCESS_ROOT", root)
+        .env("DATASPOOL_MIGRATION_PROCESS_RAFT_ADDR", raft_addr)
+        .env("DATASPOOL_MIGRATION_PROCESS_GRPC_ADDR", grpc_addr)
+        .env(
+            "DATASPOOL_MIGRATION_PROCESS_TARGET_ENDPOINT",
+            target_endpoint,
+        )
+        .env("DATASPOOL_MIGRATION_PROCESS_CONTROL", control)
+        .env("DATASPOOL_MIGRATION_PROCESS_MARKERS", markers)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn federated migration process")
+}
+
+async fn run_migration_process_child() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let role = std::env::var("DATASPOOL_MIGRATION_PROCESS_ROLE").unwrap();
+    let phase = std::env::var("DATASPOOL_MIGRATION_PROCESS_PHASE").unwrap();
+    let root = PathBuf::from(std::env::var("DATASPOOL_MIGRATION_PROCESS_ROOT").unwrap());
+    let raft_addr = std::env::var("DATASPOOL_MIGRATION_PROCESS_RAFT_ADDR").unwrap();
+    let grpc_addr = std::env::var("DATASPOOL_MIGRATION_PROCESS_GRPC_ADDR").unwrap();
+    let target_endpoint = std::env::var("DATASPOOL_MIGRATION_PROCESS_TARGET_ENDPOINT").unwrap();
+    let control = PathBuf::from(std::env::var("DATASPOOL_MIGRATION_PROCESS_CONTROL").unwrap());
+    let markers = PathBuf::from(std::env::var("DATASPOOL_MIGRATION_PROCESS_MARKERS").unwrap());
+    let source_id = "migration-source-process";
+    let target_id = "migration-target-process";
+    let migration_id = "process-migration-commit-ack-loss";
+    let node_id = if role == "source" { 91_101 } else { 92_202 };
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&markers).unwrap();
+
+    let db = RocksDbStore::open(root.join("app")).unwrap();
+    let task_store = std::sync::Arc::new(TaskStore::new(db.clone()));
+    let node = RaftNode::new(
+        node_id,
+        root.join("raft"),
+        (*task_store).clone(),
+        raft_config(Duration::from_millis(120), Duration::from_millis(500)),
+        RAFT_TOKEN.to_string(),
+    )
+    .await
+    .unwrap();
+    let raft_listener = tokio::net::TcpListener::bind(&raft_addr).await.unwrap();
+    let raft_router = dataspool::raft_router(node.handle(), RAFT_TOKEN.to_string());
+    let raft_server = tokio::spawn(async move {
+        axum::serve(raft_listener, raft_router)
+            .await
+            .expect("serve migration child Raft RPC");
+    });
+    if !node.is_initialized().await.unwrap() {
+        node.initialize(BTreeMap::from([(
+            node_id,
+            BasicNode::new(raft_addr.clone()),
+        )]))
+        .await
+        .unwrap();
+    }
+    node.wait_for_leader(Duration::from_secs(15)).await.unwrap();
+    node.ensure_linearizable().await.unwrap();
+
+    let cert_dir = root.join("federation-certs");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let ca_file = cert_dir.join("ca.pem");
+    let client_cert_file = cert_dir.join("client.pem");
+    let client_key_file = cert_dir.join("client.key.pem");
+    let server_cert_file = cert_dir.join("server.pem");
+    let server_key_file = cert_dir.join("server.key.pem");
+    std::fs::write(&ca_file, ROTATION_CA).unwrap();
+    std::fs::write(&client_cert_file, ROTATION_OLD_CERT).unwrap();
+    std::fs::write(&client_key_file, ROTATION_OLD_KEY).unwrap();
+    std::fs::write(&server_cert_file, ROTATION_SERVER_CERT).unwrap();
+    std::fs::write(&server_key_file, ROTATION_SERVER_KEY).unwrap();
+    let identity_fingerprint = format!(
+        "{:x}",
+        sha2::Sha256::digest(pem_certificate_der(ROTATION_OLD_CERT))
+    );
+    let upsert_if_missing = |cluster_id: &'static str, endpoint: String, request_id: String| {
+        let node = node.clone();
+        let task_store = task_store.clone();
+        let identity_fingerprint = identity_fingerprint.clone();
+        async move {
+            if task_store
+                .get_federated_cluster(cluster_id)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                return;
+            }
+            let at_ms = chrono::Utc::now().timestamp_millis();
+            let result = node
+                .propose(Command::UpsertFederatedCluster {
+                    cluster: FederatedCluster {
+                        cluster_id: cluster_id.into(),
+                        endpoint,
+                        identity_fingerprint,
+                        previous_identity_fingerprint: None,
+                        previous_identity_expires_at_ms: None,
+                        pending_identity_fingerprint: None,
+                        rotation_started_at_ms: None,
+                        pending_rotation_grace_period_ms: None,
+                        trust_bundle_pem: None,
+                        trust_bundle_fingerprint: None,
+                        pending_trust_bundle_pem: None,
+                        pending_trust_bundle_fingerprint: None,
+                        trust_bundle_staged_at_ms: None,
+                        previous_trust_bundle_pem: None,
+                        previous_trust_bundle_fingerprint: None,
+                        previous_trust_bundle_expires_at_ms: None,
+                        retired_trust_bundle_fingerprints: Vec::new(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        capabilities: BTreeSet::from(["task-provisioning".into()]),
+                        status: FederatedClusterStatus::Healthy,
+                        last_seen_at_ms: at_ms,
+                        updated_at_ms: at_ms,
+                    },
+                    request_id,
+                    actor: "migration-process-e2e".into(),
+                })
+                .await
+                .unwrap();
+            assert!(result.success, "{}", result.message);
+        }
+    };
+
+    if role == "target" {
+        upsert_if_missing(
+            source_id,
+            "https://127.0.0.1:1".into(),
+            "register-migration-source".into(),
+        )
+        .await;
+        let commit_marker = markers.join("target-commit-ack-dropped");
+        let commit_gate = markers.join("release-target-commit-response");
+        let grpc = GrpcServer::new(
+            &grpc_addr,
+            task_store.clone(),
+            Some(std::sync::Arc::new(node.clone())),
+        )
+        .await
+        .unwrap()
+        .with_mtls_files(&server_cert_file, &server_key_file, &ca_file)
+        .await
+        .unwrap()
+        .with_federated_commit_ack_drop_marker(commit_marker.clone(), commit_gate);
+        tokio::spawn(async move {
+            grpc.serve()
+                .await
+                .expect("serve target migration TaskService");
+        });
+        std::fs::write(markers.join("target-ready"), b"ready").unwrap();
+        let mut completed_task = false;
+        let mut committed_reported = false;
+        let mut final_reported = false;
+        loop {
+            if !completed_task
+                && control.exists()
+                && std::fs::read_to_string(&control).unwrap_or_default() == "complete-target-task"
+            {
+                let tasks = task_store.list_tasks().await.unwrap();
+                if let Some(task) = tasks.first() {
+                    let (_, shards) = task_store
+                        .get_task_with_aggregate_and_shards(&task.task_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        shards.len(),
+                        1,
+                        "process migration fixture expects one target shard"
+                    );
+                    let shard = shards[0].clone();
+                    let shard_id = shard.shard_id.to_string();
+                    let at_ms = chrono::Utc::now().timestamp_millis();
+                    let claim = node
+                        .propose(Command::ClaimShard {
+                            shard_id: shard_id.clone(),
+                            node_id: "migration-target-worker".into(),
+                            claim_id: "migration-target-worker-claim".into(),
+                            issued_at_ms: at_ms,
+                            lease_expires_at_ms: at_ms + 60_000,
+                        })
+                        .await
+                        .unwrap();
+                    assert!(claim.success, "{}", claim.message);
+                    let claimed = task_store
+                        .get_shard(&shard.shard_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let complete = node
+                        .propose(Command::CompleteShard {
+                            shard_id,
+                            node_id: "migration-target-worker".into(),
+                            fencing_token: claimed.fencing_token,
+                            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+                            total_records: 7,
+                        })
+                        .await
+                        .unwrap();
+                    assert!(complete.success, "{}", complete.message);
+                    std::fs::write(markers.join("target-task-completed"), b"completed").unwrap();
+                    completed_task = true;
+                }
+            }
+            if !committed_reported && commit_marker.exists() {
+                let operation = task_store
+                    .get_federated_remote_operation(migration_id, 0)
+                    .await
+                    .unwrap()
+                    .expect("target Commit must persist a remote operation before ACK loss");
+                assert_eq!(operation.state, FederatedRemoteOperationState::Committed);
+                write_atomic_process_marker(
+                    &markers.join("target-committed.json"),
+                    &serde_json::to_vec(&operation).unwrap(),
+                );
+                committed_reported = true;
+            }
+            let recovered_marker = markers.join("source-recovered.json");
+            if !final_reported && recovered_marker.exists() {
+                let migration: FederatedMigration =
+                    serde_json::from_slice(&std::fs::read(&recovered_marker).unwrap()).unwrap();
+                let tasks = task_store.list_tasks().await.unwrap();
+                let operation = task_store
+                    .get_federated_remote_operation(&migration.migration_id, migration.generation)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let target_task = tasks
+                    .first()
+                    .expect("one target task must remain after replay");
+                assert_eq!(
+                    tasks.len(),
+                    1,
+                    "source replay must not create a duplicate target task"
+                );
+                assert_eq!(operation.state, FederatedRemoteOperationState::Committed);
+                assert!(matches!(
+                    &target_task.state,
+                    dataspool::types::TaskState::Completed { .. }
+                ));
+                write_atomic_process_marker(
+                    &markers.join("target-final.json"),
+                    &serde_json::to_vec(&serde_json::json!({
+                        "task_count": tasks.len(),
+                        "task_id": target_task.task_id.to_string(),
+                        "task_completed": matches!(
+                            &target_task.state,
+                            dataspool::types::TaskState::Completed { .. }
+                        ),
+                        "operation_state": format!("{:?}", operation.state),
+                        "generation": operation.generation,
+                    }))
+                    .unwrap(),
+                );
+                final_reported = true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    } else if role == "source" {
+        upsert_if_missing(
+            source_id,
+            "https://127.0.0.1:1".into(),
+            "register-migration-source".into(),
+        )
+        .await;
+        upsert_if_missing(
+            target_id,
+            target_endpoint.clone(),
+            "register-migration-target".into(),
+        )
+        .await;
+        if phase == "start"
+            && task_store
+                .get_federated_migration(migration_id)
+                .await
+                .unwrap()
+                .is_none()
+        {
+            let created_at_ms = chrono::Utc::now().timestamp_millis();
+            let migration = FederatedMigration {
+                migration_id: migration_id.into(),
+                source_cluster: source_id.into(),
+                target_cluster: target_id.into(),
+                task_id: "migration-source-logical-task".into(),
+                required_capabilities: BTreeSet::from(["task-provisioning".into()]),
+                state: MigrationState::Planned,
+                generation: 0,
+                created_at_ms,
+                updated_at_ms: created_at_ms,
+                last_error: None,
+                task_name: "process-migration-task".into(),
+                source_config: "{}".into(),
+                sink_config: "{}".into(),
+                transform_config: None,
+                sharding_strategy: None,
+                priority: 1,
+                tags: HashMap::new(),
+                remote_task_id: None,
+                remote_task_state: None,
+                remote_checkpoint: None,
+                last_reconciled_at_ms: None,
+                deadline_at_ms: None,
+                execution_budget_ms: None,
+                retry_budget: Some(1),
+                timeout_policy: MigrationTimeoutPolicy::Fail,
+            };
+            let created = node
+                .propose(Command::CreateFederatedMigration {
+                    migration: Box::new(migration),
+                    request_id: "create-process-migration".into(),
+                    actor: "migration-process-e2e".into(),
+                })
+                .await
+                .unwrap();
+            assert!(created.success, "{}", created.message);
+        }
+        let orchestrator = dataspool::federation::orchestrator::FederatedOrchestrator::new(
+            task_store.clone(),
+            std::sync::Arc::new(node.clone()),
+            source_id,
+            ca_file,
+            client_cert_file,
+            client_key_file,
+        );
+        std::fs::write(
+            markers.join(if phase == "start" {
+                "source-started"
+            } else {
+                "source-restarted"
+            }),
+            b"ready",
+        )
+        .unwrap();
+        loop {
+            if let Err(error) = orchestrator.reconcile_once().await {
+                eprintln!("migration process reconciliation will retry: {error}");
+            }
+            let current = task_store
+                .get_federated_migration(migration_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(remote_task_id) = current.remote_task_id.as_ref()
+                && !markers.join("source-provisioned.json").exists()
+            {
+                std::fs::write(
+                    markers.join("source-provisioned.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "migration_id": current.migration_id,
+                        "remote_task_id": remote_task_id,
+                        "generation": current.generation,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            if current.state == MigrationState::Completed {
+                assert_eq!(current.remote_task_state.as_deref(), Some("completed"));
+                write_atomic_process_marker(
+                    &markers.join("source-recovered.json"),
+                    &serde_json::to_vec(&current).unwrap(),
+                );
+                break;
+            }
+            assert_ne!(
+                current.state,
+                MigrationState::Failed,
+                "migration failed: {:?}",
+                current.last_error
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        node.shutdown().await.unwrap();
+        raft_server.abort();
+    } else {
+        panic!("unknown migration process role: {role}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_migration_recovers_after_source_sigkill_at_target_commit_ack_boundary() {
+    if std::env::var_os("DATASPOOL_MIGRATION_PROCESS_ROLE").is_some() {
+        run_migration_process_child().await;
+        return;
+    }
+
+    let root = TempDir::new().unwrap();
+    let source_root = root.path().join("source");
+    let target_root = root.path().join("target");
+    std::fs::create_dir_all(&source_root).unwrap();
+    std::fs::create_dir_all(&target_root).unwrap();
+    let source_raft_addr = reserve_local_addr();
+    let target_raft_addr = reserve_local_addr();
+    let target_grpc_addr = reserve_local_addr();
+    let target_endpoint = format!("https://{target_grpc_addr}");
+    let control = root.path().join("target.control");
+    let markers = root.path().join("markers");
+    std::fs::create_dir_all(&markers).unwrap();
+
+    let mut target = migration_process_child(
+        "target",
+        "serve",
+        &target_root,
+        &target_raft_addr,
+        &target_grpc_addr,
+        &target_endpoint,
+        &control,
+        &markers,
+    );
+    wait_for_marker(&markers.join("target-ready"), &mut target).await;
+
+    let mut source = migration_process_child(
+        "source",
+        "start",
+        &source_root,
+        &source_raft_addr,
+        "127.0.0.1:0",
+        &target_endpoint,
+        &control,
+        &markers,
+    );
+    wait_for_marker(&markers.join("source-provisioned.json"), &mut source).await;
+    std::fs::write(&control, b"complete-target-task").unwrap();
+    wait_for_marker(&markers.join("target-task-completed"), &mut target).await;
+    wait_for_marker(&markers.join("target-commit-ack-dropped"), &mut target).await;
+    wait_for_marker(&markers.join("target-committed.json"), &mut target).await;
+
+    let committed: dataspool::federation::FederatedRemoteOperation =
+        serde_json::from_slice(&std::fs::read(markers.join("target-committed.json")).unwrap())
+            .unwrap();
+    assert_eq!(committed.state, FederatedRemoteOperationState::Committed);
+    assert!(
+        source.try_wait().unwrap().is_none(),
+        "source must still be blocked waiting for the lost target Commit ACK"
+    );
+    assert_sigkill(
+        &mut source,
+        "SIGKILL source after target Commit is durable but before source ACK",
+    );
+    std::fs::write(markers.join("release-target-commit-response"), b"release").unwrap();
+
+    let mut recovered_source = migration_process_child(
+        "source",
+        "recover",
+        &source_root,
+        &source_raft_addr,
+        "127.0.0.1:0",
+        &target_endpoint,
+        &control,
+        &markers,
+    );
+    wait_for_marker(
+        &markers.join("source-recovered.json"),
+        &mut recovered_source,
+    )
+    .await;
+    wait_for_marker(&markers.join("target-final.json"), &mut target).await;
+    let recovered: FederatedMigration =
+        serde_json::from_slice(&std::fs::read(markers.join("source-recovered.json")).unwrap())
+            .unwrap();
+    assert_eq!(recovered.state, MigrationState::Completed);
+    assert_eq!(recovered.generation, 0);
+    assert_eq!(recovered.remote_task_state.as_deref(), Some("completed"));
+    assert!(recovered.remote_task_id.is_some());
+    let target_final: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(markers.join("target-final.json")).unwrap()).unwrap();
+    assert_eq!(target_final["task_count"], 1);
+    assert_eq!(target_final["operation_state"], "Committed");
+    assert_eq!(target_final["task_completed"], true);
+    assert_eq!(target_final["generation"], 0);
+
+    let recovered_status = tokio::time::timeout(Duration::from_secs(10), recovered_source.wait())
+        .await
+        .expect("recovered source process must exit after durable completion")
+        .expect("wait for recovered source process");
+    assert!(
+        recovered_status.success(),
+        "recovered source process exited with {recovered_status}"
+    );
+    assert_sigkill(&mut target, "cleanup target migration process");
 }
 
 async fn run_coordinator_process() {

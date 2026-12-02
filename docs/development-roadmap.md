@@ -68,17 +68,17 @@ Phase 2.9 的三个安全门禁和阶段验收条件均已通过，因此 Phase 
 代码盘点确认以下能力已有实现；后续只补齐明确的业务缺口，不重新建设同类基础设施：
 
 - **3.0.1 Cluster Registry：已完成基线**。`/api/v1/federation/clusters` 提供注册和列表，heartbeat 更新健康状态；Raft 状态机固定集群身份指纹，并覆盖幂等注册、身份变更拒绝和快照恢复。
-- **3.0.2 Migration Orchestration：核心路径已实现，操作闭环正在补齐**。Leader 驱动的 `FederatedOrchestrator` 通过 mTLS gRPC 在目标集群创建任务，使用 generation-scoped 幂等请求、Prepare/Commit 两阶段提交、失败补偿和 SLA 策略。当前发现并正在修复手动 Pause 没有传递到目标任务的问题。
-- **3.0.3 Recovery：已有 Raft 组级验证，OS 进程级验收尚未完成**。现有测试覆盖独立 Raft 组、网络分区、Prepare/Commit ACK 丢失、Raft 节点重启和 Leader 切换；这些测试不等同于独立操作系统进程的崩溃恢复 E2E。
-- **3.0.4 Migration Operations：API 基线已存在**。现有接口提供迁移列表、详情和带 `expected_generation` 的状态转换；远端进度、checkpoint、失败原因和 SLA 告警已有数据模型或查询入口。先修复操作语义，不为已有能力重复增加 API。
+- **3.0.2 Migration Orchestration：操作闭环已完成（2026-12-02）**。Leader 驱动的 `FederatedOrchestrator` 通过 mTLS gRPC 在目标集群创建任务，使用 generation-scoped 幂等请求、Prepare/Commit 两阶段提交、失败补偿和 SLA 策略。已补齐手动 Pause/Resume 的双侧状态同步、目标任务已进入终态时的对账，并由独立 Raft 组的真实 mTLS E2E 验证。
+- **3.0.3 Recovery：Raft 组级验证已完成，OS 进程级验收正在进行**。现有测试覆盖独立 Raft 组、网络分区、Prepare/Commit ACK 丢失、Raft 节点重启和 Leader 切换；本次新增独立源/目标 OS 进程故障恢复场景，验证目标提交后源进程被 SIGKILL 的恢复闭环。
+- **Migration Operations：API 基线已存在**。现有接口提供迁移列表、详情和带 `expected_generation` 的状态转换；远端进度、checkpoint、失败原因和 SLA 告警已有数据模型或查询入口。先修复操作语义，不为已有能力重复增加 API。
 
 ### 3.3 业务目标
 
 让用户能够在两个独立 Dataspool 集群之间创建、观察、控制并恢复迁移任务；源端、目标端和协调流程在进程崩溃、Leader 切换或网络短暂中断后能够收敛到可解释、可恢复的状态。
 
-### 3.4 当前交付：Cross-Cluster Migration 操作闭环
+### 3.4 已完成：Cross-Cluster Migration 操作闭环
 
-当前先完成一个明确的业务缺口，不扩展新的通用协议或测试框架：
+已完成以下业务缺口，没有新增通用协议或测试框架：
 
 - Pause：源端进入 Paused 后，协调器必须通过 mTLS 将目标任务暂停，并持久化目标侧观测状态。
 - Resume：源端从 Paused 进入 Preparing 后，协调器必须恢复目标任务，再将源端推进到 Running。
@@ -86,20 +86,32 @@ Phase 2.9 的三个安全门禁和阶段验收条件均已通过，因此 Phase 
 - Cancel / Failed：继续使用已有远端补偿协议，保证目标侧不会遗留未处理的迁移副作用。
 - Retry：使用新 generation 和新的远端任务幂等键，不能复用上一代执行结果。
 
-**本次有限验收**：在真实 mTLS gRPC 下完成 Running → Paused → Preparing → Running；验证源端状态、目标任务状态和远端进度一致；再完成现有 Prepare/Commit ACK 丢失和源端恢复测试。该交付通过后关闭本项，不再为 Pause/Resume 增加相似测试场景。
+**有限验收已通过**：在真实 mTLS gRPC 下完成 Running → Paused → Preparing → Running；验证源端状态、目标任务状态和远端进度一致；并通过 Prepare/Commit ACK 丢失及源端恢复测试。该交付已关闭，不再为 Pause/Resume 增加相似测试场景。
 
-### 3.5 后续里程碑与状态
+### 3.5 当前交付：独立进程级 Recovery & Reconciliation
+
+只验证一个预先确定的提交边界：
+
+1. Source 和 Target 是两个独立 OS 子进程，各自持有独立、持久化的 Raft/RocksDB 状态。
+2. Target 已将远端迁移操作提交为 `Committed`，测试代理在提交后、返回 gRPC ACK 前阻塞响应。
+3. Parent 对 Source 进程执行真实 `SIGKILL`，随后释放 Target 响应闸门。
+4. Source 从原 Raft/RocksDB 状态重启，使用原 migration ID、generation 和幂等请求重放 Commit 并完成对账。
+5. 最终断言 Source 为 `Completed`、Target 操作为 `Committed`、目标任务数量仍为 1，且 generation 不变。
+
+本场景通过 Target Raft 的 `CompleteShard` 测试控制完成远端任务，以隔离并证明进程级提交/ACK 恢复边界；**它不是实时 Elasticsearch 数据面迁移测试**。真实 ES 数据路径仍由既有 Source/Sink 集成测试覆盖，后续若要做跨集群实时 ES E2E，必须作为独立业务交付定义，不混入本次恢复门禁。
+
+### 3.6 后续里程碑与状态
 
 | 里程碑 | 业务交付物 | 当前状态与结束标准 |
 |---|---|---|
 | 3.0.1 Federated Cluster Registry | 集群注册、身份绑定、Peer 关系和健康/能力视图 | **已有实现**；只修复发现的缺陷，不重复开发 |
-| 3.0.2 Cross-Cluster Migration | 跨集群任务创建、执行、Pause/Resume、幂等提交和补偿 | **当前进行中**；上述 mTLS Pause/Resume 验收通过后关闭 |
-| 3.0.3 Recovery & Reconciliation | 独立源端进程在目标端提交后、源端 ACK 前崩溃；重启后自动对账 | **后续唯一重点**；一个专用进程级 E2E 覆盖该提交边界，验证不重复创建任务并最终收敛为 Completed |
-| 3.0.4 Migration Operations | 任务列表、详情、暂停/恢复/取消/重试、进度和失败诊断 | **已有 API 基线**；只有当现有状态转换 API 无法表达业务操作时，才增加专用端点 |
+| 3.0.2 Cross-Cluster Migration | 跨集群任务创建、执行、Pause/Resume、幂等提交和补偿 | **已完成**；真实 mTLS Pause/Resume 与远端终态对账通过 |
+| 3.0.3 Recovery & Reconciliation | 独立源端进程在目标端提交后、源端 ACK 前崩溃；重启后自动对账 | **当前进行中**；只验收上述一个 SIGKILL 提交边界，断言无重复目标任务并最终收敛为 Completed |
+| 3.0.4 Live Elasticsearch Federation | 通过现有跨集群编排执行真实 Elasticsearch Source → Target 数据迁移 | **尚未开始**；两个独立 ES endpoint 和两个 Dataspool 集群完成真实数据读写，校验文档 ID/内容及迁移终态 |
 
 各里程碑开始时再细化有限验收用例，不预先建设与交付无关的通用平台能力。优先复用现有 Raft 控制面、任务状态、调度、租约 fencing、checkpoint、DLQ 和 Elasticsearch Source/Sink。
 
-### 3.6 Phase 3.0 阶段结束标准
+### 3.7 Phase 3.0 阶段结束标准
 
 至少完成一条端到端的跨集群 Elasticsearch 迁移业务路径：能够注册并识别两端集群、创建迁移、执行数据传输、持久化进度、处理可恢复故障，并通过运维 API 查询和控制任务。关键故障边界有针对性的自动化验证，相关 CI 通过，部署与运维文档齐备。达到该标准后再规划后续阶段，不以持续增加基础设施测试或抽象作为完成目标。
 
