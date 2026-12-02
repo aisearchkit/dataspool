@@ -35,8 +35,13 @@ pub struct DocumentConfig {
     /// Optional password for authentication
     pub password: Option<String>,
 
-    /// Optional API key for authentication
+    /// Optional API key for legacy, non-federated configurations. Federated plans must use credential_ref.
     pub api_key: Option<String>,
+
+    /// Opaque local secret reference. Resolved only by the executing Dataspool process
+    /// from DATASPOOL_SECRET_<REFERENCE>; the referenced value is never replicated in Raft.
+    #[serde(default)]
+    pub credential_ref: Option<String>,
 
     /// Connection timeout in seconds
     #[serde(default = "default_timeout")]
@@ -89,6 +94,7 @@ impl DocumentConfig {
             username: None,
             password: None,
             api_key: None,
+            credential_ref: None,
             timeout_secs: 30,
             verify_ssl: false,
             index: index.into(),
@@ -97,6 +103,38 @@ impl DocumentConfig {
             batch_size: 1000,
             force_scroll: false,
         }
+    }
+
+    /// Resolve an opaque credential reference from this process' local environment.
+    /// References are identifiers, never secret values, and are safe to replicate.
+    pub fn resolve_credential(&self) -> crate::error::Result<Option<String>> {
+        let Some(reference) = self.credential_ref.as_deref() else {
+            return Ok(None);
+        };
+        if reference.is_empty()
+            || reference.len() > 64
+            || !reference
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Err(DriverError::DataError(
+                "Invalid credential_ref; use 1-64 uppercase letters, digits or underscores".into(),
+            )
+            .into());
+        }
+        let variable = format!("DATASPOOL_SECRET_{reference}");
+        let value = std::env::var(&variable).map_err(|_| {
+            DriverError::ConnectionFailed(format!(
+                "Credential reference '{reference}' is not available on this worker"
+            ))
+        })?;
+        if value.is_empty() {
+            return Err(DriverError::ConnectionFailed(format!(
+                "Credential reference '{reference}' resolved to an empty value"
+            ))
+            .into());
+        }
+        Ok(Some(value))
     }
 
     /// Parse and validate URLs
@@ -145,6 +183,7 @@ mod tests {
             username: None,
             password: None,
             api_key: None,
+            credential_ref: None,
             timeout_secs: 30,
             verify_ssl: true,
             index: "test".to_string(),
@@ -167,6 +206,7 @@ mod tests {
             username: None,
             password: None,
             api_key: None,
+            credential_ref: None,
             timeout_secs: 30,
             verify_ssl: true,
             index: "test".to_string(),

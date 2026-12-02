@@ -1837,6 +1837,46 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
     }
 }
 
+fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                if matches!(key.as_str(), "password" | "api_key")
+                    && !value.is_null()
+                    && value.as_str().is_none_or(|secret| !secret.is_empty())
+                {
+                    return Some(
+                        "inline password/api_key is forbidden; configure credential_ref on the executing Dataspool workers",
+                    );
+                }
+                if key == "credential_ref" {
+                    let Some(reference) = value.as_str() else {
+                        return Some("credential_ref must be a string identifier");
+                    };
+                    if reference.is_empty()
+                        || reference.len() > 64
+                        || !reference.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                    {
+                        return Some(
+                            "credential_ref must contain 1-64 uppercase letters, digits or underscores",
+                        );
+                    }
+                }
+                if let Some(reason) = validate_federated_credential_config(value) {
+                    return Some(reason);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().find_map(validate_federated_credential_config)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateFederatedMigrationRequest {
     migration_id: String,
@@ -2121,6 +2161,20 @@ async fn create_federated_migration<S: KvStore + Clone>(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let now = chrono::Utc::now().timestamp_millis();
+    // Federated plans are replicated through Raft and across the peer RPC.
+    // Reject inline credential material before constructing the Raft command.
+    for (label, raw) in [
+        ("source_config", request.source_config.as_deref()),
+        ("sink_config", request.sink_config.as_deref()),
+    ] {
+        if let Some(raw) = raw {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(reason) = validate_federated_credential_config(&value) {
+                    return (StatusCode::BAD_REQUEST, format!("{label}: {reason}")).into_response();
+                }
+            }
+        }
+    }
     let source_config = match request.source_config.as_deref() {
         Some(value)
             if !value.trim().is_empty()
@@ -3571,6 +3625,29 @@ mod tests {
     use super::*;
     use crate::{storage::RocksDbStore, task::TaskStore};
     use tempfile::tempdir;
+
+    #[test]
+    fn federated_configs_reject_inline_secrets_and_accept_local_references() {
+        let inline = serde_json::json!({
+            "type": "document",
+            "password": "must-not-enter-raft",
+            "username": "elastic"
+        });
+        assert!(validate_federated_credential_config(&inline).is_some());
+
+        let api_key = serde_json::json!({"nested": {"api_key": "secret"}});
+        assert!(validate_federated_credential_config(&api_key).is_some());
+
+        let reference = serde_json::json!({
+            "type": "document",
+            "username": "elastic",
+            "credential_ref": "ES_SOURCE_PASSWORD"
+        });
+        assert!(validate_federated_credential_config(&reference).is_none());
+
+        let invalid_reference = serde_json::json!({"credential_ref": "../../secret"});
+        assert!(validate_federated_credential_config(&invalid_reference).is_some());
+    }
 
     #[test]
     fn operator_summary_exposes_fingerprints_but_never_certificate_pem() {
