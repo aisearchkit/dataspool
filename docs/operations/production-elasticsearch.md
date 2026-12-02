@@ -329,6 +329,7 @@ The embedded operator console is available at `/admin/migrations`. It uses the e
 
 The UI supports:
 
+- A structured Elasticsearch migration wizard for endpoint URLs, source/target index names, batch sizes and TLS/Scroll settings. It emits the actual `type: document` driver configuration (`urls`, `index`, `batch_size`, `verify_ssl`, `force_scroll`) rather than requiring hand-written JSON. The wizard intentionally does not collect passwords or API keys because migration configuration is replicated in Raft; a secure credential-reference integration is required before authenticated Elasticsearch secrets can be entered.
 - Registering a Dataspool peer using its control-plane endpoint, version, advertised capabilities and the 64-character SHA-256 identity-certificate fingerprint.
 - Reviewing registered cluster health and capabilities.
 - Creating a migration plan by selecting two registered, non-offline clusters and entering the Elasticsearch source and sink configuration JSON objects.
