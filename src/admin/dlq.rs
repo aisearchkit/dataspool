@@ -167,6 +167,11 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 delete(delete_entry),
             )
             .route("/metrics", get(metrics))
+            .route("/api/v1/tasks", get(list_operator_tasks))
+            .route(
+                "/api/v1/tasks/{task_id}/shards",
+                get(list_operator_task_shards),
+            )
             .route("/api/v1/audit", get(list_audit_events_legacy))
             .route(
                 "/api/v1/federation/auditor-trust-keys",
@@ -663,6 +668,60 @@ async fn workers_ui() -> Html<&'static str> {
 
 async fn validation_ui() -> Html<&'static str> {
     Html(VALIDATION_UI)
+}
+
+async fn list_operator_tasks<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Response {
+    match state.tasks.list_tasks().await {
+        Ok(tasks) => {
+            let tasks: Vec<_> = tasks.into_iter().map(|task| serde_json::json!({
+                "task_id": task.task_id,
+                "name": task.name,
+                "state": task.state,
+                "shard_count": task.shard_count,
+                "completed_shards": task.aggregate.completed_shards,
+                "failed_shards": task.aggregate.failed_shards,
+                "docs_processed": task.aggregate.docs_processed,
+                "bytes_processed": task.aggregate.bytes_processed,
+                "updated_at_ms": task.updated_at.duration_since(std::time::UNIX_EPOCH).ok().map(|duration| duration.as_millis() as u64),
+            })).collect();
+            let total = tasks.len();
+            Json(serde_json::json!({"tasks": tasks, "total": total})).into_response()
+        }
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn list_operator_task_shards<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(task_text): Path<String>,
+) -> Response {
+    let task_id = match task_text.parse::<TaskId>() {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::new("invalid task_id")),
+            )
+                .into_response();
+        }
+    };
+    match state.tasks.list_task_shards(&task_id).await {
+        Ok(shards) => {
+            let shards: Vec<_> = shards.into_iter().map(|shard| serde_json::json!({
+                "shard_id": shard.shard_id,
+                "task_id": shard.task_id,
+                "shard_index": shard.shard_index,
+                "state": shard.state,
+                "records_processed": shard.records_processed,
+                "bytes_processed": shard.bytes_processed,
+                "retry_count": shard.retry_count,
+                "updated_at_ms": shard.updated_at.duration_since(std::time::UNIX_EPOCH).ok().map(|duration| duration.as_millis() as u64),
+            })).collect();
+            let total = shards.len();
+            Json(serde_json::json!({"shards": shards, "total": total})).into_response()
+        }
+        Err(error) => internal_error(error),
+    }
 }
 
 async fn current_session(headers: axum::http::HeaderMap) -> Json<AuthenticatedSession> {
@@ -3763,6 +3822,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(overview_unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let tasks_unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tasks_unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let tasks_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tasks_response.status(), StatusCode::OK);
+        let tasks_body = axum::body::to_bytes(tasks_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let tasks_json: serde_json::Value = serde_json::from_slice(&tasks_body).unwrap();
+        assert_eq!(tasks_json["total"], 0);
+        assert!(tasks_json["tasks"].as_array().unwrap().is_empty());
+
+        let invalid_shards = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/not-a-uuid/shards")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_shards.status(), StatusCode::BAD_REQUEST);
 
         let verify_unauthorized = app
             .clone()

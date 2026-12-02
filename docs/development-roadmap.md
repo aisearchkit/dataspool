@@ -152,6 +152,7 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 - 原 `/admin/migrations`、`/admin/dlq`、`/admin/trust-rotations` 保留，并增加返回 Dashboard 的导航。
 - Cluster Management 首个增量：新增 `/admin/clusters`，复用 overview 安全投影展示集群状态、endpoint、版本、能力、身份指纹前缀和心跳时间；通过现有注册 API 添加 Peer。未提供编辑、删除或主动连通性探测，因为后端目前没有对应的安全业务 API。
 - Worker 观察页面首个增量：新增 `/admin/workers`，使用 overview 的节点状态、心跳、活动 Shard lease、容量和重试指标；只读展示，不虚构 Worker 管理控制操作。
+- DLQ 操作入口优化：新增受认证保护的 Task / Shard 安全列表 API，现有 DLQ 页面改为先选 Task、再选 Shard，无需运维人员手工查找并粘贴 UUID；API 投影不返回任务配置或 Shard offset。
 - Validation 首个增量：新增 `/admin/validation` 和完成态迁移的独立验证 API；服务端从已保存的 Document Source/Sink 配置执行完整扫描，比较文档数、ID 集合和 `_source` 内容摘要，页面可查看并导出 JSON 报告。验证结果当前为请求级报告，不声称已持久化到 Raft。
 - Migration Wizard 首个修正：不再要求运维人员手写 JSON，使用结构化 ES URL、索引、批大小和 TLS/Scroll 选项生成 `type: document` 驱动配置；联邦能力默认值改为 `task-provisioning,distributed-commit`。由于迁移配置复制进 Raft，向导不收集密码/API Key，避免把明文凭据写入复制状态。
 - Migration Monitor 首个增量：联邦 Orchestrator 将目标端已对账的 Task/Shard checkpoint 汇总（Shard 状态、节点、文档/字节数、耗时和吞吐）写入现有迁移进度记录；详情页用真实 checkpoint 展示进度条和 Shard 明细，不声称这是未对账的实时采样。

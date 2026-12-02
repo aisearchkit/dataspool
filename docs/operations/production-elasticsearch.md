@@ -323,6 +323,10 @@ Federated cluster and migration list/detail responses use sanitized operator pro
 
 The validation workspace is available at `/admin/validation`. It lists completed federated migrations and calls `POST /api/v1/federation/migrations/{migration_id}/verify`. The server loads the stored Document Source/Sink configuration without returning it to the browser, scans both indexes independently, and compares document count, ID-set digest and canonical `_source` content digest. Verification is limited to completed migrations and the scan has a 30-minute server-side timeout. The resulting report is held in browser memory and can be exported as JSON; it is not persisted to Raft. Authenticated Elasticsearch credentials are not supported by the current wizard because a secure secret-reference mechanism is not yet available.
 
+### Task and shard selection in DLQ UI
+
+The DLQ page now discovers tasks through `GET /api/v1/tasks` and their shards through `GET /api/v1/tasks/{task_id}/shards`. Both endpoints require an operator bearer token and return operational summaries only; source/sink configuration, shard configuration and raw offsets are not exposed. Operators select a task and shard from the page instead of manually copying UUIDs.
+
 ### Worker observability UI
 
 The read-only worker inventory is available at `/admin/workers`. It uses the authenticated `/api/v1/overview` projection to display TaskStore node status, last heartbeat, active shard leases, configured shard capacity, reserved memory, memory capacity and retry counters. A missing capacity record is displayed as unavailable rather than zero. The current backend exposes no safe operator API for starting, stopping or reconfiguring workers, so this page does not offer those controls.
