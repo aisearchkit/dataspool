@@ -4020,8 +4020,14 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     );
 
     // Planned -> Preparing -> provisioned on the independent target cluster.
-    orchestrator.reconcile_once().await.unwrap();
-    orchestrator.reconcile_once().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), orchestrator.reconcile_once())
+        .await
+        .expect("initial federation planning stalled")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), orchestrator.reconcile_once())
+        .await
+        .expect("target task provisioning stalled")
+        .unwrap();
     let persisted = source
         .task_store
         .get_federated_migration(&migration_id)
