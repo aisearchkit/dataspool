@@ -655,6 +655,9 @@ async fn start_target_grpc(
         task_store: target.task_store.clone(),
         raft_node: Some(Arc::new(target.node().clone())),
     }));
+    // The AWS SDK and tonic can enable different rustls providers in the same
+    // test binary. Select ring explicitly before tonic builds its TLS config.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = ServerTlsConfig::new()
         .identity(Identity::from_pem(SERVER_CERT, SERVER_KEY))
         .client_ca_root(Certificate::from_pem(CA_CERT));
