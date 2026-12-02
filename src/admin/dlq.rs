@@ -35,6 +35,7 @@ const UI: &str = include_str!("../../web/dlq.html");
 const TRUST_ROTATION_UI: &str = include_str!("../../web/trust-rotations.html");
 const MIGRATION_UI: &str = include_str!("../../web/migrations.html");
 const CONSOLE_UI: &str = include_str!("../../web/console.html");
+const CLUSTERS_UI: &str = include_str!("../../web/clusters.html");
 const MAX_PAGE_SIZE: usize = 200;
 const MAX_REPLAY_IDS: usize = 100;
 
@@ -305,6 +306,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             .with_state(self.state);
         Router::new()
             .route("/admin", get(console_ui))
+            .route("/admin/clusters", get(clusters_ui))
             .route("/admin/", get(console_ui))
             .route("/admin/dlq", get(ui))
             .route("/admin/trust-rotations", get(trust_rotation_ui))
@@ -641,6 +643,10 @@ fn audit_page(events: Vec<crate::task::AuditEvent>, limit: usize) -> AuditPage {
 
 async fn console_ui() -> Html<&'static str> {
     Html(CONSOLE_UI)
+}
+
+async fn clusters_ui() -> Html<&'static str> {
+    Html(CLUSTERS_UI)
 }
 
 async fn current_session(headers: axum::http::HeaderMap) -> Json<AuthenticatedSession> {
@@ -3466,6 +3472,22 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&console_body).contains("Dataspool overview"));
+
+        let clusters_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/clusters")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clusters_ui.status(), StatusCode::OK);
+        let clusters_body = axum::body::to_bytes(clusters_ui.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&clusters_body).contains("Cluster registry"));
 
         let trust_ui = app
             .clone()

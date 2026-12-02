@@ -150,6 +150,7 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 - Dashboard 展示集群数量/健康、联邦迁移状态、文档处理总量、Task/Shard 生命周期统计、SLA 告警、Worker 节点和已上报容量。
 - 页面每 15 秒读取真实 API；未上报的容量数据明确显示为空，不生成模拟指标。
 - 原 `/admin/migrations`、`/admin/dlq`、`/admin/trust-rotations` 保留，并增加返回 Dashboard 的导航。
+- Cluster Management 首个增量：新增 `/admin/clusters`，复用 overview 安全投影展示集群状态、endpoint、版本、能力、身份指纹前缀和心跳时间；通过现有注册 API 添加 Peer。未提供编辑、删除或主动连通性探测，因为后端目前没有对应的安全业务 API。
 - 静态 JS 语法、Rust 格式和 diff 检查通过；新增页面路由和 overview API 认证/敏感配置脱敏断言。CI 尚待验证。
 
 ### 5.2 本阶段有限交付范围与实施顺序

@@ -319,6 +319,10 @@ The unified operator overview is available at `/admin`. Authenticate with an ope
 
 The console navigation links to the existing migration, DLQ, and trust-rotation operator pages. Cluster, validation, worker, audit, and settings navigation entries are marked as planned in the console and are not clickable until their pages are delivered.
 
+### Cluster registry UI
+
+The cluster registry page is available at `/admin/clusters`. It reads the sanitized peer projection from `GET /api/v1/overview` and registers peers through the authenticated `POST /api/v1/federation/clusters` API. The page shows committed status, endpoint, version, advertised capabilities, a shortened identity fingerprint and the last recorded heartbeat. It does not claim that a stored heartbeat proves current reachability. Editing, deletion and active peer probing are not exposed because the current backend has no corresponding operator API contract.
+
 ### Migration operations UI
 
 The embedded operator console is available at `/admin/migrations`. It uses the existing authenticated federation APIs; the page itself does not receive or store operator credentials on the server. Enter an operator bearer token to load the cluster registry and migration list.
