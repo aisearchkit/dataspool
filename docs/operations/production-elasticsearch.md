@@ -355,6 +355,7 @@ The UI supports:
 - Creating a migration plan by selecting two registered, non-offline clusters and entering Elasticsearch endpoint URLs, index names, batch sizes and TLS/Scroll settings in a structured form.
 - Inspecting migration generation, state, remote task ID/state, last reconciliation time, checkpoint and last error.
 - Inspecting the latest target Task/Shard checkpoint persisted by the federated reconciler, including shard state, assigned node, processed document/byte counts, elapsed time and reported throughput. This is the latest reconciled snapshot, not a direct live query to Elasticsearch.
+- Inspecting recent migration-related audit events from the latest 200 audit records, including action, outcome, state transition and request ID. This is a bounded recent window; use the paginated audit page for older history.
 - Inspecting the latest target Task/Shard checkpoint persisted by the federated reconciler, including shard state, assigned node, processed document/byte counts, elapsed time and reported throughput. This is the latest reconciled snapshot, not a direct live query to Elasticsearch.
 - Requesting Start, Pause, Resume, Retry or Cancel where the current state allows it. Every transition carries the observed generation and a unique request ID; the Raft state machine remains authoritative and can reject stale or invalid actions.
 

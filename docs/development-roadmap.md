@@ -158,6 +158,7 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 - Session & Permissions 页面：新增 `/admin/settings`，通过现有 `/api/v1/session` 展示服务端解析的 actor/role 和权限矩阵；明确凭据与角色由部署配置管理，当前没有账号管理 API，因此不提供虚假的用户编辑功能。
 - Migration Wizard 首个修正：不再要求运维人员手写 JSON，使用结构化 ES URL、索引、批大小和 TLS/Scroll 选项生成 `type: document` 驱动配置；联邦能力默认值改为 `task-provisioning,distributed-commit`。由于迁移配置复制进 Raft，向导不收集密码/API Key，避免把明文凭据写入复制状态。
 - Migration Monitor 首个增量：联邦 Orchestrator 将目标端已对账的 Task/Shard checkpoint 汇总（Shard 状态、节点、文档/字节数、耗时和吞吐）写入现有迁移进度记录；详情页用真实 checkpoint 展示进度条和 Shard 明细，不声称这是未对账的实时采样。
+- Migration Detail timeline：详情页从既有分页审计流提取最近 200 条记录中的迁移相关事件，展示操作、结果、状态转换和 request ID；明确这是最近审计窗口，不宣称是无限期完整历史。
 - 浏览器静态页面巡检已覆盖 Dashboard、Clusters、Workers、Migrations、Validation、Audit、Settings 和 DLQ；operator UI 静态检查已纳入 CI。当前最新 CI 仍在执行，最终结果以 GitHub Actions 为准。
 
 ### 5.2 本阶段有限交付范围与实施顺序
