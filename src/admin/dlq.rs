@@ -309,6 +309,10 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 post(transition_federated_migration),
             )
             .route(
+                "/api/v1/federation/migrations/{migration_id}/preflight",
+                post(preflight_stored_federated_migration),
+            )
+            .route(
                 "/api/v1/federation/migrations/{migration_id}/verify",
                 post(verify_federated_migration),
             )
@@ -2478,6 +2482,47 @@ async fn preflight_federated_migration(Json(request): Json<MigrationPreflightReq
         };
     let report = crate::drivers::document::preflight_migration(&source, &target).await;
     Json(report).into_response()
+}
+
+async fn preflight_stored_federated_migration<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(migration_id): Path<String>,
+) -> Response {
+    let migration = match state.tasks.get_federated_migration(&migration_id).await {
+        Ok(Some(value)) => value,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    let source: SourceConfig = match serde_json::from_str(&migration.source_config) {
+        Ok(value @ SourceConfig::Document { .. }) => value,
+        _ => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApiError::new(
+                    "stored migration source is not an Elasticsearch document source",
+                )),
+            )
+                .into_response();
+        }
+    };
+    let target: SinkConfig = match serde_json::from_str(&migration.sink_config) {
+        Ok(value @ SinkConfig::Document { .. }) => value,
+        _ => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApiError::new(
+                    "stored migration target is not an Elasticsearch document sink",
+                )),
+            )
+                .into_response();
+        }
+    };
+    let (SourceConfig::Document { config: source }, SinkConfig::Document { config: target }) =
+        (source, target)
+    else {
+        unreachable!("document config variants were checked above")
+    };
+    Json(crate::drivers::document::preflight_migration(&source, &target).await).into_response()
 }
 
 async fn verify_federated_migration<S: KvStore + Clone>(
