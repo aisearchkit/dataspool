@@ -319,6 +319,10 @@ The unified operator overview is available at `/admin`. Authenticate with an ope
 
 Federated cluster and migration list/detail responses use sanitized operator projections; certificate bundles and Elasticsearch source/sink configurations are not returned. The console navigation links to the existing migration, DLQ, and trust-rotation operator pages. Cluster, validation, worker, audit, and settings navigation entries are marked as planned in the console and are not clickable until their pages are delivered.
 
+### Session and permissions UI
+
+The read-only session page is available at `/admin/settings`. It calls `GET /api/v1/session` to show the server-resolved actor and role, and documents the role capability boundaries enforced by API middleware. Operator credentials and role assignments remain deployment-managed because no account-management API exists; the page intentionally has no user-editing controls.
+
 ### Audit log UI
 
 The read-only audit viewer is available at `/admin/audit`. It uses `GET /api/v1/audit/page` with bounded pagination, displays the committed actor, request ID, action, resource, outcome and state transition, and shows the server-computed SHA-256 digest for each loaded page. Client-side filters do not alter the underlying audit stream.
