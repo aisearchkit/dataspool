@@ -70,7 +70,7 @@ jobs:
             test rules /work/deploy/prometheus/federated-audit-compliance-alerts.test.yml
 
   frontend-static-check:
-    name: Validate trust-rotation operator UI
+    name: Validate Dataspool operator UI
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -78,7 +78,7 @@ jobs:
         with:
           node-version: 24
       - name: Check inline operator UI JavaScript
-        run: scripts/check_trust_rotation_ui.sh
+        run: scripts/check_operator_ui.sh
       - name: Check shell script syntax
         run: bash -n scripts/*.sh tests/*.sh
       - name: Validate installed Rust Agent Skills
