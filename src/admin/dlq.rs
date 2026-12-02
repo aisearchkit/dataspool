@@ -3862,7 +3862,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/tasks")
-                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer a-secure-test-token-with-at-least-32-bytes",
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3881,7 +3884,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/tasks/not-a-uuid/shards")
-                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer a-secure-test-token-with-at-least-32-bytes",
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
