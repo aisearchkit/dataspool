@@ -3763,10 +3763,14 @@ async fn federated_migration_recovers_after_source_sigkill_at_target_commit_ack_
     assert_eq!(target_final["task_completed"], true);
     assert_eq!(target_final["generation"], 0);
 
-    let recovered_status = tokio::time::timeout(Duration::from_secs(10), recovered_source.wait())
-        .await
-        .expect("recovered source process must exit after durable completion")
-        .expect("wait for recovered source process");
+    let recovered_status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || recovered_source.wait()),
+    )
+    .await
+    .expect("recovered source process must exit after durable completion")
+    .expect("recovered source wait task must join")
+    .expect("wait for recovered source process");
     assert!(
         recovered_status.success(),
         "recovered source process exited with {recovered_status}"
