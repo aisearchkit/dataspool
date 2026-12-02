@@ -107,7 +107,9 @@ Phase 2.9 的三个安全门禁和阶段验收条件均已通过，因此 Phase 
 | 3.0.1 Federated Cluster Registry | 集群注册、身份绑定、Peer 关系和健康/能力视图 | **已有实现**；只修复发现的缺陷，不重复开发 |
 | 3.0.2 Cross-Cluster Migration | 跨集群任务创建、执行、Pause/Resume、幂等提交和补偿 | **已完成**；真实 mTLS Pause/Resume 与远端终态对账通过 |
 | 3.0.3 Recovery & Reconciliation | 独立源端进程在目标端提交后、源端 ACK 前崩溃；重启后自动对账 | **已完成**；真实 SIGKILL、持久化恢复、幂等重放、无重复目标任务，专用 E2E 通过 |
-| 3.0.4 Live Elasticsearch Federation | 通过现有跨集群编排执行真实 Elasticsearch Source → Target 数据迁移 | **尚未开始**；两个独立 ES endpoint 和两个 Dataspool 集群完成真实数据读写，校验文档 ID/内容及迁移终态 |
+| 3.0.4 Live Elasticsearch Federation | 通过现有跨集群编排执行真实 Elasticsearch Source → Target 数据迁移 | **实施中**；专用 E2E 已建立：两个独立 ES endpoint、两个独立 Dataspool/Raft 集群、mTLS FederatedOrchestrator、目标 WorkerPool 真实执行；固定 5 篇文档，核对 count、ID、完整 `_source` 和两端终态。以专用 CI 通过作为关闭条件 |
+
+3.0.4 不新增 Registry、Raft 协议或 Auditor/Trust Store/CA 能力。只修复这条业务路径暴露的集成缺陷；通过后关闭 3.0.4，不继续扩展基础设施证明场景。
 
 各里程碑开始时再细化有限验收用例，不预先建设与交付无关的通用平台能力。优先复用现有 Raft 控制面、任务状态、调度、租约 fencing、checkpoint、DLQ 和 Elasticsearch Source/Sink。
 

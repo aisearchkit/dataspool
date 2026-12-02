@@ -176,6 +176,16 @@ impl TestRaftCluster {
         self.node = Some(node);
     }
 
+    async fn shutdown(&mut self) {
+        if let Some(server) = self.raft_server.take() {
+            server.abort();
+            let _ = server.await;
+        }
+        if let Some(node) = self.node.take() {
+            node.shutdown().await.unwrap();
+        }
+    }
+
     async fn register_peer(&self, peer_id: &str, endpoint: String) {
         let now = chrono::Utc::now().timestamp_millis();
         let response = self
@@ -3797,4 +3807,338 @@ async fn complete_remote_task_on_member(group: &TestRaftGroup, member: usize, ta
         .await
         .unwrap();
     assert!(completed.success, "{}", completed.message);
+}
+
+/// Exercises the complete business path: two independent Dataspool/Raft clusters,
+/// mTLS federation orchestration, and a real Elasticsearch source-to-target worker.
+#[tokio::test]
+#[ignore = "requires two live Elasticsearch clusters; run federation-live-es-e2e workflow"]
+async fn federated_live_elasticsearch_migration_runs_across_independent_clusters() {
+    use crate::{
+        agent::WorkerPool,
+        storage::index::{TieredConfig, TieredIndexStore},
+    };
+
+    let source_es = std::env::var("DATASPOOL_LIVE_FEDERATION_SOURCE_ES_URL")
+        .expect("source Elasticsearch URL must be configured");
+    let target_es = std::env::var("DATASPOOL_LIVE_FEDERATION_TARGET_ES_URL")
+        .expect("target Elasticsearch URL must be configured");
+    let source_index = format!("dataspool-federation-source-{}", uuid::Uuid::new_v4());
+    let target_index = format!("dataspool-federation-target-{}", uuid::Uuid::new_v4());
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    async fn create_index(client: &reqwest::Client, base: &str, index: &str) {
+        let response = client
+            .put(format!("{base}/{index}"))
+            .json(&serde_json::json!({
+                "settings": {"number_of_shards": 1, "number_of_replicas": 0}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "create index {index}: {}",
+            response.text().await.unwrap_or_default()
+        );
+    }
+
+    async fn delete_index(client: &reqwest::Client, base: &str, index: &str) {
+        let _ = client.delete(format!("{base}/{index}")).send().await;
+    }
+
+    async fn seed_source(client: &reqwest::Client, base: &str, index: &str) {
+        let mut body = String::new();
+        for id in 1..=5 {
+            body.push_str(
+                &serde_json::json!({"index":{"_index":index,"_id":format!("doc-{id}")}})
+                    .to_string(),
+            );
+            body.push('\n');
+            body.push_str(
+                &serde_json::json!({
+                    "ordinal": id,
+                    "message": format!("federated-document-{id}"),
+                    "nested": {"verified": true, "sequence": id * 10}
+                })
+                .to_string(),
+            );
+            body.push('\n');
+        }
+        let response = client
+            .post(format!("{base}/_bulk?refresh=true"))
+            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "bulk seed failed: {}",
+            response.text().await.unwrap_or_default()
+        );
+        let result: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(
+            result["errors"], false,
+            "bulk seed reported item failures: {result}"
+        );
+    }
+
+    async fn count(client: &reqwest::Client, base: &str, index: &str) -> u64 {
+        client
+            .get(format!("{base}/{index}/_count"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["count"]
+            .as_u64()
+            .unwrap()
+    }
+
+    async fn wait_for_es(client: &reqwest::Client, base: &str) {
+        for _ in 0..90 {
+            if client
+                .get(format!(
+                    "{base}/_cluster/health?wait_for_status=yellow&timeout=1s"
+                ))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("Elasticsearch did not become healthy: {base}");
+    }
+
+    wait_for_es(&http, &source_es).await;
+    wait_for_es(&http, &target_es).await;
+    create_index(&http, &source_es, &source_index).await;
+    create_index(&http, &target_es, &target_index).await;
+    seed_source(&http, &source_es, &source_index).await;
+    assert_eq!(count(&http, &source_es, &source_index).await, 5);
+
+    let mut source = TestRaftCluster::start("federation-live-es-source").await;
+    let mut target = TestRaftCluster::start("federation-live-es-target").await;
+    let (target_grpc, target_shutdown, target_server) =
+        start_target_grpc(&target, AckFaults::default()).await;
+    source
+        .register_peer("federation-live-es-source", "https://127.0.0.1:1".into())
+        .await;
+    source
+        .register_peer(
+            "federation-live-es-target",
+            format!("https://{target_grpc}"),
+        )
+        .await;
+    target
+        .register_peer("federation-live-es-source", "https://127.0.0.1:1".into())
+        .await;
+
+    let cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let orchestrator = crate::federation::orchestrator::FederatedOrchestrator::new(
+        source.task_store.clone(),
+        Arc::new(source.node().clone()),
+        "federation-live-es-source",
+        cert_dir.join("federation-test-ca.pem"),
+        cert_dir.join("federation-test-client.pem"),
+        cert_dir.join("federation-test-client.key.pem"),
+    );
+    let source_config = serde_json::json!({
+        "type": "document",
+        "urls": [source_es],
+        "index": source_index,
+        "batch_size": 2,
+        "force_scroll": true,
+        "verify_ssl": false
+    })
+    .to_string();
+    let sink_config = serde_json::json!({
+        "type": "document",
+        "urls": [target_es],
+        "index": target_index,
+        "batch_size": 2,
+        "verify_ssl": false
+    })
+    .to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    let migration_id = format!("live-es-{}", uuid::Uuid::new_v4());
+    let migration = FederatedMigration {
+        migration_id: migration_id.clone(),
+        source_cluster: "federation-live-es-source".into(),
+        target_cluster: "federation-live-es-target".into(),
+        task_id: format!("logical-{migration_id}"),
+        required_capabilities: BTreeSet::from([
+            "task-provisioning".into(),
+            "distributed-commit".into(),
+        ]),
+        state: MigrationState::Planned,
+        generation: 0,
+        created_at_ms: now,
+        updated_at_ms: now,
+        last_error: None,
+        task_name: "live-elasticsearch-federation".into(),
+        source_config,
+        sink_config,
+        transform_config: None,
+        sharding_strategy: None,
+        priority: 1,
+        tags: HashMap::new(),
+        remote_task_id: None,
+        remote_task_state: None,
+        remote_checkpoint: None,
+        last_reconciled_at_ms: None,
+        deadline_at_ms: Some(now + 180_000),
+        execution_budget_ms: Some(180_000),
+        retry_budget: Some(2),
+        timeout_policy: MigrationTimeoutPolicy::Fail,
+    };
+    let created = source
+        .node()
+        .propose(Command::CreateFederatedMigration {
+            migration: Box::new(migration),
+            request_id: format!("create:{migration_id}"),
+            actor: "live-es-e2e".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        created.success,
+        "create federated migration: {}",
+        created.message
+    );
+
+    // Planned -> Preparing -> provisioned on the independent target cluster.
+    orchestrator.reconcile_once().await.unwrap();
+    orchestrator.reconcile_once().await.unwrap();
+    let persisted = source
+        .task_store
+        .get_federated_migration(&migration_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.state, MigrationState::Running);
+    let remote_task_id = persisted
+        .remote_task_id
+        .expect("target task must be provisioned");
+
+    let target_index_store = Arc::new(tokio::sync::RwLock::new(TieredIndexStore::new(
+        TieredConfig::default(),
+        Arc::new(target.store.clone()),
+    )));
+    let mut worker = WorkerPool::new(
+        "federation-live-es-worker".into(),
+        1,
+        target.task_store.clone(),
+        target_index_store,
+        Arc::new(target.node().clone()),
+    )
+    .unwrap();
+    let worker_shutdown = ShutdownToken::new();
+    let worker_stop = worker_shutdown.clone();
+    let worker_task = tokio::spawn(async move {
+        worker.run_until_cancelled(worker_stop).await.unwrap();
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+    let mut terminal = false;
+    while tokio::time::Instant::now() < deadline {
+        orchestrator.reconcile_once().await.unwrap();
+        let task_id: crate::types::TaskId = remote_task_id.parse().unwrap();
+        if let Some(task) = target.task_store.get_task(&task_id).await.unwrap() {
+            if matches!(task.state, crate::types::TaskState::Failed { .. }) {
+                panic!("target worker failed: {:?}", task.state);
+            }
+            if matches!(task.state, crate::types::TaskState::Completed { .. }) {
+                let migration = source
+                    .task_store
+                    .get_federated_migration(&migration_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if migration.state == MigrationState::Completed {
+                    terminal = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    worker_shutdown.cancel();
+    worker_task.await.unwrap();
+    assert!(
+        terminal,
+        "federated migration did not reach Completed before deadline"
+    );
+
+    http.post(format!("{target_es}/{target_index}/_refresh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        count(&http, &target_es, &target_index).await,
+        5,
+        "target document count mismatch"
+    );
+    let mget = http
+        .post(format!("{target_es}/{target_index}/_mget"))
+        .json(&serde_json::json!({"ids": ["doc-1", "doc-2", "doc-3", "doc-4", "doc-5"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let docs = mget["docs"].as_array().unwrap();
+    assert_eq!(docs.len(), 5);
+    for (position, doc) in docs.iter().enumerate() {
+        let ordinal = position as u64 + 1;
+        assert_eq!(doc["_id"], format!("doc-{ordinal}"));
+        assert_eq!(doc["found"], true);
+        assert_eq!(doc["_source"]["ordinal"], ordinal);
+        assert_eq!(
+            doc["_source"]["message"],
+            format!("federated-document-{ordinal}")
+        );
+        assert_eq!(doc["_source"]["nested"]["verified"], true);
+        assert_eq!(doc["_source"]["nested"]["sequence"], ordinal * 10);
+    }
+    let completed = source
+        .task_store
+        .get_federated_migration(&migration_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.state, MigrationState::Completed);
+    assert_eq!(completed.remote_task_state.as_deref(), Some("completed"));
+    let target_task_id: crate::types::TaskId = remote_task_id.parse().unwrap();
+    assert!(matches!(
+        target
+            .task_store
+            .get_task(&target_task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        crate::types::TaskState::Completed { .. }
+    ));
+
+    target_shutdown.cancel();
+    let _ = target_server.await;
+    source.shutdown().await;
+    target.shutdown().await;
+    delete_index(&http, &source_es, &source_index).await;
+    delete_index(&http, &target_es, &target_index).await;
 }

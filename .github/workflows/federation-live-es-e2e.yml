@@ -1,0 +1,91 @@
+name: Federation Live Elasticsearch E2E
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'proto/**'
+      - 'src/agent/**'
+      - 'src/comms/**'
+      - 'src/drivers/document/**'
+      - 'src/federation/**'
+      - 'src/raft/**'
+      - 'src/storage/**'
+      - 'src/task/**'
+      - 'src/types.rs'
+      - '.github/workflows/federation-live-es-e2e.yml'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'proto/**'
+      - 'src/agent/**'
+      - 'src/comms/**'
+      - 'src/drivers/document/**'
+      - 'src/federation/**'
+      - 'src/raft/**'
+      - 'src/storage/**'
+      - 'src/task/**'
+      - 'src/types.rs'
+      - '.github/workflows/federation-live-es-e2e.yml'
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: federation-live-es-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CXXFLAGS: -include cstdint
+
+jobs:
+  live-elasticsearch-federation:
+    name: Two Elasticsearch clusters and two independent Dataspool clusters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang libclang-dev llvm-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start independent source and target Elasticsearch clusters
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name dataspool-federation-source-es -p 19200:9200 \
+            -e discovery.type=single-node -e xpack.security.enabled=false \
+            -e ES_JAVA_OPTS='-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.19.8
+          docker run -d --name dataspool-federation-target-es -p 19201:9200 \
+            -e discovery.type=single-node -e xpack.security.enabled=false \
+            -e ES_JAVA_OPTS='-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.19.8
+          for port in 19200 19201; do
+            for attempt in $(seq 1 90); do
+              if curl -fsS "http://127.0.0.1:${port}/_cluster/health?wait_for_status=yellow&timeout=1s" >/dev/null; then break; fi
+              if [ "$attempt" -eq 90 ]; then docker logs dataspool-federation-source-es; docker logs dataspool-federation-target-es; exit 1; fi
+              sleep 2
+            done
+          done
+      - name: Run complete live Elasticsearch federation business path
+        env:
+          DATASPOOL_LIVE_FEDERATION_SOURCE_ES_URL: http://127.0.0.1:19200
+          DATASPOOL_LIVE_FEDERATION_TARGET_ES_URL: http://127.0.0.1:19201
+        run: cargo test --lib --all-features federated_live_elasticsearch_migration_runs_across_independent_clusters -- --ignored --nocapture --test-threads=1
+      - name: Collect Elasticsearch logs on failure
+        if: failure()
+        run: |
+          docker logs dataspool-federation-source-es || true
+          docker logs dataspool-federation-target-es || true
+      - name: Remove Elasticsearch clusters
+        if: always()
+        run: docker rm -f dataspool-federation-source-es dataspool-federation-target-es || true
