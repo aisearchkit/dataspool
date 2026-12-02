@@ -313,6 +313,20 @@ Authenticated TaskService peer RPCs require both a verified mTLS client certific
 
 `POST /api/v1/federation/clusters/{cluster_id}/heartbeat` accepts `identity_fingerprint`, `status` (`healthy`, `degraded`, or `offline`) and a unique `request_id`. Read endpoints are `GET /api/v1/federation/clusters`, `GET /api/v1/federation/migrations`, and `GET /api/v1/federation/migrations/{migration_id}`.
 
+### Migration operations UI
+
+The embedded operator console is available at `/admin/migrations`. It uses the existing authenticated federation APIs; the page itself does not receive or store operator credentials on the server. Enter an operator bearer token to load the cluster registry and migration list.
+
+The UI supports:
+
+- Registering a Dataspool peer using its control-plane endpoint, version, advertised capabilities and the 64-character SHA-256 identity-certificate fingerprint.
+- Reviewing registered cluster health and capabilities.
+- Creating a migration plan by selecting two registered, non-offline clusters and entering the Elasticsearch source and sink configuration JSON objects.
+- Inspecting migration generation, state, remote task ID/state, last reconciliation time, checkpoint and last error.
+- Requesting Start, Pause, Resume, Retry or Cancel where the current state allows it. Every transition carries the observed generation and a unique request ID; the Raft state machine remains authoritative and can reject stale or invalid actions.
+
+The UI does not provision Elasticsearch credentials, bypass peer mTLS, or directly execute data-plane work. The elected `FederatedOrchestrator` remains responsible for provisioning and advancing the migration. API authentication and role checks apply to all operations. Navigation is also available from the DLQ and trust-rotation pages.
+
 ### Create and execute a migration
 
 `POST /api/v1/federation/migrations`:

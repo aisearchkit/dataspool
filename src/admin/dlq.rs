@@ -33,6 +33,7 @@ use crate::{
 
 const UI: &str = include_str!("../../web/dlq.html");
 const TRUST_ROTATION_UI: &str = include_str!("../../web/trust-rotations.html");
+const MIGRATION_UI: &str = include_str!("../../web/migrations.html");
 const MAX_PAGE_SIZE: usize = 200;
 const MAX_REPLAY_IDS: usize = 100;
 
@@ -303,6 +304,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
         Router::new()
             .route("/admin/dlq", get(ui))
             .route("/admin/trust-rotations", get(trust_rotation_ui))
+            .route("/admin/migrations", get(migration_ui))
             .merge(api)
     }
 }
@@ -2856,6 +2858,10 @@ async fn trust_rotation_ui() -> Html<&'static str> {
     Html(TRUST_ROTATION_UI)
 }
 
+async fn migration_ui() -> Html<&'static str> {
+    Html(MIGRATION_UI)
+}
+
 async fn authorize<S: KvStore + Clone>(
     State(state): State<ApiState<S>>,
     mut request: axum::http::Request<Body>,
@@ -3337,6 +3343,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(trust_ui.status(), StatusCode::OK);
+
+        let migration_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/migrations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(migration_ui.status(), StatusCode::OK);
+        let migration_ui_body = axum::body::to_bytes(migration_ui.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&migration_ui_body).contains("Migration operations."));
         let admin_policy_update_requires_raft = app
             .clone()
             .oneshot(

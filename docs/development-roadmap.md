@@ -136,3 +136,32 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 ## 4. 阶段计划维护
 
 每个阶段的计划文档至少记录：业务问题、交付物、范围内/范围外事项、验收条件、结束标准和已知限制。阶段关闭时记录实际结果与未完成事项；未完成但不阻断交付的增强项移入后续计划，不得默认为当前阶段永久扩项。
+
+## 5. Phase 3.1 — Migration Operations UI（进行中）
+
+### 5.1 业务目标
+
+让运维人员不必手工拼接 REST 请求，即可通过 Dataspool 内嵌 Web 控制台完成跨集群迁移的日常操作。复用 Phase 3.0 已关闭的 Registry、FederatedOrchestrator、Raft 和 REST API，不重建后端能力。
+
+### 5.2 本阶段有限交付范围
+
+- `/admin/migrations` 独立迁移管理入口，并可从现有 DLQ / Trust Rotation 页面导航进入。
+- 集群注册与列表：填写控制面 endpoint、身份指纹、版本和能力；展示健康状态及能力。
+- 迁移创建：选择两个已注册且非 Offline 的 Dataspool 集群，填写 ES Source / Sink JSON 配置和迁移基本参数。
+- 迁移观察：列表、状态筛选、详情、generation、远端任务状态、checkpoint、最近对账时间和失败原因。
+- 迁移控制：按当前状态提供 Start、Pause、Resume、Retry、Cancel；每个请求携带当前 generation 和唯一 request ID，由后端再次校验。
+- Bearer Token 认证、操作错误反馈、响应式布局；前端不持有权威状态，不绕过 Raft 或 mTLS。
+
+### 5.3 范围外
+
+- 不重建 Registry、Orchestrator、Raft、Auditor、Trust Store 或 CA。
+- 不在 UI 中管理或明文持久化 Elasticsearch 密码/私钥；不新增凭据保险库。
+- 不增加新的迁移状态、协议或自动化恢复机制。
+- 不引入独立 React/Node 构建链；首版复用现有嵌入式 HTML UI 模式。
+
+### 5.4 结束标准
+
+- UI 页面由 Dataspool HTTP 服务提供，API 认证/角色约束保持有效。
+- 集群注册、迁移创建、列表/详情、状态筛选和允许的迁移控制均能通过真实 HTTP API 完成。
+- 静态 JS 语法检查、Rust 格式检查和相关 CI 通过。
+- 运维文档说明入口、操作和凭据边界；代码提交并推送后关闭 Phase 3.1。
