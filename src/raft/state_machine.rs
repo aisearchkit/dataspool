@@ -2970,7 +2970,11 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     .independent_attestation
                     .as_ref()
                     .is_some_and(|attestation| attestation.key_id == key_id);
-                if signed_by_revoked_key && report.status == "verified" {
+                if signed_by_revoked_key {
+                    // Revocation is authoritative for every historical report
+                    // signed by this key, including reports already failed for
+                    // another reason. Preserve the revocation cause so a stale
+                    // checkpoint diagnostic cannot mask the revoked signer.
                     report.status = "failed".into();
                     report.error = Some(format!(
                         "auditor signing key {key_id} was revoked at Raft index {log_index}; historical proof requires re-verification"
@@ -3052,20 +3056,6 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ))
             };
         }
-        let checkpoint = self
-            .task_store
-            .get_audit_archive_checkpoint(&report.source_cluster_id)
-            .await?;
-        if !matches!(checkpoint, Some(ref value)
-            if value.through_log_index == report.through_log_index
-                && value.manifest_id == report.manifest_id
-                && value.sha256 == report.sha256)
-        {
-            report.status = "failed".into();
-            report.error = Some(
-                "verification report does not match the current Raft archive checkpoint".into(),
-            );
-        }
         let current_log_index = self.applied_log_index.unwrap_or_default();
         report.raft_log_index = current_log_index;
         if report.status == "verified"
@@ -3085,6 +3075,26 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     .take(1024)
                     .collect(),
             );
+        }
+        // Validate the signing key before checkpoint freshness. A revoked key's
+        // historical signature must remain explicitly rejected as revoked even
+        // when its archived checkpoint is no longer current; otherwise the
+        // checkpoint diagnostic masks the security-relevant revocation reason.
+        if report.status == "verified" {
+            let checkpoint = self
+                .task_store
+                .get_audit_archive_checkpoint(&report.source_cluster_id)
+                .await?;
+            if !matches!(checkpoint, Some(ref value)
+                if value.through_log_index == report.through_log_index
+                    && value.manifest_id == report.manifest_id
+                    && value.sha256 == report.sha256)
+            {
+                report.status = "failed".into();
+                report.error = Some(
+                    "verification report does not match the current Raft archive checkpoint".into(),
+                );
+            }
         }
         if report.status == "failed" && report.error.is_none() {
             report.error =
