@@ -4047,14 +4047,17 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     .unwrap();
     let worker_shutdown = ShutdownToken::new();
     let worker_stop = worker_shutdown.clone();
-    let worker_task = tokio::spawn(async move {
+    let mut worker_task = tokio::spawn(async move {
         worker.run_until_cancelled(worker_stop).await.unwrap();
     });
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
     let mut terminal = false;
     while tokio::time::Instant::now() < deadline {
-        orchestrator.reconcile_once().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), orchestrator.reconcile_once())
+            .await
+            .expect("federated reconciliation RPC stalled")
+            .unwrap();
         let task_id: crate::types::TaskId = remote_task_id.parse().unwrap();
         if let Some(task) = target.task_store.get_task(&task_id).await.unwrap() {
             if matches!(task.state, crate::types::TaskState::Failed { .. }) {
@@ -4075,11 +4078,37 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    let task_id: crate::types::TaskId = remote_task_id.parse().unwrap();
+    let (final_task, final_shards) = target
+        .task_store
+        .get_task_with_aggregate_and_shards(&task_id)
+        .await
+        .unwrap()
+        .expect("target task disappeared before completion");
+    let final_migration = source
+        .task_store
+        .get_federated_migration(&migration_id)
+        .await
+        .unwrap()
+        .unwrap();
     worker_shutdown.cancel();
-    worker_task.await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(20), &mut worker_task).await {
+        Ok(result) => result.expect("target WorkerPool task panicked"),
+        Err(_) => {
+            worker_task.abort();
+            panic!("target WorkerPool did not stop after cancellation");
+        }
+    }
     assert!(
         terminal,
-        "federated migration did not reach Completed before deadline"
+        "federated migration did not reach Completed; target state={:?}, shards={:?}, migration state={:?}, remote state={:?}",
+        final_task.state,
+        final_shards
+            .iter()
+            .map(|shard| (&shard.state, shard.records_processed))
+            .collect::<Vec<_>>(),
+        final_migration.state,
+        final_migration.remote_task_state
     );
 
     http.post(format!("{target_es}/{target_index}/_refresh"))
