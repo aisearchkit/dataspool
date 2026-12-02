@@ -38,6 +38,7 @@ const CONSOLE_UI: &str = include_str!("../../web/console.html");
 const CLUSTERS_UI: &str = include_str!("../../web/clusters.html");
 const WORKERS_UI: &str = include_str!("../../web/workers.html");
 const VALIDATION_UI: &str = include_str!("../../web/validation.html");
+const AUDIT_UI: &str = include_str!("../../web/audit.html");
 const MAX_PAGE_SIZE: usize = 200;
 const MAX_REPLAY_IDS: usize = 100;
 
@@ -320,6 +321,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             .route("/admin/clusters", get(clusters_ui))
             .route("/admin/workers", get(workers_ui))
             .route("/admin/validation", get(validation_ui))
+            .route("/admin/audit", get(audit_ui))
             .route("/admin/", get(console_ui))
             .route("/admin/dlq", get(ui))
             .route("/admin/trust-rotations", get(trust_rotation_ui))
@@ -668,6 +670,10 @@ async fn workers_ui() -> Html<&'static str> {
 
 async fn validation_ui() -> Html<&'static str> {
     Html(VALIDATION_UI)
+}
+
+async fn audit_ui() -> Html<&'static str> {
+    Html(AUDIT_UI)
 }
 
 async fn list_operator_tasks<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Response {
@@ -3753,6 +3759,22 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&validation_body).contains("Migration validation"));
+
+        let audit_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/audit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_ui.status(), StatusCode::OK);
+        let audit_body = axum::body::to_bytes(audit_ui.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&audit_body).contains("Audit log"));
 
         let trust_ui = app
             .clone()

@@ -319,6 +319,10 @@ The unified operator overview is available at `/admin`. Authenticate with an ope
 
 Federated cluster and migration list/detail responses use sanitized operator projections; certificate bundles and Elasticsearch source/sink configurations are not returned. The console navigation links to the existing migration, DLQ, and trust-rotation operator pages. Cluster, validation, worker, audit, and settings navigation entries are marked as planned in the console and are not clickable until their pages are delivered.
 
+### Audit log UI
+
+The read-only audit viewer is available at `/admin/audit`. It uses `GET /api/v1/audit/page` with bounded pagination, displays the committed actor, request ID, action, resource, outcome and state transition, and shows the server-computed SHA-256 digest for each loaded page. Client-side filters do not alter the underlying audit stream.
+
 ### Migration validation UI
 
 The validation workspace is available at `/admin/validation`. It lists completed federated migrations and calls `POST /api/v1/federation/migrations/{migration_id}/verify`. The server loads the stored Document Source/Sink configuration without returning it to the browser, scans both indexes independently, and compares document count, ID-set digest and canonical `_source` content digest. Verification is limited to completed migrations and the scan has a 30-minute server-side timeout. The resulting report is held in browser memory and can be exported as JSON; it is not persisted to Raft. Authenticated Elasticsearch credentials are not supported by the current wizard because a secure secret-reference mechanism is not yet available.
