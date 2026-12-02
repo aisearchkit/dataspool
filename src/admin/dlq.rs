@@ -3896,6 +3896,113 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn federated_migration_api_enforces_auth_and_http_contracts() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempdir().unwrap();
+        let store = RocksDbStore::open(dir.path()).unwrap();
+        let tasks = Arc::new(TaskStore::new(store));
+        let token = "federation-api-test-token-with-32-bytes";
+        let app = DlqApi::new(tasks, token).unwrap().router();
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/federation/migrations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/federation/migrations")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list_json["total"], 0);
+        assert_eq!(list_json["migrations"].as_array().unwrap().len(), 0);
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/federation/migrations/missing-migration")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let invalid_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/federation/migrations")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "migration_id": "migration-api-test",
+                            "source_cluster": "source",
+                            "target_cluster": "target",
+                            "task_id": "task-api-test",
+                            "request_id": "request-api-test",
+                            "source_config": "not-json",
+                            "sink_config": "{}"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_create.status(), StatusCode::BAD_REQUEST);
+
+        let unavailable_transition = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/federation/migrations/missing-migration/transition")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "next_state": "cancelled",
+                            "expected_generation": 0,
+                            "request_id": "request-transition-test",
+                            "error": null
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unavailable_transition.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[test]
     fn rejects_short_admin_tokens() {
         let dir = tempdir().unwrap();
