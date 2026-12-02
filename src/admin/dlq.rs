@@ -19,7 +19,7 @@ use subtle::ConstantTimeEq;
 use crate::{
     FederatedTrustRotationCoordinator, FederatedTrustRotationDiagnostics,
     FederatedTrustRotationRecoveryAction,
-    drivers::factory::{SinkConfig, create_sink},
+    drivers::factory::{SinkConfig, SourceConfig, create_sink},
     federation::{
         FederatedCluster, FederatedClusterStatus, FederatedMigration, FederatedTrustRotationPhase,
         MigrationState, MigrationTimeoutPolicy,
@@ -37,6 +37,7 @@ const MIGRATION_UI: &str = include_str!("../../web/migrations.html");
 const CONSOLE_UI: &str = include_str!("../../web/console.html");
 const CLUSTERS_UI: &str = include_str!("../../web/clusters.html");
 const WORKERS_UI: &str = include_str!("../../web/workers.html");
+const VALIDATION_UI: &str = include_str!("../../web/validation.html");
 const MAX_PAGE_SIZE: usize = 200;
 const MAX_REPLAY_IDS: usize = 100;
 
@@ -300,6 +301,10 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 "/api/v1/federation/migrations/{migration_id}/transition",
                 post(transition_federated_migration),
             )
+            .route(
+                "/api/v1/federation/migrations/{migration_id}/verify",
+                post(verify_federated_migration),
+            )
             .route_layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 authorize::<S>,
@@ -309,6 +314,7 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
             .route("/admin", get(console_ui))
             .route("/admin/clusters", get(clusters_ui))
             .route("/admin/workers", get(workers_ui))
+            .route("/admin/validation", get(validation_ui))
             .route("/admin/", get(console_ui))
             .route("/admin/dlq", get(ui))
             .route("/admin/trust-rotations", get(trust_rotation_ui))
@@ -653,6 +659,10 @@ async fn clusters_ui() -> Html<&'static str> {
 
 async fn workers_ui() -> Html<&'static str> {
     Html(WORKERS_UI)
+}
+
+async fn validation_ui() -> Html<&'static str> {
+    Html(VALIDATION_UI)
 }
 
 async fn current_session(headers: axum::http::HeaderMap) -> Json<AuthenticatedSession> {
@@ -1789,6 +1799,11 @@ struct CreateFederatedMigrationRequest {
     timeout_policy: Option<MigrationTimeoutPolicy>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct VerifyFederatedMigrationRequest {
+    page_size: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 struct TransitionFederatedMigrationRequest {
     next_state: MigrationState,
@@ -2241,6 +2256,113 @@ async fn overview<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respo
     .into_response()
 }
 
+async fn verify_federated_migration<S: KvStore + Clone>(
+    State(state): State<ApiState<S>>,
+    Path(migration_id): Path<String>,
+    Json(request): Json<VerifyFederatedMigrationRequest>,
+) -> Response {
+    if let Some(raft) = state.raft.as_ref()
+        && let Err(error) = raft.ensure_linearizable().await
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
+    }
+    let migration = match state.tasks.get_federated_migration(&migration_id).await {
+        Ok(Some(value)) => value,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if migration.state != MigrationState::Completed {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError::new(
+                "migration must be completed before data verification",
+            )),
+        )
+            .into_response();
+    }
+    let source: SourceConfig = match serde_json::from_str(&migration.source_config) {
+        Ok(value @ SourceConfig::Document { .. }) => value,
+        Ok(_) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApiError::new(
+                    "migration source is not an Elasticsearch-compatible document source",
+                )),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApiError::new(format!(
+                    "stored source configuration is invalid: {error}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+    let target: SinkConfig = match serde_json::from_str(&migration.sink_config) {
+        Ok(value @ SinkConfig::Document { .. }) => value,
+        Ok(_) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApiError::new(
+                    "migration target is not an Elasticsearch-compatible document sink",
+                )),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApiError::new(format!(
+                    "stored target configuration is invalid: {error}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+    let (SourceConfig::Document { config: source }, SinkConfig::Document { config: target }) =
+        (source, target)
+    else {
+        unreachable!("document configs were checked above")
+    };
+    let page_size = request.page_size.unwrap_or(1000).clamp(1, 10_000);
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30 * 60),
+        crate::drivers::document::verify_source_target(&source, &target, page_size),
+    )
+    .await
+    {
+        Ok(Ok(report)) => {
+            let is_consistent = report.is_consistent();
+            Json(serde_json::json!({
+                "source": report.source,
+                "target": report.target,
+                "count_matches": report.count_matches,
+                "id_set_matches": report.id_set_matches,
+                "content_matches": report.content_matches,
+                "is_consistent": is_consistent,
+            }))
+            .into_response()
+        }
+        Ok(Err(error)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ApiError::new(format!(
+                "migration verification failed: {error}"
+            ))),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(ApiError::new(
+                "migration verification exceeded the 30-minute execution limit",
+            )),
+        )
+            .into_response(),
+    }
+}
+
 fn federated_cluster_operator_projection(cluster: FederatedCluster) -> serde_json::Value {
     serde_json::json!({
         "cluster_id": cluster.cluster_id,
@@ -2256,6 +2378,25 @@ fn federated_cluster_operator_projection(cluster: FederatedCluster) -> serde_jso
 
 fn federated_migration_operator_projection(migration: FederatedMigration) -> serde_json::Value {
     // Source/sink configuration can contain credentials; never expose it in operator list/detail APIs.
+    let source_type = serde_json::from_str::<serde_json::Value>(&migration.source_config)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let sink_type = serde_json::from_str::<serde_json::Value>(&migration.sink_config)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let verification_supported = source_type == "document" && sink_type == "document";
     serde_json::json!({
         "migration_id": migration.migration_id,
         "task_name": migration.task_name,
@@ -2263,6 +2404,9 @@ fn federated_migration_operator_projection(migration: FederatedMigration) -> ser
         "target_cluster": migration.target_cluster,
         "task_id": migration.task_id,
         "required_capabilities": migration.required_capabilities,
+        "source_type": source_type,
+        "sink_type": sink_type,
+        "verification_supported": verification_supported,
         "state": migration.state,
         "generation": migration.generation,
         "created_at_ms": migration.created_at_ms,
@@ -3535,6 +3679,22 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&workers_body).contains("Worker nodes"));
 
+        let validation_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/validation")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(validation_ui.status(), StatusCode::OK);
+        let validation_body = axum::body::to_bytes(validation_ui.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&validation_body).contains("Migration validation"));
+
         let trust_ui = app
             .clone()
             .oneshot(
@@ -3603,6 +3763,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(overview_unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let verify_unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/federation/migrations/not-found/verify")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify_unauthorized.status(), StatusCode::UNAUTHORIZED);
 
         let overview_response = app
             .clone()
@@ -4265,6 +4439,15 @@ mod tests {
         let created_json: serde_json::Value = serde_json::from_slice(&created_body).unwrap();
         assert_eq!(created_json["success"], true);
 
+        let verify_before_completion = send_json(
+            app.clone(),
+            "POST",
+            "/api/v1/federation/migrations/migration-api-lifecycle/verify",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(verify_before_completion.status(), StatusCode::CONFLICT);
+
         let list = app
             .clone()
             .oneshot(
@@ -4366,6 +4549,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let verify_unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/federation/migrations/missing-migration/verify")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify_unauthorized.status(), StatusCode::UNAUTHORIZED);
 
         let list = app
             .clone()

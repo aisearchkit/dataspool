@@ -319,6 +319,10 @@ The unified operator overview is available at `/admin`. Authenticate with an ope
 
 Federated cluster and migration list/detail responses use sanitized operator projections; certificate bundles and Elasticsearch source/sink configurations are not returned. The console navigation links to the existing migration, DLQ, and trust-rotation operator pages. Cluster, validation, worker, audit, and settings navigation entries are marked as planned in the console and are not clickable until their pages are delivered.
 
+### Migration validation UI
+
+The validation workspace is available at `/admin/validation`. It lists completed federated migrations and calls `POST /api/v1/federation/migrations/{migration_id}/verify`. The server loads the stored Document Source/Sink configuration without returning it to the browser, scans both indexes independently, and compares document count, ID-set digest and canonical `_source` content digest. Verification is limited to completed migrations and the scan has a 30-minute server-side timeout. The resulting report is held in browser memory and can be exported as JSON; it is not persisted to Raft. Authenticated Elasticsearch credentials are not supported by the current wizard because a secure secret-reference mechanism is not yet available.
+
 ### Worker observability UI
 
 The read-only worker inventory is available at `/admin/workers`. It uses the authenticated `/api/v1/overview` projection to display TaskStore node status, last heartbeat, active shard leases, configured shard capacity, reserved memory, memory capacity and retry counters. A missing capacity record is displayed as unavailable rather than zero. The current backend exposes no safe operator API for starting, stopping or reconfiguring workers, so this page does not offer those controls.
@@ -336,7 +340,7 @@ The UI supports:
 - A structured Elasticsearch migration wizard for endpoint URLs, source/target index names, batch sizes and TLS/Scroll settings. It emits the actual `type: document` driver configuration (`urls`, `index`, `batch_size`, `verify_ssl`, `force_scroll`) rather than requiring hand-written JSON. The wizard intentionally does not collect passwords or API keys because migration configuration is replicated in Raft; a secure credential-reference integration is required before authenticated Elasticsearch secrets can be entered.
 - Registering a Dataspool peer using its control-plane endpoint, version, advertised capabilities and the 64-character SHA-256 identity-certificate fingerprint.
 - Reviewing registered cluster health and capabilities.
-- Creating a migration plan by selecting two registered, non-offline clusters and entering the Elasticsearch source and sink configuration JSON objects.
+- Creating a migration plan by selecting two registered, non-offline clusters and entering Elasticsearch endpoint URLs, index names, batch sizes and TLS/Scroll settings in a structured form.
 - Inspecting migration generation, state, remote task ID/state, last reconciliation time, checkpoint and last error.
 - Inspecting the latest target Task/Shard checkpoint persisted by the federated reconciler, including shard state, assigned node, processed document/byte counts, elapsed time and reported throughput. This is the latest reconciled snapshot, not a direct live query to Elasticsearch.
 - Inspecting the latest target Task/Shard checkpoint persisted by the federated reconciler, including shard state, assigned node, processed document/byte counts, elapsed time and reported throughput. This is the latest reconciled snapshot, not a direct live query to Elasticsearch.
