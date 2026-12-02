@@ -3897,6 +3897,186 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn federated_migration_api_runs_create_observe_control_and_retry_flow() {
+        use axum::http::Request;
+        use openraft::BasicNode;
+        use std::{collections::BTreeMap, time::Duration};
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        let dir = tempdir().unwrap();
+        let store = RocksDbStore::open(dir.path()).unwrap();
+        let tasks = Arc::new(TaskStore::new(store.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raft_addr = listener.local_addr().unwrap().to_string();
+        let raft_token = "migration-api-raft-token-0123456789".to_string();
+        let raft = Arc::new(
+            RaftNode::new(
+                991,
+                dir.path().join("raft"),
+                TaskStore::new(store),
+                crate::raft::raft_config(Duration::from_millis(150), Duration::from_millis(600)),
+                raft_token.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let raft_router = crate::raft::raft_router(raft.handle(), raft_token);
+        let raft_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, raft_router).await;
+        });
+        raft.initialize(BTreeMap::from([(991, BasicNode::new(raft_addr))]))
+            .await
+            .unwrap();
+        raft.wait_for_leader(Duration::from_secs(10)).await.unwrap();
+        raft.ensure_linearizable().await.unwrap();
+
+        for (cluster_id, request_id) in
+            [("source", "register-source"), ("target", "register-target")]
+        {
+            let cluster: FederatedCluster = serde_json::from_value(serde_json::json!({
+                "cluster_id": cluster_id,
+                "endpoint": format!("https://{cluster_id}.example.test:9443"),
+                "identity_fingerprint": format!("sha256:{cluster_id}"),
+                "version": "3.0.0",
+                "capabilities": ["elasticsearch_source", "elasticsearch_sink"],
+                "status": "healthy",
+                "last_seen_at_ms": 1_800_000_000_000_i64,
+                "updated_at_ms": 1_800_000_000_000_i64
+            }))
+            .unwrap();
+            let response = raft
+                .propose(Command::UpsertFederatedCluster {
+                    cluster,
+                    request_id: request_id.into(),
+                    actor: "test-admin".into(),
+                })
+                .await
+                .unwrap();
+            assert!(response.success, "{}", response.message);
+        }
+
+        let token = "federation-api-test-token-with-32-bytes";
+        let app = DlqApi::new(tasks, token)
+            .unwrap()
+            .with_raft(raft.clone())
+            .router();
+        let send_json = |app: axum::Router,
+                         method: &'static str,
+                         uri: &'static str,
+                         body: serde_json::Value| async move {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        let created = send_json(
+            app.clone(),
+            "POST",
+            "/api/v1/federation/migrations",
+            serde_json::json!({
+                "migration_id": "migration-api-lifecycle",
+                "source_cluster": "source",
+                "target_cluster": "target",
+                "task_id": "task-api-lifecycle",
+                "request_id": "create-api-lifecycle",
+                "source_config": "{}",
+                "sink_config": "{}",
+                "retry_budget": 2
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_body = axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created_json: serde_json::Value = serde_json::from_slice(&created_body).unwrap();
+        assert_eq!(created_json["success"], true);
+
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/federation/migrations")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list_json["total"], 1);
+        assert_eq!(list_json["migrations"][0]["state"], "planned");
+
+        let transition = |state: &'static str, generation: u64, request_id: &'static str| {
+            serde_json::json!({
+                "next_state": state,
+                "expected_generation": generation,
+                "request_id": request_id,
+                "error": null
+            })
+        };
+        for (state, generation, request_id) in [
+            ("preparing", 0, "api-prepare"),
+            ("paused", 0, "api-pause"),
+            ("preparing", 0, "api-resume"),
+            ("failed", 0, "api-fail"),
+            ("preparing", 0, "api-retry"),
+        ] {
+            let response = send_json(
+                app.clone(),
+                "POST",
+                "/api/v1/federation/migrations/migration-api-lifecycle/transition",
+                transition(state, generation, request_id),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "transition to {state}");
+        }
+
+        let stale = send_json(
+            app.clone(),
+            "POST",
+            "/api/v1/federation/migrations/migration-api-lifecycle/transition",
+            transition("paused", 0, "api-stale-generation"),
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        let detail = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/federation/migrations/migration-api-lifecycle")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail_body = axum::body::to_bytes(detail.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let detail_json: serde_json::Value = serde_json::from_slice(&detail_body).unwrap();
+        assert_eq!(detail_json["state"], "preparing");
+        assert_eq!(detail_json["generation"], 1);
+
+        raft.shutdown().await.unwrap();
+        raft_server.abort();
+    }
+
+    #[tokio::test]
     async fn federated_migration_api_enforces_auth_and_http_contracts() {
         use axum::http::Request;
         use tower::ServiceExt;
