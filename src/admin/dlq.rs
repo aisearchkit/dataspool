@@ -312,6 +312,10 @@ impl<S: KvStore + Clone + 'static> DlqApi<S> {
                 "/api/v1/federation/migrations/{migration_id}/verify",
                 post(verify_federated_migration),
             )
+            .route(
+                "/api/v1/federation/migrations/preflight",
+                post(preflight_federated_migration),
+            )
             .route_layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 authorize::<S>,
@@ -1849,6 +1853,29 @@ fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'s
                         "inline password/api_key is forbidden; configure credential_ref on the executing Dataspool workers",
                     );
                 }
+                if key == "urls" {
+                    let Some(urls) = value.as_array() else {
+                        return Some("urls must be an array of credential-free HTTP(S) endpoints");
+                    };
+                    for endpoint in urls {
+                        let Some(endpoint) = endpoint.as_str() else {
+                            return Some("each Elasticsearch URL must be a string");
+                        };
+                        let Ok(parsed) = url::Url::parse(endpoint) else {
+                            return Some("Elasticsearch endpoint URL is invalid");
+                        };
+                        if !matches!(parsed.scheme(), "http" | "https")
+                            || !parsed.username().is_empty()
+                            || parsed.password().is_some()
+                            || parsed.query().is_some()
+                            || parsed.fragment().is_some()
+                        {
+                            return Some(
+                                "Elasticsearch URLs must not embed credentials, query parameters or fragments",
+                            );
+                        }
+                    }
+                }
                 if key == "credential_ref" {
                     let Some(reference) = value.as_str() else {
                         return Some("credential_ref must be a string identifier");
@@ -1908,6 +1935,12 @@ struct CreateFederatedMigrationRequest {
     retry_budget: Option<u32>,
     #[serde(default)]
     timeout_policy: Option<MigrationTimeoutPolicy>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrationPreflightRequest {
+    source_config: String,
+    sink_config: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2379,6 +2412,72 @@ async fn overview<S: KvStore + Clone>(State(state): State<ApiState<S>>) -> Respo
         "nodes": nodes,
     }))
     .into_response()
+}
+
+async fn preflight_federated_migration(Json(request): Json<MigrationPreflightRequest>) -> Response {
+    for (label, raw) in [
+        ("source_config", request.source_config.as_str()),
+        ("sink_config", request.sink_config.as_str()),
+    ] {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::new(format!("{label} is not valid JSON"))),
+            )
+                .into_response();
+        };
+        if let Some(reason) = validate_federated_credential_config(&value) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::new(format!("{label}: {reason}"))),
+            )
+                .into_response();
+        }
+    }
+    let source: crate::drivers::document::DocumentConfig =
+        match serde_json::from_str::<SourceConfig>(&request.source_config) {
+            Ok(SourceConfig::Document { config }) => config,
+            Ok(_) => return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApiError::new(
+                    "preflight currently supports Elasticsearch-compatible document sources only",
+                )),
+            )
+                .into_response(),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiError::new(
+                        "source_config is not a valid document source configuration",
+                    )),
+                )
+                    .into_response();
+            }
+        };
+    let target: crate::drivers::document::DocumentConfig =
+        match serde_json::from_str::<SinkConfig>(&request.sink_config) {
+            Ok(SinkConfig::Document { config }) => config,
+            Ok(_) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ApiError::new(
+                        "preflight currently supports Elasticsearch-compatible document sinks only",
+                    )),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiError::new(
+                        "sink_config is not a valid document sink configuration",
+                    )),
+                )
+                    .into_response();
+            }
+        };
+    let report = crate::drivers::document::preflight_migration(&source, &target).await;
+    Json(report).into_response()
 }
 
 async fn verify_federated_migration<S: KvStore + Clone>(
@@ -3647,6 +3746,10 @@ mod tests {
 
         let invalid_reference = serde_json::json!({"credential_ref": "../../secret"});
         assert!(validate_federated_credential_config(&invalid_reference).is_some());
+
+        let url_credentials =
+            serde_json::json!({"urls": ["https://elastic:secret@example.test:9200"]});
+        assert!(validate_federated_credential_config(&url_credentials).is_some());
     }
 
     #[test]

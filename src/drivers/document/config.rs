@@ -19,6 +19,7 @@
 //! Document store configuration
 
 use crate::error::DriverError;
+use reqwest::{Client, ClientBuilder};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
@@ -135,6 +136,43 @@ impl DocumentConfig {
             .into());
         }
         Ok(Some(value))
+    }
+
+    /// Build an HTTP client using a process-local credential reference when configured.
+    pub fn build_http_client(&self) -> crate::error::Result<Client> {
+        let mut builder = ClientBuilder::new()
+            .timeout(self.timeout())
+            .danger_accept_invalid_certs(!self.verify_ssl);
+        let resolved = self.resolve_credential()?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(username) = self.username.as_deref() {
+            if let Some(password) = resolved.as_deref().or(self.password.as_deref()) {
+                use base64::Engine;
+                let token = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{username}:{password}"));
+                headers.insert(
+                    reqwest::header::AUTHORIZATION,
+                    reqwest::header::HeaderValue::from_str(&format!("Basic {token}")).map_err(
+                        |_| DriverError::ConnectionFailed("Invalid authentication header".into()),
+                    )?,
+                );
+            }
+        } else if let Some(api_key) = self.api_key.as_deref().or(resolved.as_deref()) {
+            use base64::Engine;
+            let token = base64::engine::general_purpose::STANDARD.encode(api_key);
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                reqwest::header::HeaderValue::from_str(&format!("ApiKey {token}")).map_err(
+                    |_| DriverError::ConnectionFailed("Invalid authentication header".into()),
+                )?,
+            );
+        }
+        if !headers.is_empty() {
+            builder = builder.default_headers(headers);
+        }
+        builder.build().map_err(|_| {
+            DriverError::ConnectionFailed("Failed to build Elasticsearch HTTP client".into()).into()
+        })
     }
 
     /// Parse and validate URLs

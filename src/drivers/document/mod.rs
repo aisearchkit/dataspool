@@ -34,6 +34,7 @@ pub mod cdc;
 mod config;
 pub mod local_reader;
 pub mod online;
+pub mod preflight;
 mod sink;
 mod source;
 pub mod verification;
@@ -45,6 +46,9 @@ pub use cdc::{
 };
 pub use config::DocumentConfig;
 pub use online::ElasticsearchOnlineMigrationSource;
+pub use preflight::{
+    ConfigDifference, EndpointPreflight, MigrationPreflightReport, preflight_migration,
+};
 pub use sink::{ClusterNodePressure, DocumentSink, NodeWritePressure};
 pub use source::DocumentSource;
 pub use verification::{

@@ -10,7 +10,7 @@ use crate::error::{DatspoolError, DriverError, Result};
 use crate::pipeline::{OffsetValue, Record, RecordBatch, Source};
 use crate::raft::{Command, RaftNode};
 use async_trait::async_trait;
-use reqwest::{Client, ClientBuilder};
+use reqwest::Client;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tracing::{debug, info};
@@ -65,39 +65,7 @@ impl ElasticsearchCdcSource {
     }
 
     fn build_client(&self) -> Result<Client> {
-        let mut builder = ClientBuilder::new()
-            .timeout(self.connection.timeout())
-            .danger_accept_invalid_certs(!self.connection.verify_ssl);
-        let resolved = self.connection.resolve_credential()?;
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Some(username) = self.connection.username.as_deref() {
-            if let Some(password) = resolved.as_deref().or(self.connection.password.as_deref()) {
-                use base64::Engine;
-                let token = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{username}:{password}"));
-                headers.insert(
-                    reqwest::header::AUTHORIZATION,
-                    reqwest::header::HeaderValue::from_str(&format!("Basic {token}")).map_err(
-                        |_| DriverError::ConnectionFailed("Invalid authentication header".into()),
-                    )?,
-                );
-            }
-        } else if let Some(api_key) = self.connection.api_key.as_deref().or(resolved.as_deref()) {
-            use base64::Engine;
-            let token = base64::engine::general_purpose::STANDARD.encode(api_key);
-            headers.insert(
-                reqwest::header::AUTHORIZATION,
-                reqwest::header::HeaderValue::from_str(&format!("ApiKey {token}")).map_err(
-                    |_| DriverError::ConnectionFailed("Invalid authentication header".into()),
-                )?,
-            );
-        }
-        if !headers.is_empty() {
-            builder = builder.default_headers(headers);
-        }
-        builder
-            .build()
-            .map_err(|e| DriverError::ConnectionFailed(e.to_string()).into())
+        self.connection.build_http_client()
     }
 
     fn restore_offset(&mut self, offset: &OffsetValue) -> Result<()> {

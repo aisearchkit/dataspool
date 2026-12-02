@@ -25,7 +25,7 @@ use crate::pipeline::{
     Sink, WriteResult,
 };
 use async_trait::async_trait;
-use reqwest::{Client, ClientBuilder};
+use reqwest::Client;
 use serde_json::{Value, json};
 use sha2::Digest;
 use tracing::info;
@@ -172,45 +172,7 @@ impl DocumentSink {
 
     /// Build HTTP client
     fn build_client(&self) -> Result<Client> {
-        let mut builder = ClientBuilder::new()
-            .timeout(self.config.timeout())
-            .danger_accept_invalid_certs(!self.config.verify_ssl);
-
-        // Resolve local secrets only at client construction. Federated plans carry
-        // credential_ref identifiers, never credential material.
-        let resolved = self.config.resolve_credential()?;
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Some(username) = self.config.username.as_deref() {
-            if let Some(password) = resolved.as_deref().or(self.config.password.as_deref()) {
-                use base64::Engine;
-                let encoded = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{username}:{password}"));
-                let value = format!("Basic {encoded}");
-                headers.insert(
-                    reqwest::header::AUTHORIZATION,
-                    reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
-                        DriverError::ConnectionFailed("Invalid authentication header".into())
-                    })?,
-                );
-            }
-        } else if let Some(api_key) = self.config.api_key.as_deref().or(resolved.as_deref()) {
-            use base64::Engine;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(api_key);
-            let value = format!("ApiKey {encoded}");
-            headers.insert(
-                reqwest::header::AUTHORIZATION,
-                reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
-                    DriverError::ConnectionFailed("Invalid authentication header".into())
-                })?,
-            );
-        }
-        if !headers.is_empty() {
-            builder = builder.default_headers(headers);
-        }
-
-        builder.build().map_err(|e| {
-            DriverError::ConnectionFailed(format!("Failed to build HTTP client: {}", e)).into()
-        })
+        self.config.build_http_client()
     }
 
     /// Build bulk request body in NDJSON format
