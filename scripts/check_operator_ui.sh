@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-pages=(web/console.html web/clusters.html web/migrations.html web/dlq.html web/trust-rotations.html)
+pages=(web/console.html web/clusters.html web/workers.html web/migrations.html web/dlq.html web/trust-rotations.html)
 for html in "${pages[@]}"; do
   tmp="$(mktemp --suffix=.js)"
   trap 'rm -f "$tmp"' EXIT

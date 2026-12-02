@@ -319,6 +319,10 @@ The unified operator overview is available at `/admin`. Authenticate with an ope
 
 Federated cluster and migration list/detail responses use sanitized operator projections; certificate bundles and Elasticsearch source/sink configurations are not returned. The console navigation links to the existing migration, DLQ, and trust-rotation operator pages. Cluster, validation, worker, audit, and settings navigation entries are marked as planned in the console and are not clickable until their pages are delivered.
 
+### Worker observability UI
+
+The read-only worker inventory is available at `/admin/workers`. It uses the authenticated `/api/v1/overview` projection to display TaskStore node status, last heartbeat, active shard leases, configured shard capacity, reserved memory, memory capacity and retry counters. A missing capacity record is displayed as unavailable rather than zero. The current backend exposes no safe operator API for starting, stopping or reconfiguring workers, so this page does not offer those controls.
+
 ### Cluster registry UI
 
 The cluster registry page is available at `/admin/clusters`. It reads the sanitized peer projection from `GET /api/v1/overview` and registers peers through the authenticated `POST /api/v1/federation/clusters` API. The page shows committed status, endpoint, version, advertised capabilities, a shortened identity fingerprint and the last recorded heartbeat. It does not claim that a stored heartbeat proves current reachability. Editing, deletion and active peer probing are not exposed because the current backend has no corresponding operator API contract.
@@ -334,6 +338,7 @@ The UI supports:
 - Reviewing registered cluster health and capabilities.
 - Creating a migration plan by selecting two registered, non-offline clusters and entering the Elasticsearch source and sink configuration JSON objects.
 - Inspecting migration generation, state, remote task ID/state, last reconciliation time, checkpoint and last error.
+- Inspecting the latest target Task/Shard checkpoint persisted by the federated reconciler, including shard state, assigned node, processed document/byte counts, elapsed time and reported throughput. This is the latest reconciled snapshot, not a direct live query to Elasticsearch.
 - Inspecting the latest target Task/Shard checkpoint persisted by the federated reconciler, including shard state, assigned node, processed document/byte counts, elapsed time and reported throughput. This is the latest reconciled snapshot, not a direct live query to Elasticsearch.
 - Requesting Start, Pause, Resume, Retry or Cancel where the current state allows it. Every transition carries the observed generation and a unique request ID; the Raft state machine remains authoritative and can reject stale or invalid actions.
 
