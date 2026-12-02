@@ -158,16 +158,16 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 - Session & Permissions 页面：新增 `/admin/settings`，通过现有 `/api/v1/session` 展示服务端解析的 actor/role 和权限矩阵；明确凭据与角色由部署配置管理，当前没有账号管理 API，因此不提供虚假的用户编辑功能。
 - Migration Wizard 首个修正：不再要求运维人员手写 JSON，使用结构化 ES URL、索引、批大小和 TLS/Scroll 选项生成 `type: document` 驱动配置；联邦能力默认值改为 `task-provisioning,distributed-commit`。由于迁移配置复制进 Raft，向导不收集密码/API Key，避免把明文凭据写入复制状态。
 - Migration Monitor 首个增量：联邦 Orchestrator 将目标端已对账的 Task/Shard checkpoint 汇总（Shard 状态、节点、文档/字节数、耗时和吞吐）写入现有迁移进度记录；详情页用真实 checkpoint 展示进度条和 Shard 明细，不声称这是未对账的实时采样。
-- 静态 JS 语法、Rust 格式和 diff 检查通过；新增页面路由和 overview API 认证/敏感配置脱敏断言。CI 尚待验证。
+- 浏览器静态页面巡检已覆盖 Dashboard、Clusters、Workers、Migrations、Validation、Audit、Settings 和 DLQ；operator UI 静态检查已纳入 CI。当前最新 CI 仍在执行，最终结果以 GitHub Actions 为准。
 
 ### 5.2 本阶段有限交付范围与实施顺序
 
 | 增量 | 页面 / 能力 | 完成标准 |
 |---|---|---|
 | 3.1.1 | Dashboard + 统一导航 | 真实任务/分片指标、联邦集群与迁移概况、SLA 告警、节点和容量；无数据时明确显示未上报 |
-| 3.1.2 | Cluster Management | 集群列表/详情、注册、连接与身份检查、能力和版本信息、健康状态、编辑/下线/移除（仅在后端已有安全语义时提供） |
+| 3.1.2 | Cluster Management | 集群列表/详情、注册、已记录的健康状态、能力和版本信息；主动连通性探测、编辑、下线/移除仅在具备对应 mTLS 与 Raft 安全 API 后提供 |
 | 3.1.3 | Migration Wizard & Monitor | 表单式创建、Source/Target 索引和配置检查、迁移前预检查、Shard 级进度、吞吐/文档/失败统计、日志/错误、阶段时间线和控制操作 |
-| 3.1.4 | Validation & Report | Source/Target 文档数量、ID/内容验证、Mapping/设置差异、失败清单、可导出的迁移报告；仅展示后端实际执行并持久化的验证结果 |
+| 3.1.4 | Validation & Report | Source/Target 文档数量、ID/内容验证和可导出的报告；Mapping/设置差异、失败文档明细仅在后端具备真实读取/持久化数据后提供。当前验证结果为请求级报告，不冒充 Raft 持久化记录 |
 | 3.1.5 | Workers & DLQ | Worker/节点状态、任务分配与容量、DLQ 筛选/查看/显式选择重放；复用现有任务和 DLQ API |
 | 3.1.6 | Audit & System Administration | 审计查询、现有角色能力说明和安全配置查看；只有已有明确后端权限模型时才开放变更入口 |
 
@@ -182,7 +182,7 @@ Phase 3.0 的业务结束条件现已满足：集群注册、跨集群创建与�
 
 ### 5.4 结束标准
 
-- 上述 3.1.1–3.1.6 页面/能力全部交付，所有可操作控件连接真实 API；未实现的能力不得伪装成可用。
+- 上述 3.1.1–3.1.6 页面/能力全部交付，所有可操作控件连接真实 API；未实现的能力不得伪装成可用。验证报告需明确其持久化边界。
 - 核心流程完成浏览器端验收：集群登记与查看、创建迁移、观察进度、暂停/恢复/重试、查看验证结果和处理 DLQ。
 - API 认证/角色约束保持有效；敏感配置不出现在概览和列表投影中。
 - 静态检查、相关 CI 和浏览器端业务验收通过；运维文档说明入口、操作和凭据边界。代码提交并推送后关闭 Phase 3.1。
