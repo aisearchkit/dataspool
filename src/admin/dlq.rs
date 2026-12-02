@@ -3937,7 +3937,7 @@ mod tests {
             let cluster: FederatedCluster = serde_json::from_value(serde_json::json!({
                 "cluster_id": cluster_id,
                 "endpoint": format!("https://{cluster_id}.example.test:9443"),
-                "identity_fingerprint": format!("sha256:{cluster_id}"),
+                "identity_fingerprint": if cluster_id == "source" { "a".repeat(64) } else { "b".repeat(64) },
                 "version": "3.0.0",
                 "capabilities": ["elasticsearch_source", "elasticsearch_sink"],
                 "status": "healthy",
