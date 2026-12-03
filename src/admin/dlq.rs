@@ -1845,7 +1845,9 @@ async fn recover_trust_rotation<S: KvStore + Clone>(
     }
 }
 
-fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'static str> {
+pub(crate) fn validate_federated_credential_config(
+    value: &serde_json::Value,
+) -> Option<&'static str> {
     match value {
         serde_json::Value::Object(object) => {
             for (key, value) in object {
@@ -1887,6 +1889,7 @@ fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'s
                             return Some("Elasticsearch endpoint URL is invalid");
                         };
                         if !matches!(parsed.scheme(), "http" | "https")
+                            || parsed.host_str().is_none()
                             || !parsed.username().is_empty()
                             || parsed.password().is_some()
                             || parsed.query().is_some()

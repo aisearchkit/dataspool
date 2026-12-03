@@ -4,3 +4,4 @@
 mod dlq;
 
 pub use dlq::DlqApi;
+pub(crate) use dlq::validate_federated_credential_config;

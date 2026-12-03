@@ -676,6 +676,24 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             .map(|peer| format!("federation:{peer}"))
             .unwrap_or_else(|| request_actor(&request));
         let req = request.into_inner();
+        // This RPC is also the federation ingress for remote task creation. Validate
+        // the payload before it is committed to the target cluster's Raft log; the
+        // REST migration endpoint is not the only path into this state machine.
+        for (label, raw) in [
+            ("source_config", req.source_config.as_str()),
+            ("sink_config", req.sink_config.as_str()),
+        ] {
+            let value: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|_| Status::invalid_argument(format!("{label} must be valid JSON")))?;
+            if !value.is_object() {
+                return Err(Status::invalid_argument(format!(
+                    "{label} must be a JSON object"
+                )));
+            }
+            if let Some(reason) = crate::admin::validate_federated_credential_config(&value) {
+                return Err(Status::invalid_argument(format!("{label}: {reason}")));
+            }
+        }
         if req.name.trim().is_empty()
             || req.request_id.trim().is_empty()
             || req.request_id.len() > 128
