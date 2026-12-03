@@ -138,8 +138,52 @@ impl DocumentConfig {
         Ok(Some(value))
     }
 
+    /// Validate that exactly one supported authentication mode is configured.
+    fn validate_auth_config(&self) -> crate::error::Result<()> {
+        let has_username = self
+            .username
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let has_password = self
+            .password
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let has_api_key = self
+            .api_key
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let has_reference = self.credential_ref.is_some();
+
+        if has_reference && (has_password || has_api_key) {
+            return Err(DriverError::DataError(
+                "credential_ref cannot be combined with inline password or api_key".into(),
+            )
+            .into());
+        }
+        if has_username && has_api_key {
+            return Err(DriverError::DataError(
+                "username authentication cannot be combined with api_key authentication".into(),
+            )
+            .into());
+        }
+        if has_password && !has_username {
+            return Err(DriverError::DataError(
+                "password authentication requires a username".into(),
+            )
+            .into());
+        }
+        if has_username && !has_password && !has_reference {
+            return Err(DriverError::DataError(
+                "username authentication requires a password or credential_ref".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Build an HTTP client using a process-local credential reference when configured.
     pub fn build_http_client(&self) -> crate::error::Result<Client> {
+        self.validate_auth_config()?;
         let mut builder = ClientBuilder::new()
             .timeout(self.timeout())
             .danger_accept_invalid_certs(!self.verify_ssl);
@@ -264,6 +308,31 @@ mod tests {
             assert!(!error.contains("secret"));
             assert!(!error.contains("alice"));
         }
+    }
+
+    #[test]
+    fn test_auth_config_rejects_ambiguous_or_incomplete_modes() {
+        let mut config = DocumentConfig::local("test");
+        config.credential_ref = Some("ES_SECRET".into());
+        config.password = Some("inline-secret".into());
+        assert!(config.validate_auth_config().is_err());
+
+        let mut config = DocumentConfig::local("test");
+        config.password = Some("inline-secret".into());
+        assert!(config.validate_auth_config().is_err());
+
+        let mut config = DocumentConfig::local("test");
+        config.username = Some("elastic".into());
+        assert!(config.validate_auth_config().is_err());
+
+        let mut config = DocumentConfig::local("test");
+        config.username = Some("elastic".into());
+        config.credential_ref = Some("ES_SECRET".into());
+        assert!(config.validate_auth_config().is_ok());
+
+        let mut config = DocumentConfig::local("test");
+        config.api_key = Some("legacy-api-key".into());
+        assert!(config.validate_auth_config().is_ok());
     }
 
     #[test]
