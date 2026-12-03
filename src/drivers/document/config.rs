@@ -179,11 +179,22 @@ impl DocumentConfig {
     pub fn parse_urls(&self) -> crate::error::Result<Vec<Url>> {
         self.urls
             .iter()
-            .map(|s| {
-                Url::parse(s).map_err(|e| {
-                    DriverError::DataError(format!("Invalid document store URL '{}': {}", s, e))
-                        .into()
-                })
+            .map(|endpoint| {
+                let parsed = Url::parse(endpoint).map_err(|_| {
+                    DriverError::DataError("Invalid document store endpoint URL".into())
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return Err(DriverError::DataError(
+                        "Document store endpoints must be HTTP(S) URLs without userinfo, query parameters or fragments".into(),
+                    ).into());
+                }
+                Ok(parsed)
             })
             .collect()
     }
@@ -235,6 +246,24 @@ mod tests {
         assert_eq!(urls.len(), 2);
         assert_eq!(urls[0].as_str(), "http://localhost:9200/");
         assert_eq!(urls[1].as_str(), "https://db.example.com/");
+    }
+
+    #[test]
+    fn test_endpoint_urls_reject_embedded_credentials_and_request_data() {
+        for endpoint in [
+            "https://alice:secret@example.com:9200",
+            "https://alice@example.com:9200",
+            "https://example.com:9200?api_key=secret",
+            "https://example.com:9200/#token",
+            "ftp://example.com:9200",
+        ] {
+            let mut config = DocumentConfig::local("test");
+            config.urls = vec![endpoint.to_string()];
+            let error = config.parse_urls().unwrap_err().to_string();
+            assert!(error.contains("without userinfo"));
+            assert!(!error.contains("secret"));
+            assert!(!error.contains("alice"));
+        }
     }
 
     #[test]

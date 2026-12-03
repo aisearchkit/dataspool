@@ -1849,7 +1849,23 @@ fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'s
     match value {
         serde_json::Value::Object(object) => {
             for (key, value) in object {
-                if matches!(key.as_str(), "password" | "api_key")
+                let normalized_key = key
+                    .bytes()
+                    .filter(|byte| *byte != b'_' && *byte != b'-')
+                    .map(|byte| byte.to_ascii_lowercase() as char)
+                    .collect::<String>();
+                let contains_inline_secret = matches!(
+                    normalized_key.as_str(),
+                    "password"
+                        | "apikey"
+                        | "authorization"
+                        | "proxyauthorization"
+                        | "accesstoken"
+                        | "refreshtoken"
+                        | "clientsecret"
+                        | "bearertoken"
+                );
+                if contains_inline_secret
                     && !value.is_null()
                     && value.as_str().is_none_or(|secret| !secret.is_empty())
                 {
@@ -3781,6 +3797,15 @@ mod tests {
 
         let api_key = serde_json::json!({"nested": {"api_key": "secret"}});
         assert!(validate_federated_credential_config(&api_key).is_some());
+
+        for inline_field in [
+            serde_json::json!({"Password": "secret"}),
+            serde_json::json!({"API-Key": "secret"}),
+            serde_json::json!({"Authorization": "Bearer secret"}),
+            serde_json::json!({"client_secret": "secret"}),
+        ] {
+            assert!(validate_federated_credential_config(&inline_field).is_some());
+        }
 
         let reference = serde_json::json!({
             "type": "document",

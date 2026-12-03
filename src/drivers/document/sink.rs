@@ -791,7 +791,10 @@ impl DocumentSink {
 #[async_trait]
 impl Sink for DocumentSink {
     async fn connect(&mut self) -> Result<()> {
-        info!("Connecting to document store sink: {:?}", self.config.urls);
+        info!(
+            endpoint_count = self.config.urls.len(),
+            "Connecting to document store sink"
+        );
 
         let urls = self.config.parse_urls()?;
         if urls.is_empty() {

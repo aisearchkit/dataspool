@@ -662,7 +662,10 @@ impl DocumentSource {
 #[async_trait]
 impl Source for DocumentSource {
     async fn connect(&mut self) -> Result<()> {
-        info!("Connecting to document store: {:?}", self.config.urls);
+        info!(
+            endpoint_count = self.config.urls.len(),
+            "Connecting to document store"
+        );
 
         let urls = self.config.parse_urls()?;
         if urls.is_empty() {
