@@ -1858,10 +1858,12 @@ fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'s
                     normalized_key.as_str(),
                     "password"
                         | "apikey"
+                        | "xapikey"
                         | "authorization"
                         | "proxyauthorization"
                         | "accesstoken"
                         | "refreshtoken"
+                        | "authtoken"
                         | "clientsecret"
                         | "bearertoken"
                 );
@@ -1873,7 +1875,7 @@ fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'s
                         "inline password/api_key is forbidden; configure credential_ref on the executing Dataspool workers",
                     );
                 }
-                if key == "urls" {
+                if normalized_key == "urls" {
                     let Some(urls) = value.as_array() else {
                         return Some("urls must be an array of credential-free HTTP(S) endpoints");
                     };
@@ -1896,7 +1898,7 @@ fn validate_federated_credential_config(value: &serde_json::Value) -> Option<&'s
                         }
                     }
                 }
-                if key == "credential_ref" {
+                if normalized_key == "credentialref" {
                     let Some(reference) = value.as_str() else {
                         return Some("credential_ref must be a string identifier");
                     };
@@ -3803,6 +3805,8 @@ mod tests {
             serde_json::json!({"API-Key": "secret"}),
             serde_json::json!({"Authorization": "Bearer secret"}),
             serde_json::json!({"client_secret": "secret"}),
+            serde_json::json!({"X-API-Key": "secret"}),
+            serde_json::json!({"URLS": ["https://alice:secret@example.test:9200"]}),
         ] {
             assert!(validate_federated_credential_config(&inline_field).is_some());
         }
