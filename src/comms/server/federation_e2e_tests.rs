@@ -4165,18 +4165,34 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         .await
         .unwrap()
         .unwrap();
+    let source_role_tasks = source
+        .task_store
+        .list_tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|task| {
+            task.metadata
+                .get(crate::task::meta::EXECUTION_ROLE_METADATA_KEY)
+                .is_some_and(|role| role == crate::task::meta::EXECUTION_ROLE_SOURCE_PRODUCER)
+        })
+        .map(|task| (task.task_id, task.state, task.aggregate))
+        .collect::<Vec<_>>();
     assert!(
         matches!(
             &source_task.state,
             crate::types::TaskState::Completed { .. }
         ),
-        "SourceProducer task did not remain Completed after migration commit: state={:?}, aggregate={:?}, shards={:?}",
+        "SourceProducer task did not remain Completed after migration commit: generation={}, task_id={}, state={:?}, aggregate={:?}, shards={:?}, source_role_tasks={:?}",
+        final_migration.generation,
+        source_task_id,
         source_task.state,
         source_task.aggregate,
         source_shards
             .iter()
             .map(|shard| (&shard.state, shard.records_processed, &shard.offset))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
+        source_role_tasks
     );
     assert_eq!(source_task.aggregate.docs_processed, 5);
     assert_eq!(source_shards.len(), 1);
