@@ -972,6 +972,28 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 )
                 .await
             }
+            Command::MarkFederatedBatchDelivered {
+                target_task_id,
+                batch_id,
+                shard_id,
+                node_id,
+                fencing_token,
+                issued_at_ms,
+                request_id,
+                actor,
+            } => {
+                self.apply_mark_federated_batch_delivered(
+                    target_task_id,
+                    batch_id,
+                    shard_id,
+                    node_id,
+                    fencing_token,
+                    issued_at_ms,
+                    request_id,
+                    actor,
+                )
+                .await
+            }
             Command::UpdateTaskState { .. }
             | Command::DeleteTask { .. }
             | Command::UpdateConfig { .. } => Ok(rejected("Command is not implemented")),
@@ -5072,6 +5094,121 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_mark_federated_batch_delivered(
+        &self,
+        target_task_id: String,
+        batch_id: String,
+        shard_id: String,
+        node_id: String,
+        fencing_token: u64,
+        issued_at_ms: i64,
+        request_id: String,
+        actor: String,
+    ) -> Result<CommandResponse> {
+        if request_id.trim().is_empty()
+            || request_id.len() > 256
+            || target_task_id.trim().is_empty()
+            || batch_id.trim().is_empty()
+            || node_id.trim().is_empty()
+            || actor != format!("worker:{node_id}")
+        {
+            return Ok(rejected(
+                "Invalid federated delivery acknowledgement identity",
+            ));
+        }
+        let target_id = match target_task_id.parse::<crate::types::TaskId>() {
+            Ok(value) => value,
+            Err(_) => return Ok(rejected("Invalid TargetReceiver task ID")),
+        };
+        let task = match self.task_store.get_task(&target_id).await? {
+            Some(value) => value,
+            None => return Ok(rejected("TargetReceiver task not found")),
+        };
+        if task
+            .metadata
+            .get(crate::task::meta::EXECUTION_ROLE_METADATA_KEY)
+            .map(String::as_str)
+            != Some(crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER)
+        {
+            return Ok(rejected(
+                "Delivery acknowledgement requires a TargetReceiver task",
+            ));
+        }
+        let idempotency_key = format!("federated-delivered:{target_task_id}:{batch_id}");
+        if self
+            .task_store
+            .get_control_request(&idempotency_key)
+            .await?
+            .is_some()
+        {
+            return Ok(accepted(
+                "Federated inbox batch already delivered",
+                serde_json::json!({"batch_id": batch_id, "delivered": true, "duplicate": true}),
+            ));
+        }
+        if request_id != idempotency_key {
+            return Ok(rejected(
+                "Federated delivery request ID is not deterministic",
+            ));
+        }
+        let shard_id = match shard_id.parse::<crate::types::ShardId>() {
+            Ok(value) => value,
+            Err(_) => return Ok(rejected("Invalid TargetReceiver shard ID")),
+        };
+        let shard = match self.task_store.get_shard(&shard_id).await? {
+            Some(value) if value.task_id == target_id => value,
+            _ => {
+                return Ok(rejected(
+                    "Delivery acknowledgement shard does not belong to TargetReceiver",
+                ));
+            }
+        };
+        let at = match chrono::DateTime::<chrono::Utc>::from_timestamp_millis(issued_at_ms) {
+            Some(value) => value,
+            None => return Ok(rejected("Invalid delivery acknowledgement timestamp")),
+        };
+        if !lease_matches(&shard, &node_id, fencing_token, at) {
+            return Ok(rejected(
+                "TargetReceiver shard lease is stale or not owned by this worker",
+            ));
+        }
+        let inbox = match self
+            .task_store
+            .get_federated_inbox_batch(&target_task_id, &batch_id)
+            .await?
+        {
+            Some(value) => value,
+            None => return Ok(rejected("Federated inbox batch not found")),
+        };
+        let delivery_key = format!("federated_inbox_delivery:{target_task_id}:{batch_id}");
+        let delivered = serde_json::json!({
+            "state": "delivered",
+            "target_task_id": target_task_id,
+            "batch_id": batch_id,
+            "shard_id": shard_id.to_string(),
+            "node_id": node_id,
+            "fencing_token": fencing_token,
+            "delivered_at_ms": issued_at_ms,
+            "inbox_digest": format!("{:x}", sha2::Sha256::digest(serde_json::to_vec(&inbox)?)),
+        });
+        let serialized = serde_json::to_vec(&delivered)?;
+        let request_digest = format!("{:x}", sha2::Sha256::digest(&serialized));
+        self.task_store
+            .save_control_batch(
+                &idempotency_key,
+                &request_digest,
+                vec![(delivery_key, serialized)],
+                None,
+            )
+            .await?;
+        self.task_store.kv_store().flush_durable().await?;
+        Ok(accepted(
+            "Federated inbox batch delivery committed",
+            serde_json::json!({"batch_id": batch_id, "delivered": true, "duplicate": false}),
+        ))
+    }
+
     async fn apply_cache_batch(&self, request: CacheBatchRequest) -> Result<CommandResponse> {
         let CacheBatchRequest {
             shard_id,
@@ -6112,6 +6249,88 @@ mod tests {
             last_seen_at_ms: 100,
             updated_at_ms: 100,
         }
+    }
+
+    #[tokio::test]
+    async fn federated_inbox_delivery_requires_current_target_lease_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(RocksDbStore::open(dir.path()).unwrap());
+        let mut sm = MetaStateMachine::new(store.kv_store().clone());
+        let mut task = TaskMeta::new("target receiver".into(), "{}".into(), "{}".into());
+        task.metadata.insert(
+            crate::task::meta::EXECUTION_ROLE_METADATA_KEY.into(),
+            crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER.into(),
+        );
+        let task_id = task.task_id;
+        store.save_task(&task).await.unwrap();
+        let now = chrono::Utc::now();
+        let mut shard = ShardMeta::new(task_id, 0, "{}".into());
+        let shard_id = shard.shard_id;
+        let fencing_token = shard
+            .start_with_lease(
+                NodeId::new("target-worker"),
+                now,
+                now + chrono::Duration::seconds(60),
+                "target-lease-1".into(),
+            )
+            .unwrap();
+        store.save_shard(&shard).await.unwrap();
+        let batch_id = "batch-0001";
+        store
+            .save_control_batch(
+                &format!("federated-inbox:{task_id}:{batch_id}"),
+                "inbox-digest",
+                vec![(
+                    format!("federated_inbox:{task_id}:{batch_id}"),
+                    serde_json::to_vec(&serde_json::json!({"records": ["doc"]})).unwrap(),
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let command = |token, at_ms| Command::MarkFederatedBatchDelivered {
+            target_task_id: task_id.to_string(),
+            batch_id: batch_id.into(),
+            shard_id: shard_id.to_string(),
+            node_id: "target-worker".into(),
+            fencing_token: token,
+            issued_at_ms: at_ms,
+            request_id: format!("federated-delivered:{task_id}:{batch_id}"),
+            actor: "worker:target-worker".into(),
+        };
+        let issued_at_ms = now.timestamp_millis();
+        let stale = sm
+            .apply_command(command(fencing_token.saturating_sub(1), issued_at_ms))
+            .await
+            .unwrap();
+        assert!(!stale.success, "stale fencing token must not mark delivery");
+        assert!(
+            sm.apply_command(command(fencing_token, issued_at_ms))
+                .await
+                .unwrap()
+                .success
+        );
+        let replay = sm
+            .apply_command(command(fencing_token.saturating_sub(1), issued_at_ms))
+            .await
+            .unwrap();
+        assert!(replay.success);
+        assert_eq!(replay.data.unwrap()["duplicate"], true);
+        assert!(
+            store
+                .get_federated_inbox_delivery(&task_id.to_string(), batch_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .list_federated_inbox_batches(&task_id.to_string(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

@@ -1334,8 +1334,21 @@ impl<S: KvStore> TaskStore<S> {
             .transpose()
     }
 
-    /// List durable inbox payloads in deterministic key order. Delivery state is
-    /// deliberately not inferred here; the receiver worker records it separately.
+    /// Read the committed delivery state for one inbox batch.
+    pub async fn get_federated_inbox_delivery(
+        &self,
+        target_task_id: &str,
+        batch_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let key = format!("federated_inbox_delivery:{target_task_id}:{batch_id}");
+        self.store
+            .get_cf(cf::META, key.as_bytes())
+            .await?
+            .map(|value| serde_json::from_slice(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    /// List pending durable inbox payloads in deterministic key order.
     pub async fn list_federated_inbox_batches(
         &self,
         target_task_id: &str,
@@ -1354,6 +1367,13 @@ impl<S: KvStore> TaskStore<S> {
             let key = String::from_utf8(key.to_vec())
                 .map_err(|error| crate::error::DatspoolError::Serialization(error.to_string()))?;
             let batch_id = key.strip_prefix(&prefix).unwrap_or_default().to_string();
+            if self
+                .get_federated_inbox_delivery(target_task_id, &batch_id)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
             let payload = serde_json::from_slice(&value)?;
             batches.push((batch_id, payload));
             if batches.len() >= limit {

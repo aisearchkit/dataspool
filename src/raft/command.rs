@@ -40,6 +40,19 @@ pub enum Command {
         actor: String,
     },
 
+    /// Commit successful delivery of a previously accepted TargetReceiver inbox batch.
+    /// The target shard lease fences stale workers from acknowledging delivery.
+    MarkFederatedBatchDelivered {
+        target_task_id: String,
+        batch_id: String,
+        shard_id: String,
+        node_id: String,
+        fencing_token: u64,
+        issued_at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
+
     /// Update task state
     UpdateTaskState {
         task_id: String,
@@ -471,6 +484,13 @@ impl Command {
                     "ReceiveFederatedBatch({target_task_id}, {batch_id}, {} records)",
                     records.len()
                 )
+            }
+            Command::MarkFederatedBatchDelivered {
+                target_task_id,
+                batch_id,
+                ..
+            } => {
+                format!("MarkFederatedBatchDelivered({target_task_id}, {batch_id})")
             }
             Command::UpdateTaskState { task_id, .. } => {
                 format!("UpdateTaskState({})", task_id)
