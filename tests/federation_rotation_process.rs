@@ -1531,6 +1531,10 @@ async fn run_six_member_child() {
                         .unwrap(),
                     )
                     .unwrap();
+                let expected_events: Vec<dataspool::task::AuditEvent> = serde_json::from_slice(
+                    &std::fs::read(markers.join(format!("{cluster}.archive-events.json"))).unwrap(),
+                )
+                .unwrap();
                 let local_events = store.list_all_audit_events().await.unwrap();
                 let local_segment = local_events
                     .iter()
@@ -1550,6 +1554,35 @@ async fn run_six_member_child() {
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
+                let local_event_ids = local_segment
+                    .iter()
+                    .map(|event| {
+                        (
+                            event.log_index,
+                            event.request_id.as_str(),
+                            event.action.as_str(),
+                        )
+                    })
+                    .collect::<std::collections::HashSet<_>>();
+                let missing_events = expected_events
+                    .iter()
+                    .filter(|event| {
+                        event.log_index <= historical_report.through_log_index
+                            && !local_event_ids.contains(&(
+                                event.log_index,
+                                event.request_id.as_str(),
+                                event.action.as_str(),
+                            ))
+                    })
+                    .map(|event| {
+                        (
+                            event.log_index,
+                            event.request_id.clone(),
+                            event.action.clone(),
+                            event.actor.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let checkpoint_request = store
                     .get_control_request(&format!("auditor-checkpoint-{cluster}"))
                     .await
@@ -1562,7 +1595,7 @@ async fn run_six_member_child() {
                     .is_some();
                 assert!(
                     checkpoint.is_some(),
-                    "{cluster} member {member} applied auditor revocation at Raft index {} but lost its archive checkpoint; checkpoints={:?}, checkpoint_request={checkpoint_request:?}, local_digest={local_chain_hex}, expected_digest={}, through={}, local_event_count={}, local_last_event_index={:?}, applied_log_index={applied_log_index:?}, local_cluster_is_registered_peer={local_cluster_is_registered_peer}",
+                    "{cluster} member {member} applied auditor revocation at Raft index {} but lost its archive checkpoint; checkpoints={:?}, checkpoint_request={checkpoint_request:?}, local_digest={local_chain_hex}, expected_digest={}, through={}, local_event_count={}, local_last_event_index={:?}, missing_events={missing_events:?}, applied_log_index={applied_log_index:?}, local_cluster_is_registered_peer={local_cluster_is_registered_peer}",
                     key.raft_log_index,
                     store.list_audit_archive_checkpoints().await.unwrap(),
                     historical_report.sha256,
@@ -2665,6 +2698,11 @@ async fn run_six_member_child() {
                 let manifest_id =
                     format!("https://archive.example/{cluster}/manifest.json?versionId=auditor-v1");
                 let events = store.list_all_audit_events().await.unwrap();
+                std::fs::write(
+                    markers.join(format!("{cluster}.archive-events.json")),
+                    serde_json::to_vec(&events).unwrap(),
+                )
+                .unwrap();
                 let segment_digest = sha2::Sha256::digest(serde_json::to_vec(&events).unwrap());
                 let segment_hex = segment_digest
                     .iter()
