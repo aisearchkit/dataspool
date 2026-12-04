@@ -4346,6 +4346,51 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         crate::types::TaskState::Completed { .. }
     ));
 
+    // Exercise the actual operator page against the live API, the two real
+    // Elasticsearch indexes, and the independently committed bilateral task state.
+    let api_token = "live-federation-browser-token-0123456789";
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_address = api_listener.local_addr().unwrap();
+    let api_router = crate::DlqApi::new(source.task_store.clone(), api_token)
+        .unwrap()
+        .with_raft(Arc::new(source.node().clone()))
+        .router();
+    let api_server = tokio::spawn(async move {
+        axum::serve(api_listener, api_router).await.unwrap();
+    });
+    let browser_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts/verify_federated_migration_browser.mjs");
+    let browser_result = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("node")
+            .arg(browser_script)
+            .arg(format!("http://{api_address}"))
+            .arg(api_token)
+            .arg(&migration_id)
+            .arg(&source_index)
+            .arg(&target_index)
+            .arg(&source_task_id.to_string())
+            .arg(&remote_task_id)
+            .output(),
+    )
+    .await
+    .expect("live migration browser E2E exceeded its execution limit")
+    .expect("start live migration browser E2E");
+    assert!(
+        browser_result.status.success(),
+        "live migration browser E2E failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&browser_result.stdout),
+        String::from_utf8_lossy(&browser_result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&browser_result.stdout)
+            .contains("browser-triggered full Elasticsearch verification matched"),
+        "live migration browser E2E did not report its data verification assertion: {}",
+        String::from_utf8_lossy(&browser_result.stdout)
+    );
+    api_server.abort();
+    let _ = api_server.await;
+
     target_shutdown.cancel();
     let _ = target_server.await;
     source.shutdown().await;

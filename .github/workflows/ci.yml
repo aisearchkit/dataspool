@@ -81,6 +81,8 @@ jobs:
         id: setup-chrome
       - name: Check inline operator UI JavaScript
         run: scripts/check_operator_ui.sh
+      - name: Check live migration browser E2E script syntax
+        run: node --check scripts/verify_federated_migration_browser.mjs
       - name: Smoke-test federated migration monitor in Chrome
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}

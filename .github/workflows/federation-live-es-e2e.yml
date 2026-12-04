@@ -9,6 +9,7 @@ on:
       - 'build.rs'
       - 'proto/**'
       - 'src/agent/**'
+      - 'src/admin/**'
       - 'src/comms/**'
       - 'src/drivers/document/**'
       - 'src/federation/**'
@@ -16,6 +17,8 @@ on:
       - 'src/storage/**'
       - 'src/task/**'
       - 'src/types.rs'
+      - 'web/migrations.html'
+      - 'scripts/verify_federated_migration_browser.mjs'
       - '.github/workflows/federation-live-es-e2e.yml'
   pull_request:
     branches: [ main, develop ]
@@ -25,6 +28,7 @@ on:
       - 'build.rs'
       - 'proto/**'
       - 'src/agent/**'
+      - 'src/admin/**'
       - 'src/comms/**'
       - 'src/drivers/document/**'
       - 'src/federation/**'
@@ -32,6 +36,8 @@ on:
       - 'src/storage/**'
       - 'src/task/**'
       - 'src/types.rs'
+      - 'web/migrations.html'
+      - 'scripts/verify_federated_migration_browser.mjs'
       - '.github/workflows/federation-live-es-e2e.yml'
   schedule:
     - cron: '41 4 * * *'
@@ -60,6 +66,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang libclang-dev llvm-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: browser-actions/setup-chrome@v1
+        id: setup-chrome
       - name: Start independent source and target Elasticsearch clusters
         run: |
           sudo sysctl -w vm.max_map_count=262144
@@ -80,6 +91,7 @@ jobs:
         env:
           DATASPOOL_LIVE_FEDERATION_SOURCE_ES_URL: http://127.0.0.1:19200
           DATASPOOL_LIVE_FEDERATION_TARGET_ES_URL: http://127.0.0.1:19201
+          CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: cargo test --lib --all-features federated_live_elasticsearch_migration_runs_across_independent_clusters -- --ignored --nocapture --test-threads=1
       - name: Collect Elasticsearch logs on failure
         if: failure()
