@@ -1523,11 +1523,52 @@ async fn run_six_member_child() {
             if key.state == dataspool::archive_attestation::AuditorTrustKeyState::Revoked {
                 assert!(key.raft_log_index > 0);
                 let checkpoint = store.get_audit_archive_checkpoint(&cluster).await.unwrap();
+                let historical_report: dataspool::task::AuditArchiveVerification =
+                    serde_json::from_slice(
+                        &std::fs::read(
+                            markers.join(format!("{cluster}.historical-signed-report.json")),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let local_events = store.list_all_audit_events().await.unwrap();
+                let local_segment = local_events
+                    .iter()
+                    .filter(|event| event.log_index <= historical_report.through_log_index)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let local_segment_digest =
+                    sha2::Sha256::digest(serde_json::to_vec(&local_segment).unwrap());
+                let local_segment_hex = local_segment_digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let local_chain_digest = sha2::Sha256::digest(
+                    format!("{}:{local_segment_hex}", "0".repeat(64)).as_bytes(),
+                );
+                let local_chain_hex = local_chain_digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let checkpoint_request = store
+                    .get_control_request(&format!("auditor-checkpoint-{cluster}"))
+                    .await
+                    .unwrap();
+                let applied_log_index = node.metrics().borrow().last_applied.map(|log| log.index);
+                let local_cluster_is_registered_peer = store
+                    .get_federated_cluster(&cluster)
+                    .await
+                    .unwrap()
+                    .is_some();
                 assert!(
                     checkpoint.is_some(),
-                    "{cluster} member {member} applied auditor revocation at Raft index {} but lost its archive checkpoint; checkpoints={:?}",
+                    "{cluster} member {member} applied auditor revocation at Raft index {} but lost its archive checkpoint; checkpoints={:?}, checkpoint_request={checkpoint_request:?}, local_digest={local_chain_hex}, expected_digest={}, through={}, local_event_count={}, local_last_event_index={:?}, applied_log_index={applied_log_index:?}, local_cluster_is_registered_peer={local_cluster_is_registered_peer}",
                     key.raft_log_index,
-                    store.list_audit_archive_checkpoints().await.unwrap()
+                    store.list_audit_archive_checkpoints().await.unwrap(),
+                    historical_report.sha256,
+                    historical_report.through_log_index,
+                    local_segment.len(),
+                    local_segment.last().map(|event| event.log_index)
                 );
                 std::fs::write(
                     markers.join(format!("{cluster}.auditor-revoked-{member}-{process_id}")),
