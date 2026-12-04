@@ -5104,13 +5104,20 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         // Idempotency is therefore bound to the immutable batch content and
         // identity, not to the ephemeral next cursor. The producer checkpoints
         // the cursor from its current read after receiving this durable ACK.
+        // Scroll sessions may return the same documents in a different order.
+        // Canonicalize records before hashing so replay compares content, not page order.
+        let mut canonical_records = records
+            .iter()
+            .map(serde_json::to_vec)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        canonical_records.sort();
         let digest_payload = serde_json::to_vec(&serde_json::json!({
             "migration_id": migration_id,
             "generation": generation,
             "target_task_id": target_task_id,
             "source_cluster": source_cluster,
             "batch_id": batch_id,
-            "records": records,
+            "records": canonical_records,
             "source_count": source_count,
         }))?;
         let digest = format!("{:x}", sha2::Sha256::digest(&digest_payload));
@@ -6542,8 +6549,10 @@ mod tests {
         let task_id = task.task_id.to_string();
         store.save_task(&task).await.unwrap();
 
-        let record =
+        let record_one =
             crate::pipeline::Record::with_id("doc-1", "test", serde_json::json!({"value": 1}));
+        let record_two =
+            crate::pipeline::Record::with_id("doc-2", "test", serde_json::json!({"value": 2}));
         let command = |next_offset, records| Command::ReceiveFederatedBatch {
             migration_id: "migration-replay".into(),
             generation: 3,
@@ -6552,14 +6561,14 @@ mod tests {
             batch_id: "batch-replay-1".into(),
             records,
             next_offset,
-            source_count: 1,
+            source_count: records.len() as u64,
             request_id: format!("federated-inbox:{task_id}:batch-replay-1"),
             actor: "federation:source-replay".into(),
         };
         let first = sm
             .apply_command(command(
                 crate::pipeline::OffsetValue::Custom(serde_json::json!({"scroll_id":"first"})),
-                vec![record.clone()],
+                vec![record_one.clone(), record_two.clone()],
             ))
             .await
             .unwrap();
@@ -6568,7 +6577,7 @@ mod tests {
         let replay = sm
             .apply_command(command(
                 crate::pipeline::OffsetValue::Custom(serde_json::json!({"scroll_id":"reopened"})),
-                vec![record.clone()],
+                vec![record_two.clone(), record_one.clone()],
             ))
             .await
             .unwrap();
@@ -6578,11 +6587,14 @@ mod tests {
         let changed = sm
             .apply_command(command(
                 crate::pipeline::OffsetValue::Custom(serde_json::json!({"scroll_id":"third"})),
-                vec![crate::pipeline::Record::with_id(
-                    "doc-1",
-                    "test",
-                    serde_json::json!({"value": 2}),
-                )],
+                vec![
+                    crate::pipeline::Record::with_id(
+                        "doc-1",
+                        "test",
+                        serde_json::json!({"value": 3}),
+                    ),
+                    record_two.clone(),
+                ],
             ))
             .await
             .unwrap();
