@@ -434,6 +434,20 @@ impl<S: KvStore + Clone + 'static> ShardClaimer<S> {
         }
     }
 
+    /// Cooperatively release a role-scoped worker lease after its execution loop exits.
+    pub async fn release(&self, lease: &ShardLease) -> Result<bool> {
+        let response = self
+            .raft
+            .propose(Command::ReleaseShardLease {
+                shard_id: lease.shard_id.to_string(),
+                node_id: lease.node_id.to_string(),
+                fencing_token: lease.fencing_token,
+                issued_at_ms: Utc::now().timestamp_millis(),
+            })
+            .await?;
+        Ok(response.success)
+    }
+
     async fn wait_for_local_lease(
         &self,
         shard_id: &ShardId,

@@ -33,7 +33,9 @@ pub struct WorkerPool<S: KvStore> {
     semaphore: Arc<Semaphore>,
     active_shards: Arc<RwLock<Vec<String>>>,
     task_store: Arc<TaskStore<S>>,
+    raft: Arc<RaftNode>,
     claimer: ShardClaimer<S>,
+    target_receiver_claimer: ShardClaimer<S>,
     executor: ShardExecutor<S>,
 }
 
@@ -55,7 +57,14 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
             semaphore: Arc::new(Semaphore::new(max_concurrent_tasks)),
             active_shards: Arc::new(RwLock::new(Vec::new())),
             task_store: task_store.clone(),
-            claimer: ShardClaimer::new(node_id.clone(), task_store.clone(), raft),
+            raft: raft.clone(),
+            claimer: ShardClaimer::new(node_id.clone(), task_store.clone(), raft.clone()),
+            target_receiver_claimer: ShardClaimer::new_for_execution_role(
+                node_id.clone(),
+                task_store.clone(),
+                raft,
+                crate::task::meta::TaskExecutionRole::TargetReceiver,
+            ),
             executor: ShardExecutor::new_with_raft(task_store, index_store, executor_raft),
         })
     }
@@ -72,6 +81,7 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
         info!("Starting worker pool on node {}", self.node_id);
         let mut workers = JoinSet::new();
         let mut claim_failure_streak = 0_u32;
+        let mut prefer_target_receiver = false;
 
         loop {
             while let Some(joined) = workers.try_join_next() {
@@ -94,6 +104,27 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
                         break;
                     }
 
+                    let target_first = prefer_target_receiver;
+                    prefer_target_receiver = !prefer_target_receiver;
+                    if target_first {
+                        match self.target_receiver_claimer.try_claim().await {
+                            Ok(Some(lease)) => {
+                                spawn_target_receiver_worker(
+                                    &mut workers,
+                                    lease,
+                                    permit,
+                                    self.task_store.clone(),
+                                    self.raft.clone(),
+                                    self.target_receiver_claimer.clone(),
+                                    self.active_shards.clone(),
+                                    shutdown.child_token(),
+                                );
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(error) => warn!(%error, "TargetReceiver shard claim failed; trying local pipeline"),
+                        }
+                    }
                     match self.claimer.try_claim().await {
                         Ok(Some(lease)) => {
                             claim_failure_streak = 0;
@@ -175,6 +206,25 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
                             });
                         }
                         Ok(None) => {
+                            if !target_first {
+                                match self.target_receiver_claimer.try_claim().await {
+                                    Ok(Some(lease)) => {
+                                        spawn_target_receiver_worker(
+                                            &mut workers,
+                                            lease,
+                                            permit,
+                                            self.task_store.clone(),
+                                            self.raft.clone(),
+                                            self.target_receiver_claimer.clone(),
+                                            self.active_shards.clone(),
+                                            shutdown.child_token(),
+                                        );
+                                        continue;
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => warn!(%error, "TargetReceiver shard claim failed"),
+                                }
+                            }
                             claim_failure_streak = 0;
                             drop(permit);
                             tokio::select! {
@@ -220,6 +270,221 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
         let active = self.active_shards.read().await.len();
         (active, self.limits.max_concurrent_tasks)
     }
+}
+
+fn spawn_target_receiver_worker<S: KvStore + Clone + 'static>(
+    workers: &mut JoinSet<()>,
+    lease: super::ShardLease,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    task_store: Arc<TaskStore<S>>,
+    raft: Arc<RaftNode>,
+    claimer: ShardClaimer<S>,
+    active_shards: Arc<RwLock<Vec<String>>>,
+    worker_shutdown: CancellationToken,
+) {
+    let shard_id = lease.shard_id.to_string();
+    info!(
+        shard_id,
+        fencing_token = lease.fencing_token,
+        "Claimed TargetReceiver shard with Raft lease"
+    );
+    workers.spawn(async move {
+        active_shards.write().await.push(shard_id.clone());
+        let execution_lease = lease.clone();
+        let execution_store = task_store.clone();
+        let execution_raft = raft.clone();
+        let execution_cancel = CancellationToken::new();
+        let worker_cancel = execution_cancel.clone();
+        let mut execution = tokio::spawn(async move {
+            run_target_receiver_shard(
+                execution_store,
+                execution_raft,
+                execution_lease,
+                worker_cancel,
+            ).await
+        });
+        let mut lease = lease;
+        let mut shutdown_signalled = false;
+        let mut task_stop_signalled = false;
+        loop {
+            tokio::select! {
+                result = &mut execution => {
+                    match result {
+                        Err(error) => warn!(%error, "TargetReceiver worker task panicked"),
+                        Ok(Err(error)) => warn!(%shard_id, %error, "TargetReceiver execution failed"),
+                        Ok(Ok(())) => {}
+                    }
+                    break;
+                }
+                _ = worker_shutdown.cancelled(), if !shutdown_signalled => {
+                    execution_cancel.cancel();
+                    shutdown_signalled = true;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if !task_stop_signalled => {
+                    let should_stop = match task_store.get_shard(&lease.shard_id).await {
+                        Ok(Some(shard)) => match task_store.get_task(&shard.task_id).await {
+                            Ok(Some(task)) => task_state_requests_stop(&task.state),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if should_stop {
+                        execution_cancel.cancel();
+                        task_stop_signalled = true;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {
+                    match claimer.renew(&mut lease).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn!(%shard_id, fencing_token = lease.fencing_token, "TargetReceiver lease lost; cancelling worker");
+                            execution_cancel.cancel();
+                            break;
+                        }
+                        Err(error) => {
+                            warn!(%shard_id, %error, "TargetReceiver lease renewal failed; cancelling worker");
+                            execution_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        execution_cancel.cancel();
+        if !execution.is_finished() {
+            let _ = execution.await;
+        }
+        if let Err(error) = claimer.release(&lease).await {
+            warn!(%shard_id, %error, "Unable to release TargetReceiver lease; it will expire naturally");
+        }
+        active_shards.write().await.retain(|id| id != &shard_id);
+        drop(permit);
+    });
+}
+
+async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
+    task_store: Arc<TaskStore<S>>,
+    raft: Arc<crate::raft::RaftNode>,
+    lease: super::ShardLease,
+    cancellation: CancellationToken,
+) -> Result<()> {
+    use crate::pipeline::RecordBatch;
+
+    let shard = task_store
+        .get_shard(&lease.shard_id)
+        .await?
+        .ok_or_else(|| DatspoolError::Internal(format!("Shard {} not found", lease.shard_id)))?;
+    if shard.task_id.to_string().is_empty() {
+        return Err(DatspoolError::Internal(
+            "TargetReceiver shard has no task identity".into(),
+        ));
+    }
+    let task = task_store
+        .get_task(&shard.task_id)
+        .await?
+        .ok_or_else(|| DatspoolError::Internal(format!("Task {} not found", shard.task_id)))?;
+    if !crate::task::meta::TaskExecutionRole::TargetReceiver.matches(&task.metadata) {
+        return Err(DatspoolError::Configuration(
+            "TargetReceiver worker cannot execute a task with another execution role".into(),
+        ));
+    }
+    let migration_id = task
+        .metadata
+        .get("_dataspool_federation_migration_id")
+        .ok_or_else(|| {
+            DatspoolError::Configuration("TargetReceiver migration ID is missing".into())
+        })?;
+    let generation = task
+        .metadata
+        .get("_dataspool_federation_generation")
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            DatspoolError::Configuration("TargetReceiver generation is invalid".into())
+        })?;
+    let source_cluster = task
+        .metadata
+        .get("_dataspool_federation_source_cluster")
+        .ok_or_else(|| {
+            DatspoolError::Configuration("TargetReceiver source cluster is missing".into())
+        })?;
+    let sink_config: crate::drivers::factory::SinkConfig = serde_json::from_str(&task.sink_config)
+        .map_err(|error| {
+            DatspoolError::Configuration(format!(
+                "Invalid TargetReceiver sink configuration: {error}"
+            ))
+        })?;
+    let mut sink = crate::drivers::factory::create_sink(&sink_config)?;
+    sink.connect().await?;
+
+    let result = async {
+        loop {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let pending = task_store
+                .list_federated_inbox_batches(&task.task_id.to_string(), 32)
+                .await?;
+            if pending.is_empty() {
+                break;
+            }
+            for (batch_id, payload) in pending {
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                if payload.get("batch_id").and_then(serde_json::Value::as_str) != Some(batch_id.as_str())
+                    || payload.get("migration_id").and_then(serde_json::Value::as_str) != Some(migration_id.as_str())
+                    || payload.get("generation").and_then(serde_json::Value::as_u64) != Some(generation)
+                    || payload.get("source_cluster").and_then(serde_json::Value::as_str) != Some(source_cluster.as_str())
+                    || payload.get("target_task_id").and_then(serde_json::Value::as_str) != Some(task.task_id.to_string().as_str())
+                {
+                    return Err(DatspoolError::Configuration(format!("Inbox batch {batch_id} does not match TargetReceiver task identity")));
+                }
+                let records: Vec<crate::pipeline::Record> = serde_json::from_value(
+                    payload.get("records").cloned().ok_or_else(|| DatspoolError::Serialization("Inbox batch records are missing".into()))?
+                )?;
+                let source_count = payload.get("source_count").and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| DatspoolError::Serialization("Inbox source_count is missing".into()))?;
+                if records.is_empty() || source_count != records.len() as u64 {
+                    return Err(DatspoolError::Serialization(format!("Inbox batch {batch_id} has an invalid record count")));
+                }
+                let record_count = records.len();
+                let fencing_version = lease.next_sink_version()?;
+                let write = sink.write_batch_fenced(
+                    RecordBatch::from(records),
+                    fencing_version,
+                    &lease.shard_id.to_string(),
+                    &batch_id,
+                ).await?;
+                if !write.is_success() || write.success_count != record_count {
+                    return Err(DatspoolError::Driver(crate::error::DriverError::DataError(
+                        format!("Target sink did not fully deliver inbox batch {batch_id}: expected={record_count}, success={}, failed={}, errors={:?}", write.success_count, write.failed_count, write.errors)
+                    )));
+                }
+                sink.flush().await?;
+                let issued_at_ms = chrono::Utc::now().timestamp_millis();
+                let request_id = format!("federated-delivered:{}:{batch_id}", task.task_id);
+                let response = raft.propose(crate::raft::Command::MarkFederatedBatchDelivered {
+                    target_task_id: task.task_id.to_string(),
+                    batch_id: batch_id.clone(),
+                    shard_id: lease.shard_id.to_string(),
+                    node_id: lease.node_id.to_string(),
+                    fencing_token: lease.fencing_token,
+                    issued_at_ms,
+                    request_id,
+                    actor: format!("worker:{}", lease.node_id),
+                }).await?;
+                if !response.success {
+                    return Err(DatspoolError::Internal(format!("Raft rejected Delivered commit for batch {batch_id}: {}", response.message)));
+                }
+                tracing::info!(task_id = %task.task_id, %batch_id, records = record_count, fencing_token = lease.fencing_token, "TargetReceiver durably committed inbox delivery");
+            }
+        }
+        Ok::<(), DatspoolError>(())
+    }.await;
+    let close_result = sink.close().await;
+    result?;
+    close_result?;
+    Ok(())
 }
 
 fn task_state_requests_stop(state: &crate::types::TaskState) -> bool {

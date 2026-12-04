@@ -375,7 +375,11 @@ impl FederatedOrchestrator {
             source_config: "{}".into(),
             sink_config: migration.sink_config.clone(),
             transform_config: String::new(),
-            sharding_strategy: migration.sharding_strategy.clone().unwrap_or_default(),
+            // Inbox delivery is currently serialized through one TargetReceiver shard.
+            // The source-side scan may be partitioned, but the target inbox must have
+            // a single lease owner until inbox partition routing is implemented.
+            sharding_strategy: serde_json::to_string(&crate::task::ShardingStrategy::None)
+                .expect("serializing the unit sharding strategy cannot fail"),
             priority: migration.priority.clamp(0, 3),
             tags,
             request_id,
