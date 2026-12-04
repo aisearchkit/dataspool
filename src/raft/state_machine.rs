@@ -7654,7 +7654,8 @@ mod tests {
                 cluster_id: "ca-peer".into(),
                 at_ms: 131_000,
                 request_id: "retire-old-ca".into(),
-                actor: "operator".into()
+                actor: "operator".into(),
+                issued_at_ms: now,
             })
             .await
             .unwrap()
@@ -7795,7 +7796,8 @@ mod tests {
             sm.apply_command(Command::CreateFederatedMigration {
                 migration: Box::new(migration),
                 request_id: "create-migration-1".into(),
-                actor: "operator".into()
+                actor: "operator".into(),
+                issued_at_ms: now,
             })
             .await
             .unwrap()
@@ -10431,7 +10433,8 @@ mod tests {
                     task_id: task_id.to_string(),
                     action: "pause".into(),
                     request_id: "audit-pause-1".into(),
-                    actor: "alice".into()
+                    actor: "alice".into(),
+                    issued_at_ms: 77,
                 },
                 77
             )
@@ -10563,6 +10566,7 @@ mod tests {
         sm.applied_log_index = Some(903);
         let attributed = sm
             .audit_event(
+                1_700_000_000_000,
                 "operator request:original-request-9",
                 "internal-replay-id",
                 "federation.trust_rotation.local_staged",
@@ -10724,7 +10728,8 @@ mod tests {
                 node_id: "worker-control".into(),
                 paused: true,
                 request_id: "node-pause-1".into(),
-                actor: "test".into()
+                actor: "test".into(),
+                issued_at_ms: 1_000,
             })
             .await
             .unwrap()
@@ -10762,7 +10767,8 @@ mod tests {
                 node_id: "worker-control".into(),
                 paused: false,
                 request_id: "node-resume-1".into(),
-                actor: "test".into()
+                actor: "test".into(),
+                issued_at_ms: 3_000,
             })
             .await
             .unwrap()
