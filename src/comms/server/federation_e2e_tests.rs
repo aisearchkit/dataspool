@@ -4164,6 +4164,18 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         crate::types::TaskState::Completed { .. }
     ));
     assert_eq!(source_task.aggregate.docs_processed, 5);
+    let (_, source_shards) = source
+        .task_store
+        .get_task_with_aggregate_and_shards(&source_task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source_shards.len(), 1);
+    assert_eq!(source_shards[0].records_processed, 5);
+    assert_eq!(
+        source_shards[0].offset,
+        crate::pipeline::OffsetValue::DocumentCount(5)
+    );
     assert!(
         target
             .task_store
