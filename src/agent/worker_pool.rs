@@ -809,7 +809,7 @@ async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
             ))
         })?;
     let mut sink = crate::drivers::factory::create_sink(&sink_config)?;
-    sink.connect().await?;
+    let mut sink_connected = false;
 
     let result = async {
         loop {
@@ -845,6 +845,10 @@ async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
             for (batch_id, payload) in pending {
                 if cancellation.is_cancelled() {
                     break;
+                }
+                if !sink_connected {
+                    sink.connect().await?;
+                    sink_connected = true;
                 }
                 if payload.get("batch_id").and_then(serde_json::Value::as_str) != Some(batch_id.as_str())
                     || payload.get("migration_id").and_then(serde_json::Value::as_str) != Some(migration_id.as_str())
@@ -896,7 +900,11 @@ async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
         }
         Ok::<(), DatspoolError>(())
     }.await;
-    let close_result = sink.close().await;
+    let close_result = if sink_connected {
+        sink.close().await
+    } else {
+        Ok(())
+    };
     result?;
     close_result?;
     Ok(())
