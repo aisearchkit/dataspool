@@ -386,6 +386,12 @@ fn spawn_target_receiver_worker<S: KvStore + Clone + 'static>(
         let mut lease = lease;
         let mut shutdown_signalled = false;
         let mut task_stop_signalled = false;
+        // Keep renewal cadence independent from the one-second task-state poll.
+        // Recreating sleep futures inside select! starves the eight-second timer.
+        let mut task_stop_interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        task_stop_interval.tick().await;
+        let mut lease_renew_interval = tokio::time::interval(std::time::Duration::from_secs(8));
+        lease_renew_interval.tick().await;
         loop {
             tokio::select! {
                 result = &mut execution => {
@@ -400,7 +406,7 @@ fn spawn_target_receiver_worker<S: KvStore + Clone + 'static>(
                     execution_cancel.cancel();
                     shutdown_signalled = true;
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if !task_stop_signalled => {
+                _ = task_stop_interval.tick(), if !task_stop_signalled => {
                     let should_stop = match task_store.get_shard(&lease.shard_id).await {
                         Ok(Some(shard)) => match task_store.get_task(&shard.task_id).await {
                             Ok(Some(task)) => task_state_requests_stop(&task.state),
@@ -413,7 +419,7 @@ fn spawn_target_receiver_worker<S: KvStore + Clone + 'static>(
                         task_stop_signalled = true;
                     }
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {
+                _ = lease_renew_interval.tick() => {
                     match claimer.renew(&mut lease).await {
                         Ok(true) => {}
                         Ok(false) => {
@@ -479,6 +485,12 @@ fn spawn_source_producer_worker<S: KvStore + Clone + 'static>(
         let mut lease = lease;
         let mut shutdown_signalled = false;
         let mut task_stop_signalled = false;
+        // Keep renewal cadence independent from the one-second task-state poll.
+        // Recreating sleep futures inside select! starves the eight-second timer.
+        let mut task_stop_interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        task_stop_interval.tick().await;
+        let mut lease_renew_interval = tokio::time::interval(std::time::Duration::from_secs(8));
+        lease_renew_interval.tick().await;
         loop {
             tokio::select! {
                 result = &mut execution => {
@@ -493,7 +505,7 @@ fn spawn_source_producer_worker<S: KvStore + Clone + 'static>(
                     execution_cancel.cancel();
                     shutdown_signalled = true;
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if !task_stop_signalled => {
+                _ = task_stop_interval.tick(), if !task_stop_signalled => {
                     let should_stop = match task_store.get_shard(&lease.shard_id).await {
                         Ok(Some(shard)) => match task_store.get_task(&shard.task_id).await {
                             Ok(Some(task)) => task_state_requests_stop(&task.state),
@@ -506,7 +518,7 @@ fn spawn_source_producer_worker<S: KvStore + Clone + 'static>(
                         task_stop_signalled = true;
                     }
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {
+                _ = lease_renew_interval.tick() => {
                     match claimer.renew(&mut lease).await {
                         Ok(true) => {}
                         Ok(false) => {
