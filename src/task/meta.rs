@@ -63,6 +63,21 @@ pub struct TaskAggregate {
     pub checkpoints: Vec<ShardCheckpoint>,
 }
 
+/// Execution role assigned to a task. Federated producer/receiver roles are
+/// intentionally excluded from the legacy in-process Source -> Sink worker.
+pub const EXECUTION_ROLE_METADATA_KEY: &str = "_dataspool_execution_role";
+pub const EXECUTION_ROLE_LOCAL_PIPELINE: &str = "local_pipeline";
+pub const EXECUTION_ROLE_SOURCE_PRODUCER: &str = "source_producer";
+pub const EXECUTION_ROLE_TARGET_RECEIVER: &str = "target_receiver";
+
+/// Legacy workers may only claim tasks with no explicit role (pre-role tasks)
+/// or the explicit local pipeline role. Unknown roles fail closed.
+pub fn is_local_pipeline_role(metadata: &HashMap<String, String>) -> bool {
+    metadata
+        .get(EXECUTION_ROLE_METADATA_KEY)
+        .is_none_or(|role| role == EXECUTION_ROLE_LOCAL_PIPELINE)
+}
+
 /// Task metadata containing all information about a data migration task
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskMeta {
@@ -475,5 +490,33 @@ mod tests {
         assert!(TaskPriority::Critical > TaskPriority::High);
         assert!(TaskPriority::High > TaskPriority::Normal);
         assert!(TaskPriority::Normal > TaskPriority::Low);
+    }
+}
+
+#[cfg(test)]
+mod execution_role_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_worker_accepts_only_local_pipeline_or_unmarked_tasks() {
+        let mut metadata = HashMap::new();
+        assert!(is_local_pipeline_role(&metadata));
+        metadata.insert(
+            EXECUTION_ROLE_METADATA_KEY.into(),
+            EXECUTION_ROLE_LOCAL_PIPELINE.into(),
+        );
+        assert!(is_local_pipeline_role(&metadata));
+        metadata.insert(
+            EXECUTION_ROLE_METADATA_KEY.into(),
+            EXECUTION_ROLE_SOURCE_PRODUCER.into(),
+        );
+        assert!(!is_local_pipeline_role(&metadata));
+        metadata.insert(
+            EXECUTION_ROLE_METADATA_KEY.into(),
+            EXECUTION_ROLE_TARGET_RECEIVER.into(),
+        );
+        assert!(!is_local_pipeline_role(&metadata));
+        metadata.insert(EXECUTION_ROLE_METADATA_KEY.into(), "unknown".into());
+        assert!(!is_local_pipeline_role(&metadata));
     }
 }

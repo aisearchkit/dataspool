@@ -214,6 +214,12 @@ impl<S: KvStore + Clone + 'static> ShardExecutor<S> {
             .await?
             .ok_or_else(|| DatspoolError::Internal(format!("Task {} not found", shard.task_id)))?;
 
+        if !crate::task::meta::is_local_pipeline_role(&task.metadata) {
+            return Err(DatspoolError::Configuration(
+                "Federated producer/receiver tasks cannot run in the legacy Source -> Sink executor".into(),
+            ));
+        }
+
         if lease.is_none()
             && task
                 .metadata

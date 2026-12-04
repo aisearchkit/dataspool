@@ -249,7 +249,11 @@ impl<S: KvStore + Clone + 'static> ShardClaimer<S> {
         }
         let mut candidates = Vec::new();
         for task in &tasks {
-            if sla_blocked.contains(&task.task_id)
+            // The legacy executor always constructs both a Source and a Sink.
+            // Do not let it lease federated producer/receiver tasks; those roles
+            // require their dedicated execution paths and local credentials.
+            if !crate::task::meta::is_local_pipeline_role(&task.metadata)
+                || sla_blocked.contains(&task.task_id)
                 || !matches!(task.state, TaskState::Pending | TaskState::Running { .. })
             {
                 continue;
