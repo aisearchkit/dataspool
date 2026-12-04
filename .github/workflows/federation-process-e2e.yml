@@ -72,7 +72,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      - uses: browser-actions/setup-chrome@v1
+      - uses: browser-actions/setup-chrome@v2
         id: setup-chrome
       - uses: Swatinem/rust-cache@v2
       - name: Validate Prometheus rules and fault-state alert tests
