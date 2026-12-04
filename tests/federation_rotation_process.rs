@@ -1640,13 +1640,13 @@ async fn run_six_member_child() {
                     .unwrap_or_default()
                     .contains("revoked")
             );
+            let available_checkpoints = store.list_audit_archive_checkpoints().await.unwrap();
             let checkpoint = store
                 .get_audit_archive_checkpoint(&cluster)
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!(
-                    "{cluster} leader member {member} lost its archive checkpoint after historical-attestation replay; checkpoints={:?}",
-                    store.list_audit_archive_checkpoints().await.unwrap()
+                    "{cluster} leader member {member} lost its archive checkpoint after historical-attestation replay; checkpoints={available_checkpoints:?}"
                 ));
             let ack = node
                 .propose(Command::AcknowledgePeerAuditArchive {
