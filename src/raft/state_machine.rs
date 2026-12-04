@@ -917,6 +917,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             Command::UpdateFederatedMigrationProgress {
                 migration_id,
                 expected_generation,
+                source_task_id,
                 remote_task_id,
                 remote_task_state,
                 remote_checkpoint,
@@ -927,6 +928,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 self.apply_federated_progress(
                     migration_id,
                     expected_generation,
+                    source_task_id,
                     remote_task_id,
                     remote_task_state,
                     remote_checkpoint,
@@ -943,6 +945,32 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             } => {
                 self.apply_federated_remote_operation(*operation, request_id, actor)
                     .await
+            }
+            Command::ReceiveFederatedBatch {
+                migration_id,
+                generation,
+                target_task_id,
+                source_cluster,
+                batch_id,
+                records,
+                next_offset,
+                source_count,
+                request_id,
+                actor,
+            } => {
+                self.apply_receive_federated_batch(
+                    migration_id,
+                    generation,
+                    target_task_id,
+                    source_cluster,
+                    batch_id,
+                    records,
+                    next_offset,
+                    source_count,
+                    request_id,
+                    actor,
+                )
+                .await
             }
             Command::UpdateTaskState { .. }
             | Command::DeleteTask { .. }
@@ -3810,6 +3838,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         &self,
         migration_id: String,
         expected_generation: u64,
+        source_task_id: Option<String>,
         remote_task_id: Option<String>,
         remote_task_state: Option<String>,
         remote_checkpoint: Option<serde_json::Value>,
@@ -3876,7 +3905,8 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             return Ok(rejected("committed checkpoint state is immutable"));
         }
         let payload = format!(
-            "federated-progress:{migration_id}:{expected_generation}:{}:{}",
+            "federated-progress:{migration_id}:{expected_generation}:{}:{}:{}",
+            source_task_id.as_deref().unwrap_or(""),
             remote_task_id.as_deref().unwrap_or(""),
             serde_json::to_string(
                 &serde_json::json!({"state": remote_task_state, "checkpoint": remote_checkpoint})
@@ -3893,6 +3923,16 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     "request_id was already used with a different payload",
                 ))
             };
+        }
+        if let (Some(current), Some(incoming)) = (&migration.source_task_id, &source_task_id)
+            && current != incoming
+        {
+            return Ok(rejected(
+                "source task ID cannot change within a migration generation",
+            ));
+        }
+        if let Some(source_task_id) = source_task_id {
+            migration.source_task_id = Some(source_task_id);
         }
         if let (Some(current), Some(incoming)) = (&migration.remote_task_id, &remote_task_id)
             && current != incoming
@@ -4911,6 +4951,124 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         Ok(accepted(
             "Legacy cache entry imported",
             serde_json::json!({"batch_id": batch_id}),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_receive_federated_batch(
+        &self,
+        migration_id: String,
+        generation: u64,
+        target_task_id: String,
+        source_cluster: String,
+        batch_id: String,
+        records: Vec<crate::pipeline::Record>,
+        next_offset: crate::pipeline::OffsetValue,
+        source_count: u64,
+        request_id: String,
+        actor: String,
+    ) -> Result<CommandResponse> {
+        if request_id.trim().is_empty()
+            || request_id.len() > 256
+            || migration_id.trim().is_empty()
+            || migration_id.len() > 128
+            || batch_id.trim().is_empty()
+            || batch_id.len() > 128
+            || !batch_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            || source_cluster.trim().is_empty()
+            || source_cluster.len() > 128
+        {
+            return Ok(rejected("Invalid federated batch identity"));
+        }
+        if actor != format!("federation:{source_cluster}") {
+            return Ok(rejected(
+                "Federated batch actor does not match the authenticated source cluster",
+            ));
+        }
+        if records.is_empty() || source_count != records.len() as u64 || records.len() > 10_000 {
+            return Ok(rejected("Federated batch record count is invalid"));
+        }
+        let task_id = match target_task_id.parse::<crate::types::TaskId>() {
+            Ok(value) => value,
+            Err(_) => return Ok(rejected("Invalid TargetReceiver task ID")),
+        };
+        let task = match self.task_store.get_task(&task_id).await? {
+            Some(value) => value,
+            None => return Ok(rejected("TargetReceiver task not found")),
+        };
+        let metadata = &task.metadata;
+        if metadata
+            .get(crate::task::meta::EXECUTION_ROLE_METADATA_KEY)
+            .map(String::as_str)
+            != Some(crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER)
+            || metadata
+                .get("_dataspool_federation_migration_id")
+                .map(String::as_str)
+                != Some(migration_id.as_str())
+            || metadata
+                .get("_dataspool_federation_generation")
+                .and_then(|value| value.parse::<u64>().ok())
+                != Some(generation)
+            || metadata
+                .get("_dataspool_federation_source_cluster")
+                .map(String::as_str)
+                != Some(source_cluster.as_str())
+        {
+            return Ok(rejected(
+                "Batch is not authorized for this TargetReceiver migration generation",
+            ));
+        }
+        if matches!(
+            task.state,
+            crate::types::TaskState::Cancelled { .. }
+                | crate::types::TaskState::Failed { .. }
+                | crate::types::TaskState::Completed { .. }
+        ) {
+            return Ok(rejected(
+                "TargetReceiver task is terminal and cannot accept batches",
+            ));
+        }
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "migration_id": migration_id,
+            "generation": generation,
+            "target_task_id": target_task_id,
+            "source_cluster": source_cluster,
+            "batch_id": batch_id,
+            "records": records,
+            "next_offset": next_offset,
+            "source_count": source_count,
+        }))?;
+        let digest = format!("{:x}", sha2::Sha256::digest(&payload));
+        let inbox_request_id = format!("federated-inbox:{target_task_id}:{batch_id}");
+        if let Some(existing) = self
+            .task_store
+            .get_control_request(&inbox_request_id)
+            .await?
+        {
+            return if existing == digest {
+                Ok(accepted(
+                    "Federated batch was already durably received",
+                    serde_json::json!({"batch_id": batch_id, "duplicate": true, "durable": true}),
+                ))
+            } else {
+                Ok(rejected(
+                    "Federated batch ID was reused with a different payload",
+                ))
+            };
+        }
+        let inbox_key = format!("federated_inbox:{target_task_id}:{batch_id}");
+        self.task_store
+            .save_control_batch(&inbox_request_id, &digest, vec![(inbox_key, payload)], None)
+            .await?;
+        // A positive ingress ACK is a durability promise, not merely a RocksDB
+        // write-batch promise. Force the inbox and idempotency marker to durable
+        // media before Raft reports this command as applied to the RPC handler.
+        self.task_store.kv_store().flush_durable().await?;
+        Ok(accepted(
+            "Federated batch durably received",
+            serde_json::json!({"batch_id": batch_id, "duplicate": false, "durable": true}),
         ))
     }
 
@@ -7063,6 +7221,7 @@ mod tests {
             sharding_strategy: None,
             priority: 1,
             tags: Default::default(),
+            source_task_id: None,
             remote_task_id: None,
             remote_task_state: None,
             remote_checkpoint: None,
@@ -7132,6 +7291,7 @@ mod tests {
             sm.apply_command(Command::UpdateFederatedMigrationProgress {
                 migration_id: "migration-1".into(),
                 expected_generation: 0,
+                source_task_id: Some("source-task-g0".into()),
                 remote_task_id: Some("remote-task-g0".into()),
                 remote_task_state: Some("failed".into()),
                 remote_checkpoint: Some(serde_json::json!({"shards": []})),
@@ -7142,6 +7302,16 @@ mod tests {
             .await
             .unwrap()
             .success
+        );
+        assert_eq!(
+            store
+                .get_federated_migration("migration-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .source_task_id
+                .as_deref(),
+            Some("source-task-g0")
         );
         assert!(
             sm.apply_command(transition(
@@ -7169,6 +7339,7 @@ mod tests {
             !sm.apply_command(Command::UpdateFederatedMigrationProgress {
                 migration_id: "migration-1".into(),
                 expected_generation: 0,
+                source_task_id: None,
                 remote_task_id: Some("stale-remote-task".into()),
                 remote_task_state: Some("completed".into()),
                 remote_checkpoint: None,
@@ -7184,6 +7355,7 @@ mod tests {
             sm.apply_command(Command::UpdateFederatedMigrationProgress {
                 migration_id: "migration-1".into(),
                 expected_generation: 1,
+                source_task_id: Some("source-task-g1".into()),
                 remote_task_id: Some("remote-task-g1".into()),
                 remote_task_state: Some("completed".into()),
                 remote_checkpoint: Some(serde_json::json!({"shards": [{"id": 1}], "federation_commit_state": "prepared"})),
@@ -7219,6 +7391,7 @@ mod tests {
         );
         assert!(sm.apply_command(Command::UpdateFederatedMigrationProgress {
             migration_id: "migration-1".into(), expected_generation: 1,
+            source_task_id: None,
             remote_task_id: Some("remote-task-g1".into()), remote_task_state: Some("completed".into()),
             remote_checkpoint: Some(serde_json::json!({"shards": [{"id": 1}], "federation_commit_state": "committed"})),
             at_ms: 9, request_id: "progress-committed-g1".into(), actor: "reconciler".into(),

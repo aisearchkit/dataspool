@@ -26,6 +26,20 @@ pub enum Command {
         actor: String,
     },
 
+    /// Durably accept an immutable batch into a TargetReceiver task inbox.
+    ReceiveFederatedBatch {
+        migration_id: String,
+        generation: u64,
+        target_task_id: String,
+        source_cluster: String,
+        batch_id: String,
+        records: Vec<crate::pipeline::Record>,
+        next_offset: crate::pipeline::OffsetValue,
+        source_count: u64,
+        request_id: String,
+        actor: String,
+    },
+
     /// Update task state
     UpdateTaskState {
         task_id: String,
@@ -418,6 +432,7 @@ pub enum Command {
     UpdateFederatedMigrationProgress {
         migration_id: String,
         expected_generation: u64,
+        source_task_id: Option<String>,
         remote_task_id: Option<String>,
         remote_task_state: Option<String>,
         remote_checkpoint: Option<serde_json::Value>,
@@ -445,6 +460,17 @@ impl Command {
         match self {
             Command::CreateTask { task, .. } => {
                 format!("CreateTask({})", task.task_id)
+            }
+            Command::ReceiveFederatedBatch {
+                target_task_id,
+                batch_id,
+                records,
+                ..
+            } => {
+                format!(
+                    "ReceiveFederatedBatch({target_task_id}, {batch_id}, {} records)",
+                    records.len()
+                )
             }
             Command::UpdateTaskState { task_id, .. } => {
                 format!("UpdateTaskState({})", task_id)

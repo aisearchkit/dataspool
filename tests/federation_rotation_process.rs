@@ -3589,6 +3589,7 @@ async fn run_migration_process_child() {
                 sharding_strategy: None,
                 priority: 1,
                 tags: HashMap::new(),
+                source_task_id: None,
                 remote_task_id: None,
                 remote_task_state: None,
                 remote_checkpoint: None,

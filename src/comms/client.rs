@@ -496,6 +496,34 @@ impl GrpcClient {
             .map_err(|e| DatspoolError::Internal(format!("Remote task provisioning failed: {e}")))
     }
 
+    /// Submit a batch to a TargetReceiver. The response is returned only after
+    /// the Target Raft state machine has durably committed the inbox record.
+    pub async fn send_federated_batch(
+        &mut self,
+        request: task::ReceiveFederatedBatchRequest,
+        source_cluster_id: &str,
+    ) -> Result<task::ReceiveFederatedBatchResponse> {
+        if source_cluster_id.trim().is_empty() || source_cluster_id.len() > 128 {
+            return Err(DatspoolError::Configuration(
+                "Invalid source cluster ID".into(),
+            ));
+        }
+        let mut request = Request::new(request);
+        let peer = MetadataValue::try_from(source_cluster_id).map_err(|error| {
+            DatspoolError::Configuration(format!("Invalid source cluster metadata: {error}"))
+        })?;
+        request
+            .metadata_mut()
+            .insert("x-dataspool-peer-cluster", peer);
+        self.task_client
+            .receive_federated_batch(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|error| {
+                DatspoolError::Internal(format!("Federated batch delivery failed: {error}"))
+            })
+    }
+
     /// Get task service client
     pub fn task(&mut self) -> &mut task::task_service_client::TaskServiceClient<Channel> {
         &mut self.task_client

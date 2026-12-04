@@ -676,6 +676,30 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
             .map(|peer| format!("federation:{peer}"))
             .unwrap_or_else(|| request_actor(&request));
         let req = request.into_inner();
+        // Execution roles are privileged control-plane metadata, not user tags.
+        // Only an authenticated federation peer may provision a TargetReceiver;
+        // SourceProducer tasks are created exclusively by the local orchestrator
+        // through this cluster's Raft state machine.
+        if let Some(role) = req.tags.get(crate::task::meta::EXECUTION_ROLE_METADATA_KEY) {
+            if role != crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER
+                || !actor.starts_with("federation:")
+            {
+                return Err(Status::permission_denied(
+                    "Federated execution roles may only be provisioned by an authenticated peer as TargetReceiver",
+                ));
+            }
+            if !req.tags.contains_key("_dataspool_federation_migration_id")
+                || req
+                    .tags
+                    .get("_dataspool_federation_generation")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_none()
+            {
+                return Err(Status::invalid_argument(
+                    "TargetReceiver requires migration identity and a valid generation",
+                ));
+            }
+        }
         // This RPC is also the federation ingress for remote task creation. Validate
         // the payload before it is committed to the target cluster's Raft log; the
         // REST migration endpoint is not the only path into this state machine.
@@ -750,6 +774,72 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                 String::new()
             },
             message: response.message,
+        }))
+    }
+
+    async fn receive_federated_batch(
+        &self,
+        request: Request<task::ReceiveFederatedBatchRequest>,
+    ) -> std::result::Result<Response<task::ReceiveFederatedBatchResponse>, Status> {
+        let source_cluster = verify_peer_identity(self, &request).await?.ok_or_else(|| {
+            Status::unauthenticated("Federated batch ingress requires an authenticated mTLS peer")
+        })?;
+        let req = request.into_inner();
+        if req.records_json.len() > 16 * 1024 * 1024 || req.next_offset_json.len() > 64 * 1024 {
+            return Err(Status::resource_exhausted(
+                "Federated batch payload exceeds the ingress limit",
+            ));
+        }
+        let records: Vec<crate::pipeline::Record> = serde_json::from_str(&req.records_json)
+            .map_err(|_| Status::invalid_argument("records_json must be a JSON record array"))?;
+        let next_offset: crate::pipeline::OffsetValue = serde_json::from_str(&req.next_offset_json)
+            .map_err(|_| {
+                Status::invalid_argument("next_offset_json must be a valid OffsetValue")
+            })?;
+        if req.batch_id.trim().is_empty() || req.batch_id.len() > 128 {
+            return Err(Status::invalid_argument(
+                "batch_id must contain 1-128 characters",
+            ));
+        }
+        let raft = self.read().await.raft_node.clone().ok_or_else(|| {
+            Status::unavailable(
+                "Federated batch ingress requires an initialized Raft control plane",
+            )
+        })?;
+        let request_id = format!("federated-inbox:{}:{}", req.target_task_id, req.batch_id);
+        let response = raft
+            .propose(crate::raft::Command::ReceiveFederatedBatch {
+                migration_id: req.migration_id,
+                generation: req.generation,
+                target_task_id: req.target_task_id,
+                source_cluster: source_cluster.clone(),
+                batch_id: req.batch_id,
+                records,
+                next_offset,
+                source_count: req.source_count,
+                request_id,
+                actor: format!("federation:{source_cluster}"),
+            })
+            .await
+            .map_err(raft_status)?;
+        let batch_id = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("batch_id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let duplicate = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("duplicate"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        Ok(Response::new(task::ReceiveFederatedBatchResponse {
+            accepted: response.success,
+            duplicate,
+            message: response.message,
+            batch_id,
         }))
     }
 

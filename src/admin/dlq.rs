@@ -2302,6 +2302,7 @@ async fn create_federated_migration<S: KvStore + Clone>(
         sharding_strategy: request.sharding_strategy,
         priority,
         tags: request.tags,
+        source_task_id: None,
         remote_task_id: None,
         remote_task_state: None,
         remote_checkpoint: None,

@@ -14,6 +14,7 @@ use crate::error::{DatspoolError, Result};
 use crate::raft::{Command, RaftNode};
 use crate::storage::kv::KvStore;
 use crate::task::TaskMeta;
+use crate::task::meta::TaskExecutionRole;
 use crate::task::store::TaskStore;
 use crate::types::TaskState;
 use crate::types::{NodeId, ShardId, ShardState};
@@ -78,6 +79,7 @@ pub struct ShardClaimer<S: KvStore> {
     raft: Arc<RaftNode>,
     lease_seconds: i64,
     max_attempts: usize,
+    execution_role: TaskExecutionRole,
 }
 
 impl<S: KvStore + Clone + 'static> Clone for ShardClaimer<S> {
@@ -88,6 +90,7 @@ impl<S: KvStore + Clone + 'static> Clone for ShardClaimer<S> {
             raft: self.raft.clone(),
             lease_seconds: self.lease_seconds,
             max_attempts: self.max_attempts,
+            execution_role: self.execution_role,
         }
     }
 }
@@ -100,7 +103,21 @@ impl<S: KvStore + Clone + 'static> ShardClaimer<S> {
             raft,
             lease_seconds: DEFAULT_LEASE_SECONDS,
             max_attempts: 32,
+            execution_role: TaskExecutionRole::LocalPipeline,
         }
+    }
+
+    /// Construct a role-scoped claimer for a dedicated federation worker loop.
+    /// The default constructor remains restricted to the legacy local pipeline.
+    pub fn new_for_execution_role(
+        node_id: String,
+        task_store: Arc<TaskStore<S>>,
+        raft: Arc<RaftNode>,
+        execution_role: TaskExecutionRole,
+    ) -> Self {
+        let mut claimer = Self::new(node_id, task_store, raft);
+        claimer.execution_role = execution_role;
+        claimer
     }
 
     pub fn with_lease_seconds(mut self, lease_seconds: i64) -> Result<Self> {
@@ -249,10 +266,10 @@ impl<S: KvStore + Clone + 'static> ShardClaimer<S> {
         }
         let mut candidates = Vec::new();
         for task in &tasks {
-            // The legacy executor always constructs both a Source and a Sink.
-            // Do not let it lease federated producer/receiver tasks; those roles
-            // require their dedicated execution paths and local credentials.
-            if !crate::task::meta::is_local_pipeline_role(&task.metadata)
+            // Each worker loop is bound to one execution role. This prevents a
+            // producer from consuming receiver work (or vice versa), while the
+            // default constructor remains compatible with unmarked legacy tasks.
+            if !self.execution_role.matches(&task.metadata)
                 || sla_blocked.contains(&task.task_id)
                 || !matches!(task.state, TaskState::Pending | TaskState::Running { .. })
             {

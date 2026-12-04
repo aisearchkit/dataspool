@@ -103,6 +103,9 @@ pub struct FederatedMigration {
     pub source_cluster: String,
     pub target_cluster: String,
     pub task_id: String,
+    /// Deterministic task created and executed by the source cluster.
+    #[serde(default)]
+    pub source_task_id: Option<String>,
     #[serde(default)]
     pub required_capabilities: BTreeSet<String>,
     pub state: MigrationState,
@@ -125,7 +128,8 @@ pub struct FederatedMigration {
     pub priority: i32,
     #[serde(default)]
     pub tags: HashMap<String, String>,
-    #[serde(default)]
+    /// Deterministic task ID on the target cluster (legacy serialized field name).
+    #[serde(default, alias = "target_task_id")]
     pub remote_task_id: Option<String>,
     #[serde(default)]
     pub remote_task_state: Option<String>,
@@ -577,6 +581,7 @@ impl FederatedMigration {
         }
         if self.state == MigrationState::Failed && next == MigrationState::Preparing {
             self.generation = self.generation.saturating_add(1);
+            self.source_task_id = None;
             self.remote_task_id = None;
             self.remote_task_state = None;
             self.remote_checkpoint = None;
@@ -1326,6 +1331,7 @@ mod tests {
             sharding_strategy: None,
             priority: 1,
             tags: HashMap::new(),
+            source_task_id: Some("source-0".into()),
             remote_task_id: Some("remote-0".into()),
             remote_task_state: Some("paused".into()),
             remote_checkpoint: Some(serde_json::json!({"offset": 10})),
@@ -1342,6 +1348,7 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(migration.generation, 0);
+        assert_eq!(migration.source_task_id.as_deref(), Some("source-0"));
         assert_eq!(migration.remote_task_id.as_deref(), Some("remote-0"));
         assert_eq!(migration.remote_task_state.as_deref(), Some("paused"));
         assert_eq!(migration.remote_checkpoint.as_ref().unwrap()["offset"], 10);
@@ -1367,6 +1374,7 @@ mod tests {
             sharding_strategy: None,
             priority: 1,
             tags: HashMap::new(),
+            source_task_id: Some("source-old".into()),
             remote_task_id: Some("remote-old".into()),
             remote_task_state: Some("failed".into()),
             remote_checkpoint: Some(serde_json::json!({"offset": 10})),
@@ -1380,6 +1388,7 @@ mod tests {
             .transition(MigrationState::Preparing, 4, 3, None)
             .unwrap();
         assert_eq!(migration.generation, 5);
+        assert!(migration.source_task_id.is_none());
         assert!(migration.remote_task_id.is_none());
         assert!(migration.remote_task_state.is_none());
         assert!(migration.remote_checkpoint.is_none());
@@ -1406,6 +1415,7 @@ mod tests {
             sharding_strategy: None,
             priority: 1,
             tags: Default::default(),
+            source_task_id: None,
             remote_task_id: None,
             remote_task_state: None,
             remote_checkpoint: None,

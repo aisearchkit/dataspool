@@ -16,7 +16,7 @@ use crate::{
     },
     raft::{Command, RaftNode},
     storage::RocksDbStore,
-    task::TaskStore,
+    task::{ShardGenerator, ShardingStrategy, TaskMeta, TaskPriority, TaskStore},
 };
 
 #[derive(Clone)]
@@ -106,6 +106,20 @@ impl FederatedOrchestrator {
 
         if self.sla_exceeded(&migration) {
             return self.apply_timeout_policy(&migration).await;
+        }
+
+        // Recreate or verify the source-side task before touching the Target.
+        // CreateTask is keyed by a generation-scoped deterministic request ID, so
+        // this also repairs a crash after task creation but before identity persistence.
+        if matches!(
+            migration.state,
+            MigrationState::Preparing | MigrationState::Running | MigrationState::Committing
+        ) {
+            let source_task_id = self.ensure_source_producer_task(&migration).await?;
+            if migration.source_task_id.as_deref() != Some(source_task_id.as_str()) {
+                self.save_remote_progress(&migration, Some(source_task_id), None, None, None)
+                    .await?;
+            }
         }
 
         match migration.state {
@@ -342,15 +356,25 @@ impl FederatedOrchestrator {
             "_dataspool_federation_generation".into(),
             migration.generation.to_string(),
         );
+        tags.insert(
+            "_dataspool_federation_source_cluster".into(),
+            self.local_cluster_id.clone(),
+        );
+        tags.insert(
+            crate::task::meta::EXECUTION_ROLE_METADATA_KEY.into(),
+            crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER.into(),
+        );
         let request = task::CreateTaskRequest {
             name: if migration.task_name.is_empty() {
                 migration.migration_id.clone()
             } else {
                 migration.task_name.clone()
             },
-            source_config: migration.source_config.clone(),
+            // Receiver tasks intentionally contain no source endpoint or credential.
+            // The empty object is the legacy TaskMeta schema's unused source slot.
+            source_config: "{}".into(),
             sink_config: migration.sink_config.clone(),
-            transform_config: migration.transform_config.clone().unwrap_or_default(),
+            transform_config: String::new(),
             sharding_strategy: migration.sharding_strategy.clone().unwrap_or_default(),
             priority: migration.priority.clamp(0, 3),
             tags,
@@ -365,7 +389,7 @@ impl FederatedOrchestrator {
                 response.message
             )));
         }
-        self.save_remote_progress(migration, Some(response.task_id), None, None)
+        self.save_remote_progress(migration, None, Some(response.task_id), None, None)
             .await?;
         if migration.state == MigrationState::Preparing {
             self.transition(migration, MigrationState::Running, None, "provisioned")
@@ -430,6 +454,7 @@ impl FederatedOrchestrator {
         let remote_state = info.state.to_ascii_lowercase();
         self.save_remote_progress(
             migration,
+            None,
             Some(remote_task_id.to_string()),
             Some(remote_state.clone()),
             Some(checkpoint.clone()),
@@ -467,6 +492,7 @@ impl FederatedOrchestrator {
                 checkpoint["checkpoint_digest"] = json!(prepared.checkpoint_digest);
                 self.save_remote_progress(
                     migration,
+                    None,
                     Some(remote_task_id.to_string()),
                     Some("completed".into()),
                     Some(checkpoint),
@@ -505,6 +531,7 @@ impl FederatedOrchestrator {
                 checkpoint["checkpoint_digest"] = json!(committed.checkpoint_digest);
                 self.save_remote_progress(
                     migration,
+                    None,
                     Some(remote_task_id.to_string()),
                     Some("completed".into()),
                     Some(checkpoint),
@@ -543,9 +570,88 @@ impl FederatedOrchestrator {
         Ok(())
     }
 
+    async fn ensure_source_producer_task(
+        &self,
+        migration: &FederatedMigration,
+    ) -> crate::Result<String> {
+        let request_id = format!(
+            "federation:{}:g{}:source-provision",
+            migration.migration_id, migration.generation
+        );
+        let task_uuid = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("dataspool:create-task:{request_id}").as_bytes(),
+        );
+        let mut task = TaskMeta::new(
+            if migration.task_name.is_empty() {
+                migration.migration_id.clone()
+            } else {
+                migration.task_name.clone()
+            },
+            migration.source_config.clone(),
+            "{}".into(),
+        );
+        task.task_id = crate::types::TaskId::from_uuid(task_uuid);
+        task.metadata = migration.tags.clone();
+        task.metadata.insert(
+            crate::task::meta::EXECUTION_ROLE_METADATA_KEY.into(),
+            crate::task::meta::EXECUTION_ROLE_SOURCE_PRODUCER.into(),
+        );
+        task.metadata.insert(
+            "_dataspool_federation_migration_id".into(),
+            migration.migration_id.clone(),
+        );
+        task.metadata.insert(
+            "_dataspool_federation_generation".into(),
+            migration.generation.to_string(),
+        );
+        task.metadata.insert(
+            "_dataspool_federation_peer_cluster".into(),
+            migration.target_cluster.clone(),
+        );
+        task.priority = match migration.priority {
+            0 => TaskPriority::Low,
+            2 => TaskPriority::High,
+            3 => TaskPriority::Critical,
+            _ => TaskPriority::Normal,
+        };
+        task.transform_configs = migration.transform_config.clone();
+        let strategy = migration
+            .sharding_strategy
+            .as_deref()
+            .map(serde_json::from_str::<ShardingStrategy>)
+            .transpose()
+            .map_err(|error| {
+                crate::DatspoolError::Configuration(format!(
+                    "Invalid federated source sharding strategy: {error}"
+                ))
+            })?
+            .unwrap_or(ShardingStrategy::None);
+        task.sharding_config = Some(serde_json::to_string(&strategy)?);
+        let shards = ShardGenerator::generate(task.task_id, &strategy, &task.source_config);
+        let task_id = task.task_id.to_string();
+        let response = self
+            .raft
+            .propose(Command::CreateTask {
+                request_id,
+                actor: "federation-orchestrator".into(),
+                task: Box::new(task),
+                shards,
+            })
+            .await?;
+        if !response.success {
+            return Err(crate::DatspoolError::Internal(format!(
+                "Source rejected producer task creation: {}",
+                response.message
+            )));
+        }
+        Ok(task_id)
+    }
+
     async fn save_remote_progress(
         &self,
         migration: &FederatedMigration,
+        source_task_id: Option<String>,
         remote_task_id: Option<String>,
         remote_task_state: Option<String>,
         remote_checkpoint: Option<serde_json::Value>,
@@ -560,6 +666,7 @@ impl FederatedOrchestrator {
             .propose(Command::UpdateFederatedMigrationProgress {
                 migration_id: migration.migration_id.clone(),
                 expected_generation: migration.generation,
+                source_task_id,
                 remote_task_id,
                 remote_task_state,
                 remote_checkpoint,
@@ -723,6 +830,7 @@ impl FederatedOrchestrator {
         }
         self.save_remote_progress(
             migration,
+            None,
             Some(remote_task_id),
             Some("cancelled".into()),
             None,

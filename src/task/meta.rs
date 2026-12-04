@@ -70,6 +70,35 @@ pub const EXECUTION_ROLE_LOCAL_PIPELINE: &str = "local_pipeline";
 pub const EXECUTION_ROLE_SOURCE_PRODUCER: &str = "source_producer";
 pub const EXECUTION_ROLE_TARGET_RECEIVER: &str = "target_receiver";
 
+/// Execution role used to partition task leases between independent worker loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskExecutionRole {
+    LocalPipeline,
+    SourceProducer,
+    TargetReceiver,
+}
+
+impl TaskExecutionRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalPipeline => EXECUTION_ROLE_LOCAL_PIPELINE,
+            Self::SourceProducer => EXECUTION_ROLE_SOURCE_PRODUCER,
+            Self::TargetReceiver => EXECUTION_ROLE_TARGET_RECEIVER,
+        }
+    }
+
+    /// Match only the requested role. Unmarked legacy tasks belong exclusively
+    /// to the local pipeline executor. Unknown role values never match.
+    pub fn matches(self, metadata: &HashMap<String, String>) -> bool {
+        match self {
+            Self::LocalPipeline => is_local_pipeline_role(metadata),
+            _ => metadata
+                .get(EXECUTION_ROLE_METADATA_KEY)
+                .is_some_and(|role| role == self.as_str()),
+        }
+    }
+}
+
 /// Legacy workers may only claim tasks with no explicit role (pre-role tasks)
 /// or the explicit local pipeline role. Unknown roles fail closed.
 pub fn is_local_pipeline_role(metadata: &HashMap<String, String>) -> bool {
@@ -518,5 +547,33 @@ mod execution_role_tests {
         assert!(!is_local_pipeline_role(&metadata));
         metadata.insert(EXECUTION_ROLE_METADATA_KEY.into(), "unknown".into());
         assert!(!is_local_pipeline_role(&metadata));
+    }
+    #[test]
+    fn dedicated_worker_roles_claim_only_their_own_tasks() {
+        let mut metadata = HashMap::new();
+        assert!(TaskExecutionRole::LocalPipeline.matches(&metadata));
+        assert!(!TaskExecutionRole::SourceProducer.matches(&metadata));
+        assert!(!TaskExecutionRole::TargetReceiver.matches(&metadata));
+
+        metadata.insert(
+            EXECUTION_ROLE_METADATA_KEY.into(),
+            EXECUTION_ROLE_SOURCE_PRODUCER.into(),
+        );
+        assert!(!TaskExecutionRole::LocalPipeline.matches(&metadata));
+        assert!(TaskExecutionRole::SourceProducer.matches(&metadata));
+        assert!(!TaskExecutionRole::TargetReceiver.matches(&metadata));
+
+        metadata.insert(
+            EXECUTION_ROLE_METADATA_KEY.into(),
+            EXECUTION_ROLE_TARGET_RECEIVER.into(),
+        );
+        assert!(!TaskExecutionRole::LocalPipeline.matches(&metadata));
+        assert!(!TaskExecutionRole::SourceProducer.matches(&metadata));
+        assert!(TaskExecutionRole::TargetReceiver.matches(&metadata));
+
+        metadata.insert(EXECUTION_ROLE_METADATA_KEY.into(), "unknown".into());
+        assert!(!TaskExecutionRole::LocalPipeline.matches(&metadata));
+        assert!(!TaskExecutionRole::SourceProducer.matches(&metadata));
+        assert!(!TaskExecutionRole::TargetReceiver.matches(&metadata));
     }
 }

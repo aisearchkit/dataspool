@@ -26,6 +26,24 @@ message CreateTaskResponse {
   string message = 3;
 }
 
+// A source-side producer submits one immutable batch to the Target Raft inbox.
+message ReceiveFederatedBatchRequest {
+  string migration_id = 1;
+  uint64 generation = 2;
+  string target_task_id = 3;
+  string batch_id = 4;
+  string records_json = 5;
+  string next_offset_json = 6;
+  uint64 source_count = 7;
+}
+
+message ReceiveFederatedBatchResponse {
+  bool accepted = 1;
+  bool duplicate = 2;
+  string message = 3;
+  string batch_id = 4;
+}
+
 message GetTaskRequest {
   string task_id = 1;
 }
@@ -227,6 +245,7 @@ message NodeExecutionControlResponse { bool success = 1; string message = 2; }
 service TaskService {
   // Task CRUD
   rpc CreateTask(CreateTaskRequest) returns (CreateTaskResponse);
+  rpc ReceiveFederatedBatch(ReceiveFederatedBatchRequest) returns (ReceiveFederatedBatchResponse);
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
   rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
   rpc PauseTask(TaskControlRequest) returns (TaskControlResponse);

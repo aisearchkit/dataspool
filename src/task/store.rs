@@ -1320,6 +1320,49 @@ impl<S: KvStore> TaskStore<S> {
         Ok(())
     }
 
+    /// Read one durably accepted federated batch from a TargetReceiver inbox.
+    pub async fn get_federated_inbox_batch(
+        &self,
+        target_task_id: &str,
+        batch_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let key = format!("federated_inbox:{target_task_id}:{batch_id}");
+        self.store
+            .get_cf(cf::META, key.as_bytes())
+            .await?
+            .map(|value| serde_json::from_slice(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    /// List durable inbox payloads in deterministic key order. Delivery state is
+    /// deliberately not inferred here; the receiver worker records it separately.
+    pub async fn list_federated_inbox_batches(
+        &self,
+        target_task_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, serde_json::Value)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("federated_inbox:{target_task_id}:");
+        let mut batches = Vec::new();
+        for (key, value) in self
+            .store
+            .prefix_scan_cf(cf::META, prefix.as_bytes())
+            .await?
+        {
+            let key = String::from_utf8(key.to_vec())
+                .map_err(|error| crate::error::DatspoolError::Serialization(error.to_string()))?;
+            let batch_id = key.strip_prefix(&prefix).unwrap_or_default().to_string();
+            let payload = serde_json::from_slice(&value)?;
+            batches.push((batch_id, payload));
+            if batches.len() >= limit {
+                break;
+            }
+        }
+        Ok(batches)
+    }
+
     /// Save task metadata
     pub async fn save_task(&self, task: &TaskMeta) -> Result<()> {
         let key = format!("task:{}", task.task_id);
