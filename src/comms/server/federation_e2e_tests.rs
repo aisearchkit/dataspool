@@ -4165,6 +4165,23 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         .await
         .unwrap()
         .unwrap();
+    let source_task_events = source
+        .task_store
+        .list_all_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.resource_id == source_task_id.to_string())
+        .map(|event| {
+            (
+                event.log_index,
+                event.action,
+                event.from_state,
+                event.to_state,
+                event.outcome,
+            )
+        })
+        .collect::<Vec<_>>();
     let source_role_tasks = source
         .task_store
         .list_tasks()
@@ -4183,7 +4200,7 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
             &source_task.state,
             crate::types::TaskState::Completed { .. }
         ),
-        "SourceProducer task did not remain Completed after migration commit: generation={}, task_id={}, state={:?}, aggregate={:?}, shards={:?}, source_role_tasks={:?}",
+        "SourceProducer task did not remain Completed after migration commit: generation={}, task_id={}, state={:?}, aggregate={:?}, shards={:?}, source_role_tasks={:?}, source_task_events={:?}",
         final_migration.generation,
         source_task_id,
         source_task.state,
@@ -4192,7 +4209,8 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
             .iter()
             .map(|shard| (&shard.state, shard.records_processed, &shard.offset))
             .collect::<Vec<_>>(),
-        source_role_tasks
+        source_role_tasks,
+        source_task_events
     );
     assert_eq!(source_task.aggregate.docs_processed, 5);
     assert_eq!(source_shards.len(), 1);
