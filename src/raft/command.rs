@@ -40,6 +40,17 @@ pub enum Command {
         actor: String,
     },
 
+    /// Record the authenticated SourceProducer's end-of-stream marker after all batches are delivered.
+    MarkFederatedSourceComplete {
+        target_task_id: String,
+        migration_id: String,
+        generation: u64,
+        source_cluster: String,
+        issued_at_ms: i64,
+        request_id: String,
+        actor: String,
+    },
+
     /// Commit successful delivery of a previously accepted TargetReceiver inbox batch.
     /// The target shard lease fences stale workers from acknowledging delivery.
     MarkFederatedBatchDelivered {
@@ -485,6 +496,11 @@ impl Command {
                     records.len()
                 )
             }
+            Command::MarkFederatedSourceComplete {
+                target_task_id,
+                migration_id,
+                ..
+            } => format!("MarkFederatedSourceComplete({target_task_id}, {migration_id})"),
             Command::MarkFederatedBatchDelivered {
                 target_task_id,
                 batch_id,

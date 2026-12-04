@@ -1334,6 +1334,35 @@ impl<S: KvStore> TaskStore<S> {
             .transpose()
     }
 
+    /// Check whether the authenticated source has durably declared end-of-stream.
+    pub async fn is_federated_source_complete(&self, target_task_id: &str) -> Result<bool> {
+        let key = format!("federated_source_complete:{target_task_id}");
+        Ok(self.store.get_cf(cf::META, key.as_bytes()).await?.is_some())
+    }
+
+    /// Count immutable records accepted into an inbox, including delivered batches.
+    pub async fn federated_inbox_record_count(&self, target_task_id: &str) -> Result<u64> {
+        let prefix = format!("federated_inbox:{target_task_id}:");
+        let mut count = 0_u64;
+        for (_, value) in self
+            .store
+            .prefix_scan_cf(cf::META, prefix.as_bytes())
+            .await?
+        {
+            let payload: serde_json::Value = serde_json::from_slice(&value)?;
+            let batch_count = payload
+                .get("source_count")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    crate::error::DatspoolError::Serialization(
+                        "Federated inbox source_count is missing".into(),
+                    )
+                })?;
+            count = count.saturating_add(batch_count);
+        }
+        Ok(count)
+    }
+
     /// Read the committed delivery state for one inbox batch.
     pub async fn get_federated_inbox_delivery(
         &self,

@@ -44,6 +44,18 @@ message ReceiveFederatedBatchResponse {
   string batch_id = 4;
 }
 
+message CompleteFederatedSourceRequest {
+  string migration_id = 1;
+  uint64 generation = 2;
+  string target_task_id = 3;
+  string request_id = 4;
+}
+
+message CompleteFederatedSourceResponse {
+  bool accepted = 1;
+  string message = 2;
+}
+
 message GetTaskRequest {
   string task_id = 1;
 }
@@ -246,6 +258,7 @@ service TaskService {
   // Task CRUD
   rpc CreateTask(CreateTaskRequest) returns (CreateTaskResponse);
   rpc ReceiveFederatedBatch(ReceiveFederatedBatchRequest) returns (ReceiveFederatedBatchResponse);
+  rpc CompleteFederatedSource(CompleteFederatedSourceRequest) returns (CompleteFederatedSourceResponse);
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
   rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
   rpc PauseTask(TaskControlRequest) returns (TaskControlResponse);

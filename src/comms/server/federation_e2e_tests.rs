@@ -234,6 +234,8 @@ struct AckFaults {
     commit: Arc<AtomicBool>,
     rotation_stage: Arc<AtomicBool>,
     rotation_proof: Arc<AtomicBool>,
+    receive_batch: Arc<AtomicBool>,
+    receive_batch_dropped: Arc<AtomicBool>,
     prepare_dropped: Arc<AtomicBool>,
     commit_dropped: Arc<AtomicBool>,
     rotation_stage_dropped: Arc<AtomicBool>,
@@ -248,6 +250,8 @@ impl Default for AckFaults {
             commit: Arc::new(AtomicBool::new(false)),
             rotation_stage: Arc::new(AtomicBool::new(false)),
             rotation_proof: Arc::new(AtomicBool::new(false)),
+            receive_batch: Arc::new(AtomicBool::new(false)),
+            receive_batch_dropped: Arc::new(AtomicBool::new(false)),
             prepare_dropped: Arc::new(AtomicBool::new(false)),
             commit_dropped: Arc::new(AtomicBool::new(false)),
             rotation_stage_dropped: Arc::new(AtomicBool::new(false)),
@@ -306,7 +310,13 @@ where
             let mut response = inner.call(request).await?;
             faults.observed_paths.lock().unwrap().push(path.clone());
             let lowered = path.to_ascii_lowercase();
-            let drop_ack = if lowered.contains("preparefederatedcommit") {
+            let drop_ack = if lowered.contains("receivefederatedbatch") {
+                let drop = faults.receive_batch.swap(false, Ordering::SeqCst);
+                if drop {
+                    faults.receive_batch_dropped.store(true, Ordering::SeqCst);
+                }
+                drop
+            } else if lowered.contains("preparefederatedcommit") {
                 let drop = faults.prepare.swap(false, Ordering::SeqCst);
                 if drop {
                     faults.prepare_dropped.store(true, Ordering::SeqCst);
@@ -3933,8 +3943,9 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
 
     let mut source = TestRaftCluster::start("federation-live-es-source").await;
     let mut target = TestRaftCluster::start("federation-live-es-target").await;
+    let receive_ack_faults = AckFaults::default();
     let (target_grpc, target_shutdown, target_server) =
-        start_target_grpc(&target, AckFaults::default()).await;
+        start_target_grpc(&target, receive_ack_faults.clone()).await;
     source
         .register_peer("federation-live-es-source", "https://127.0.0.1:1".into())
         .await;
@@ -4060,6 +4071,39 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         worker.run_until_cancelled(worker_stop).await.unwrap();
     });
 
+    let source_index_store = Arc::new(tokio::sync::RwLock::new(TieredIndexStore::new(
+        TieredConfig::default(),
+        Arc::new(source.store.clone()),
+    )));
+    let cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut source_worker = WorkerPool::new(
+        "federation-live-es-source-worker".into(),
+        1,
+        source.task_store.clone(),
+        source_index_store,
+        Arc::new(source.node().clone()),
+    )
+    .unwrap()
+    .with_federation_transport(
+        "federation-live-es-source".into(),
+        cert_dir.join("federation-test-ca.pem"),
+        cert_dir.join("federation-test-client.pem"),
+        cert_dir.join("federation-test-client.key.pem"),
+    );
+    // Drop the first transport ACK after the Target Raft commit. SourceProducer
+    // must replay the same deterministic batch ID and advance only after the duplicate ACK.
+    receive_ack_faults
+        .receive_batch
+        .store(true, Ordering::SeqCst);
+    let source_worker_shutdown = ShutdownToken::new();
+    let source_worker_stop = source_worker_shutdown.clone();
+    let mut source_worker_task = tokio::spawn(async move {
+        source_worker
+            .run_until_cancelled(source_worker_stop)
+            .await
+            .unwrap();
+    });
+
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
     let mut terminal = false;
     while tokio::time::Instant::now() < deadline {
@@ -4100,7 +4144,64 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(final_task.aggregate.docs_processed, 5);
+    assert_eq!(final_shards.len(), 1);
+    assert_eq!(final_shards[0].records_processed, 5);
+    let source_task_id: crate::types::TaskId = final_migration
+        .source_task_id
+        .as_deref()
+        .expect("SourceProducer task ID must be persisted")
+        .parse()
+        .unwrap();
+    let source_task = source
+        .task_store
+        .get_task(&source_task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        source_task.state,
+        crate::types::TaskState::Completed { .. }
+    ));
+    assert_eq!(source_task.aggregate.docs_processed, 5);
+    assert!(
+        target
+            .task_store
+            .is_federated_source_complete(&remote_task_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        target
+            .task_store
+            .federated_inbox_record_count(&remote_task_id)
+            .await
+            .unwrap(),
+        5
+    );
+    assert!(
+        target
+            .task_store
+            .list_federated_inbox_batches(&remote_task_id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     worker_shutdown.cancel();
+    source_worker_shutdown.cancel();
+    match tokio::time::timeout(Duration::from_secs(20), &mut source_worker_task).await {
+        Ok(result) => result.expect("source WorkerPool task panicked"),
+        Err(_) => {
+            source_worker_task.abort();
+            panic!("source WorkerPool did not stop after cancellation");
+        }
+    }
+    assert!(
+        receive_ack_faults
+            .receive_batch_dropped
+            .load(Ordering::SeqCst),
+        "the E2E did not exercise the lost durable inbox ACK"
+    );
     match tokio::time::timeout(Duration::from_secs(20), &mut worker_task).await {
         Ok(result) => result.expect("target WorkerPool task panicked"),
         Err(_) => {

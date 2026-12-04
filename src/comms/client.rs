@@ -524,6 +524,45 @@ impl GrpcClient {
             })
     }
 
+    /// Tell the TargetReceiver that all SourceProducer shards reached end-of-stream.
+    /// The target commits this marker only after every accepted inbox batch is delivered.
+    pub async fn complete_remote_source(
+        &mut self,
+        migration_id: &str,
+        generation: u64,
+        target_task_id: &str,
+        request_id: &str,
+        source_cluster_id: &str,
+    ) -> Result<task::CompleteFederatedSourceResponse> {
+        if migration_id.trim().is_empty()
+            || target_task_id.trim().is_empty()
+            || request_id.trim().is_empty()
+        {
+            return Err(DatspoolError::Configuration(
+                "Federated source completion identity is incomplete".into(),
+            ));
+        }
+        let mut request = Request::new(task::CompleteFederatedSourceRequest {
+            migration_id: migration_id.to_string(),
+            generation,
+            target_task_id: target_task_id.to_string(),
+            request_id: request_id.to_string(),
+        });
+        request.metadata_mut().insert(
+            "x-dataspool-peer-cluster",
+            MetadataValue::try_from(source_cluster_id).map_err(|error| {
+                DatspoolError::Configuration(format!("Invalid source cluster metadata: {error}"))
+            })?,
+        );
+        self.task_client
+            .complete_federated_source(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|error| {
+                DatspoolError::Internal(format!("Federated source completion failed: {error}"))
+            })
+    }
+
     /// Get task service client
     pub fn task(&mut self) -> &mut task::task_service_client::TaskServiceClient<Channel> {
         &mut self.task_client

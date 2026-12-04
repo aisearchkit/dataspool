@@ -407,6 +407,40 @@ impl FederatedOrchestrator {
             return self.provision_remote_task(migration).await;
         };
         let mut peer = self.connect_target(&migration.target_cluster).await?;
+        if let Some(source_task_id) = migration.source_task_id.as_deref() {
+            let parsed_source_id: crate::types::TaskId =
+                source_task_id.parse().map_err(|error| {
+                    crate::DatspoolError::Configuration(format!(
+                        "Invalid SourceProducer task ID: {error}"
+                    ))
+                })?;
+            let source_complete =
+                self.store
+                    .get_task(&parsed_source_id)
+                    .await?
+                    .is_some_and(|task| {
+                        matches!(task.state, crate::types::TaskState::Completed { .. })
+                    });
+            if source_complete {
+                let request_id = format!(
+                    "federated-source-complete:{remote_task_id}:{}",
+                    migration.generation
+                );
+                let completion = peer
+                    .complete_remote_source(
+                        &migration.migration_id,
+                        migration.generation,
+                        remote_task_id,
+                        &request_id,
+                        &self.local_cluster_id,
+                    )
+                    .await?;
+                if !completion.accepted {
+                    debug!(migration_id = %migration.migration_id, message = %completion.message,
+                        "TargetReceiver has not drained every durable inbox batch; source completion will be retried");
+                }
+            }
+        }
         let Some(response) = peer
             .get_remote_task(remote_task_id, &self.local_cluster_id)
             .await?

@@ -843,6 +843,48 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
         }))
     }
 
+    async fn complete_federated_source(
+        &self,
+        request: Request<task::CompleteFederatedSourceRequest>,
+    ) -> std::result::Result<Response<task::CompleteFederatedSourceResponse>, Status> {
+        let source_cluster = verify_peer_identity(self, &request).await?.ok_or_else(|| {
+            Status::unauthenticated(
+                "Federated source completion requires an authenticated mTLS peer",
+            )
+        })?;
+        let req = request.into_inner();
+        if req.migration_id.trim().is_empty()
+            || req.target_task_id.trim().is_empty()
+            || req.request_id.trim().is_empty()
+            || req.request_id.len() > 256
+        {
+            return Err(Status::invalid_argument(
+                "migration_id, target_task_id and request_id are required",
+            ));
+        }
+        let raft = self.read().await.raft_node.clone().ok_or_else(|| {
+            Status::unavailable(
+                "Federated source completion requires an initialized Raft control plane",
+            )
+        })?;
+        let response = raft
+            .propose(crate::raft::Command::MarkFederatedSourceComplete {
+                target_task_id: req.target_task_id,
+                migration_id: req.migration_id,
+                generation: req.generation,
+                source_cluster: source_cluster.clone(),
+                issued_at_ms: chrono::Utc::now().timestamp_millis(),
+                request_id: req.request_id,
+                actor: format!("federation:{source_cluster}"),
+            })
+            .await
+            .map_err(raft_status)?;
+        Ok(Response::new(task::CompleteFederatedSourceResponse {
+            accepted: response.success,
+            message: response.message,
+        }))
+    }
+
     async fn pause_task(
         &self,
         request: Request<task::TaskControlRequest>,

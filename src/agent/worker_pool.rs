@@ -5,7 +5,7 @@
 
 //! Worker pool for concurrent shard execution
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +26,14 @@ pub struct ResourceLimits {
     pub memory_limit_mb: u64,
 }
 
+#[derive(Debug, Clone)]
+struct FederationWorkerTransport {
+    local_cluster_id: String,
+    ca_file: PathBuf,
+    certificate_file: PathBuf,
+    private_key_file: PathBuf,
+}
+
 /// Worker pool that manages concurrent shard execution
 pub struct WorkerPool<S: KvStore> {
     node_id: String,
@@ -36,6 +44,8 @@ pub struct WorkerPool<S: KvStore> {
     raft: Arc<RaftNode>,
     claimer: ShardClaimer<S>,
     target_receiver_claimer: ShardClaimer<S>,
+    source_producer_claimer: ShardClaimer<S>,
+    federation_transport: Option<FederationWorkerTransport>,
     executor: ShardExecutor<S>,
 }
 
@@ -62,11 +72,36 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
             target_receiver_claimer: ShardClaimer::new_for_execution_role(
                 node_id.clone(),
                 task_store.clone(),
-                raft,
+                raft.clone(),
                 crate::task::meta::TaskExecutionRole::TargetReceiver,
             ),
+            source_producer_claimer: ShardClaimer::new_for_execution_role(
+                node_id.clone(),
+                task_store.clone(),
+                raft,
+                crate::task::meta::TaskExecutionRole::SourceProducer,
+            ),
+            federation_transport: None,
             executor: ShardExecutor::new_with_raft(task_store, index_store, executor_raft),
         })
+    }
+
+    /// Configure the local mTLS identity used by SourceProducer workers.
+    /// Private key material remains in local files and is never copied into task metadata.
+    pub fn with_federation_transport(
+        mut self,
+        local_cluster_id: String,
+        ca_file: PathBuf,
+        certificate_file: PathBuf,
+        private_key_file: PathBuf,
+    ) -> Self {
+        self.federation_transport = Some(FederationWorkerTransport {
+            local_cluster_id,
+            ca_file,
+            certificate_file,
+            private_key_file,
+        });
+        self
     }
 
     /// Start the worker pool main loop. Use run_until_cancelled when the
@@ -81,7 +116,7 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
         info!("Starting worker pool on node {}", self.node_id);
         let mut workers = JoinSet::new();
         let mut claim_failure_streak = 0_u32;
-        let mut prefer_target_receiver = false;
+        let mut worker_role_cycle = 0_u8;
 
         loop {
             while let Some(joined) = workers.try_join_next() {
@@ -104,8 +139,31 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
                         break;
                     }
 
-                    let target_first = prefer_target_receiver;
-                    prefer_target_receiver = !prefer_target_receiver;
+                    let target_first = worker_role_cycle == 1;
+                    let source_first = worker_role_cycle == 2;
+                    worker_role_cycle = (worker_role_cycle + 1) % 3;
+                    if source_first {
+                        if let Some(transport) = self.federation_transport.clone() {
+                            match self.source_producer_claimer.try_claim().await {
+                                Ok(Some(lease)) => {
+                                    spawn_source_producer_worker(
+                                        &mut workers,
+                                        lease,
+                                        permit,
+                                        self.task_store.clone(),
+                                        self.raft.clone(),
+                                        self.source_producer_claimer.clone(),
+                                        self.active_shards.clone(),
+                                        shutdown.child_token(),
+                                        transport,
+                                    );
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(error) => warn!(%error, "SourceProducer shard claim failed; trying other worker roles"),
+                            }
+                        }
+                    }
                     if target_first {
                         match self.target_receiver_claimer.try_claim().await {
                             Ok(Some(lease)) => {
@@ -223,6 +281,28 @@ impl<S: KvStore + Clone + 'static> WorkerPool<S> {
                                     }
                                     Ok(None) => {}
                                     Err(error) => warn!(%error, "TargetReceiver shard claim failed"),
+                                }
+                            }
+                            if !source_first {
+                                if let Some(transport) = self.federation_transport.clone() {
+                                    match self.source_producer_claimer.try_claim().await {
+                                        Ok(Some(lease)) => {
+                                            spawn_source_producer_worker(
+                                                &mut workers,
+                                                lease,
+                                                permit,
+                                                self.task_store.clone(),
+                                                self.raft.clone(),
+                                                self.source_producer_claimer.clone(),
+                                                self.active_shards.clone(),
+                                                shutdown.child_token(),
+                                                transport,
+                                            );
+                                            continue;
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => warn!(%error, "SourceProducer shard claim failed"),
+                                    }
                                 }
                             }
                             claim_failure_streak = 0;
@@ -362,6 +442,321 @@ fn spawn_target_receiver_worker<S: KvStore + Clone + 'static>(
     });
 }
 
+fn spawn_source_producer_worker<S: KvStore + Clone + 'static>(
+    workers: &mut JoinSet<()>,
+    lease: super::ShardLease,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    task_store: Arc<TaskStore<S>>,
+    raft: Arc<RaftNode>,
+    claimer: ShardClaimer<S>,
+    active_shards: Arc<RwLock<Vec<String>>>,
+    worker_shutdown: CancellationToken,
+    transport: FederationWorkerTransport,
+) {
+    let shard_id = lease.shard_id.to_string();
+    info!(
+        shard_id,
+        fencing_token = lease.fencing_token,
+        "Claimed SourceProducer shard with Raft lease"
+    );
+    workers.spawn(async move {
+        active_shards.write().await.push(shard_id.clone());
+        let execution_store = task_store.clone();
+        let execution_raft = raft.clone();
+        let execution_lease = lease.clone();
+        let execution_transport = transport.clone();
+        let execution_cancel = CancellationToken::new();
+        let worker_cancel = execution_cancel.clone();
+        let mut execution = tokio::spawn(async move {
+            run_source_producer_shard(
+                execution_store,
+                execution_raft,
+                execution_lease,
+                worker_cancel,
+                execution_transport,
+            ).await
+        });
+        let mut lease = lease;
+        let mut shutdown_signalled = false;
+        let mut task_stop_signalled = false;
+        loop {
+            tokio::select! {
+                result = &mut execution => {
+                    match result {
+                        Err(error) => warn!(%error, "SourceProducer worker task panicked"),
+                        Ok(Err(error)) => warn!(%shard_id, %error, "SourceProducer execution failed"),
+                        Ok(Ok(())) => {}
+                    }
+                    break;
+                }
+                _ = worker_shutdown.cancelled(), if !shutdown_signalled => {
+                    execution_cancel.cancel();
+                    shutdown_signalled = true;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if !task_stop_signalled => {
+                    let should_stop = match task_store.get_shard(&lease.shard_id).await {
+                        Ok(Some(shard)) => match task_store.get_task(&shard.task_id).await {
+                            Ok(Some(task)) => task_state_requests_stop(&task.state),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if should_stop {
+                        execution_cancel.cancel();
+                        task_stop_signalled = true;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {
+                    match claimer.renew(&mut lease).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn!(%shard_id, fencing_token = lease.fencing_token, "SourceProducer lease lost; cancelling worker");
+                            execution_cancel.cancel();
+                            break;
+                        }
+                        Err(error) => {
+                            warn!(%shard_id, %error, "SourceProducer lease renewal failed; cancelling worker");
+                            execution_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        execution_cancel.cancel();
+        if !execution.is_finished() {
+            let _ = execution.await;
+        }
+        if let Err(error) = claimer.release(&lease).await {
+            warn!(%shard_id, %error, "Unable to release SourceProducer lease; it will expire naturally");
+        }
+        active_shards.write().await.retain(|id| id != &shard_id);
+        drop(permit);
+    });
+}
+
+async fn run_source_producer_shard<S: KvStore + Clone + 'static>(
+    task_store: Arc<TaskStore<S>>,
+    raft: Arc<RaftNode>,
+    lease: super::ShardLease,
+    cancellation: CancellationToken,
+    transport: FederationWorkerTransport,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let shard = task_store
+        .get_shard(&lease.shard_id)
+        .await?
+        .ok_or_else(|| DatspoolError::Internal(format!("Shard {} not found", lease.shard_id)))?;
+    let task = task_store
+        .get_task(&shard.task_id)
+        .await?
+        .ok_or_else(|| DatspoolError::Internal(format!("Task {} not found", shard.task_id)))?;
+    if !crate::task::meta::TaskExecutionRole::SourceProducer.matches(&task.metadata) {
+        return Err(DatspoolError::Configuration(
+            "SourceProducer worker cannot execute a task with another execution role".into(),
+        ));
+    }
+    let migration_id = task
+        .metadata
+        .get("_dataspool_federation_migration_id")
+        .ok_or_else(|| {
+            DatspoolError::Configuration("SourceProducer migration ID is missing".into())
+        })?;
+    let generation = task
+        .metadata
+        .get("_dataspool_federation_generation")
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            DatspoolError::Configuration("SourceProducer generation is invalid".into())
+        })?;
+    let target_cluster_id = task
+        .metadata
+        .get("_dataspool_federation_peer_cluster")
+        .ok_or_else(|| {
+            DatspoolError::Configuration("SourceProducer target cluster is missing".into())
+        })?;
+    if transport.local_cluster_id.trim().is_empty() {
+        return Err(DatspoolError::Configuration(
+            "Local federation cluster ID is empty".into(),
+        ));
+    }
+    let migration = task_store
+        .get_federated_migration(migration_id)
+        .await?
+        .ok_or_else(|| {
+            DatspoolError::Configuration(format!(
+                "Federated migration {migration_id} is not registered locally"
+            ))
+        })?;
+    if migration.source_cluster != transport.local_cluster_id
+        || migration.target_cluster != *target_cluster_id
+        || migration.generation != generation
+        || migration.source_task_id.as_deref() != Some(task.task_id.to_string().as_str())
+    {
+        return Err(DatspoolError::Configuration(
+            "SourceProducer task does not match its persisted federated migration".into(),
+        ));
+    }
+    let target_task_id = migration.remote_task_id.clone().ok_or_else(|| {
+        DatspoolError::Configuration(
+            "Federated TargetReceiver task has not been provisioned yet".into(),
+        )
+    })?;
+    let peer = task_store
+        .get_federated_cluster(target_cluster_id)
+        .await?
+        .ok_or_else(|| {
+            DatspoolError::Configuration(format!(
+                "Federated target {target_cluster_id} is not registered"
+            ))
+        })?;
+    if peer.status == crate::federation::FederatedClusterStatus::Offline {
+        return Err(DatspoolError::Internal(format!(
+            "Federated target {target_cluster_id} is offline"
+        )));
+    }
+    let mut client =
+        if let Some(bundle) = peer.handshake_trust_bundle(chrono::Utc::now().timestamp_millis()) {
+            crate::comms::GrpcClient::connect_mtls_with_ca_pem(
+                &peer.endpoint,
+                bundle.as_bytes(),
+                &transport.certificate_file,
+                &transport.private_key_file,
+            )
+            .await?
+        } else {
+            crate::comms::GrpcClient::connect_mtls(
+                &peer.endpoint,
+                &transport.ca_file,
+                &transport.certificate_file,
+                &transport.private_key_file,
+            )
+            .await?
+        };
+    let source_config: crate::drivers::factory::SourceConfig =
+        serde_json::from_str(&task.source_config).map_err(|error| {
+            DatspoolError::Configuration(format!(
+                "Invalid SourceProducer source configuration: {error}"
+            ))
+        })?;
+    let mut source = crate::drivers::factory::create_source(&source_config)?;
+    source.connect().await?;
+    let continuous = source.is_continuous();
+    let mut offset = shard.offset.clone();
+    let mut processed_records = shard.records_processed;
+    let mut processed_bytes = shard.bytes_processed;
+
+    let result = async {
+        loop {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let read = tokio::select! {
+                _ = cancellation.cancelled() => break,
+                result = source.read_batch(&offset, 1000) => result?,
+            };
+            let (batch, next_offset) = read;
+            if batch.is_empty() {
+                if continuous {
+                    if next_offset != offset {
+                        let checkpoint = raft.propose(crate::raft::Command::UpdateShardProgress {
+                            shard_id: lease.shard_id.to_string(),
+                            node_id: lease.node_id.to_string(),
+                            fencing_token: lease.fencing_token,
+                            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+                            processed_records,
+                            processed_bytes,
+                            offset: serde_json::to_string(&next_offset)
+                                .map_err(|error| DatspoolError::Serialization(error.to_string()))?,
+                            batch_id: None,
+                        }).await?;
+                        if !checkpoint.success {
+                            return Err(DatspoolError::Internal(format!("SourceProducer phase checkpoint rejected: {}", checkpoint.message)));
+                        }
+                        offset = next_offset;
+                    }
+                    tokio::select! {
+                        _ = cancellation.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => continue,
+                    }
+                }
+                let completed = raft.propose(crate::raft::Command::CompleteShard {
+                    shard_id: lease.shard_id.to_string(),
+                    node_id: lease.node_id.to_string(),
+                    fencing_token: lease.fencing_token,
+                    issued_at_ms: chrono::Utc::now().timestamp_millis(),
+                    total_records: processed_records,
+                }).await?;
+                if !completed.success {
+                    return Err(DatspoolError::Internal(format!("SourceProducer shard completion rejected: {}", completed.message)));
+                }
+                break;
+            }
+            let records = batch.into_records();
+            let records_json = serde_json::to_string(&records)
+                .map_err(|error| DatspoolError::Serialization(error.to_string()))?;
+            let next_offset_json = serde_json::to_string(&next_offset)
+                .map_err(|error| DatspoolError::Serialization(error.to_string()))?;
+            let source_offset_json = serde_json::to_string(&offset)
+                .map_err(|error| DatspoolError::Serialization(error.to_string()))?;
+            let mut digest = Sha256::new();
+            digest.update(task.task_id.to_string().as_bytes());
+            digest.update(lease.shard_id.to_string().as_bytes());
+            digest.update(migration_id.as_bytes());
+            digest.update(generation.to_be_bytes());
+            digest.update(source_offset_json.as_bytes());
+            let batch_id = format!("f-{:x}", digest.finalize());
+            if next_offset == offset {
+                return Err(DatspoolError::Internal(format!(
+                    "SourceProducer returned records without advancing its cursor for shard {}",
+                    lease.shard_id
+                )));
+            }
+            let record_count = records.len() as u64;
+            let record_bytes = records_json.len() as u64;
+            let response = client.send_federated_batch(
+                crate::comms::task::ReceiveFederatedBatchRequest {
+                    migration_id: migration_id.clone(),
+                    generation,
+                    target_task_id: target_task_id.clone(),
+                    batch_id: batch_id.clone(),
+                    records_json,
+                    next_offset_json: next_offset_json.clone(),
+                    source_count: record_count,
+                },
+                &transport.local_cluster_id,
+            ).await?;
+            if !response.accepted || response.batch_id != batch_id {
+                return Err(DatspoolError::Internal(format!("Target did not durably acknowledge SourceProducer batch {batch_id}: {}", response.message)));
+            }
+            let checkpoint = raft.propose(crate::raft::Command::UpdateShardProgress {
+                shard_id: lease.shard_id.to_string(),
+                node_id: lease.node_id.to_string(),
+                fencing_token: lease.fencing_token,
+                issued_at_ms: chrono::Utc::now().timestamp_millis(),
+                processed_records: processed_records.saturating_add(record_count),
+                processed_bytes: processed_bytes.saturating_add(record_bytes),
+                offset: next_offset_json,
+                // Federated ingress ACK is the durable hand-off boundary; it has no local cache manifest.
+                batch_id: None,
+            }).await?;
+            if !checkpoint.success {
+                return Err(DatspoolError::Internal(format!("SourceProducer checkpoint rejected after durable Target ACK for {batch_id}: {}", checkpoint.message)));
+            }
+            processed_records = processed_records.saturating_add(record_count);
+            processed_bytes = processed_bytes.saturating_add(record_bytes);
+            offset = next_offset;
+            tracing::info!(task_id = %task.task_id, %batch_id, records = record_count, checkpointed_records = processed_records, duplicate_ack = response.duplicate, "SourceProducer advanced checkpoint after durable Target ACK");
+        }
+        Ok::<(), DatspoolError>(())
+    }.await;
+    let close_result = source.close().await;
+    result?;
+    close_result?;
+    Ok(())
+}
+
 async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
     task_store: Arc<TaskStore<S>>,
     raft: Arc<crate::raft::RaftNode>,
@@ -425,6 +820,26 @@ async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
                 .list_federated_inbox_batches(&task.task_id.to_string(), 32)
                 .await?;
             if pending.is_empty() {
+                if task_store.is_federated_source_complete(&task.task_id.to_string()).await? {
+                    let total_records = task_store
+                        .federated_inbox_record_count(&task.task_id.to_string())
+                        .await?;
+                    let completed = raft.propose(crate::raft::Command::CompleteShard {
+                        shard_id: lease.shard_id.to_string(),
+                        node_id: lease.node_id.to_string(),
+                        fencing_token: lease.fencing_token,
+                        issued_at_ms: chrono::Utc::now().timestamp_millis(),
+                        total_records,
+                    }).await?;
+                    if !completed.success {
+                        return Err(DatspoolError::Internal(format!(
+                            "TargetReceiver shard completion rejected: {}", completed.message
+                        )));
+                    }
+                    tracing::info!(task_id = %task.task_id, total_records,
+                        fencing_token = lease.fencing_token,
+                        "TargetReceiver completed after source end-of-stream and inbox drain");
+                }
                 break;
             }
             for (batch_id, payload) in pending {

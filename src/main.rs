@@ -260,13 +260,38 @@ async fn main() -> Result<()> {
                 Arc::new(store.clone()),
             ),
         ));
-        let pool = WorkerPool::new(
+        let mut pool = WorkerPool::new(
             node_name.clone(),
             config.agent.resources.max_concurrent_tasks,
             tasks.clone(),
             index_store,
             Arc::new(raft.clone()),
         )?;
+        if config.server.tls.enabled
+            && let Ok(local_cluster_id) = std::env::var("DATASPOOL_FEDERATION_CLUSTER_ID")
+        {
+            let ca_file = config.server.tls.ca_file.clone().ok_or_else(|| {
+                DatspoolError::Configuration(
+                    "server.tls.ca_file is required for federation workers".into(),
+                )
+            })?;
+            let certificate_file = config.server.tls.cert_file.clone().ok_or_else(|| {
+                DatspoolError::Configuration(
+                    "server.tls.cert_file is required for federation workers".into(),
+                )
+            })?;
+            let private_key_file = config.server.tls.key_file.clone().ok_or_else(|| {
+                DatspoolError::Configuration(
+                    "server.tls.key_file is required for federation workers".into(),
+                )
+            })?;
+            pool = pool.with_federation_transport(
+                local_cluster_id,
+                ca_file,
+                certificate_file,
+                private_key_file,
+            );
+        }
         let worker_shutdown = shutdown.clone();
         info!(node_id = %node_name, raft_node_id = node_id, cluster_members = members.len(), "Starting Raft-backed Agent worker pool");
         raft_node = Some(raft);

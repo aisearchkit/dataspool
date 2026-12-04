@@ -972,6 +972,26 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 )
                 .await
             }
+            Command::MarkFederatedSourceComplete {
+                target_task_id,
+                migration_id,
+                generation,
+                source_cluster,
+                issued_at_ms,
+                request_id,
+                actor,
+            } => {
+                self.apply_mark_federated_source_complete(
+                    target_task_id,
+                    migration_id,
+                    generation,
+                    source_cluster,
+                    issued_at_ms,
+                    request_id,
+                    actor,
+                )
+                .await
+            }
             Command::MarkFederatedBatchDelivered {
                 target_task_id,
                 batch_id,
@@ -5042,16 +5062,6 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "Batch is not authorized for this TargetReceiver migration generation",
             ));
         }
-        if matches!(
-            task.state,
-            crate::types::TaskState::Cancelled { .. }
-                | crate::types::TaskState::Failed { .. }
-                | crate::types::TaskState::Completed { .. }
-        ) {
-            return Ok(rejected(
-                "TargetReceiver task is terminal and cannot accept batches",
-            ));
-        }
         let payload = serde_json::to_vec(&serde_json::json!({
             "migration_id": migration_id,
             "generation": generation,
@@ -5080,6 +5090,25 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ))
             };
         }
+        if matches!(
+            task.state,
+            crate::types::TaskState::Cancelled { .. }
+                | crate::types::TaskState::Failed { .. }
+                | crate::types::TaskState::Completed { .. }
+        ) {
+            return Ok(rejected(
+                "TargetReceiver task is terminal and cannot accept batches",
+            ));
+        }
+        if self
+            .task_store
+            .is_federated_source_complete(&target_task_id)
+            .await?
+        {
+            return Ok(rejected(
+                "Source end-of-stream was already committed for this TargetReceiver",
+            ));
+        }
         let inbox_key = format!("federated_inbox:{target_task_id}:{batch_id}");
         self.task_store
             .save_control_batch(&inbox_request_id, &digest, vec![(inbox_key, payload)], None)
@@ -5091,6 +5120,98 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         Ok(accepted(
             "Federated batch durably received",
             serde_json::json!({"batch_id": batch_id, "duplicate": false, "durable": true}),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_mark_federated_source_complete(
+        &self,
+        target_task_id: String,
+        migration_id: String,
+        generation: u64,
+        source_cluster: String,
+        issued_at_ms: i64,
+        request_id: String,
+        actor: String,
+    ) -> Result<CommandResponse> {
+        if target_task_id.trim().is_empty()
+            || migration_id.trim().is_empty()
+            || source_cluster.trim().is_empty()
+            || actor != format!("federation:{source_cluster}")
+            || request_id != format!("federated-source-complete:{target_task_id}:{generation}")
+            || chrono::DateTime::<chrono::Utc>::from_timestamp_millis(issued_at_ms).is_none()
+        {
+            return Ok(rejected("Invalid federated source completion identity"));
+        }
+        let task_id = match target_task_id.parse::<crate::types::TaskId>() {
+            Ok(value) => value,
+            Err(_) => return Ok(rejected("Invalid TargetReceiver task ID")),
+        };
+        let task = match self.task_store.get_task(&task_id).await? {
+            Some(value) => value,
+            None => return Ok(rejected("TargetReceiver task not found")),
+        };
+        if task
+            .metadata
+            .get(crate::task::meta::EXECUTION_ROLE_METADATA_KEY)
+            .map(String::as_str)
+            != Some(crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER)
+            || task
+                .metadata
+                .get("_dataspool_federation_migration_id")
+                .map(String::as_str)
+                != Some(migration_id.as_str())
+            || task
+                .metadata
+                .get("_dataspool_federation_generation")
+                .and_then(|value| value.parse::<u64>().ok())
+                != Some(generation)
+            || task
+                .metadata
+                .get("_dataspool_federation_source_cluster")
+                .map(String::as_str)
+                != Some(source_cluster.as_str())
+        {
+            return Ok(rejected(
+                "Source completion is not authorized for this TargetReceiver generation",
+            ));
+        }
+        let marker_key = format!("federated_source_complete:{target_task_id}");
+        if self
+            .task_store
+            .is_federated_source_complete(&target_task_id)
+            .await?
+        {
+            return Ok(accepted(
+                "Federated source completion already committed",
+                serde_json::json!({"target_task_id": target_task_id, "complete": true, "duplicate": true}),
+            ));
+        }
+        if !self
+            .task_store
+            .list_federated_inbox_batches(&target_task_id, 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(rejected("TargetReceiver still has pending inbox batches"));
+        }
+        let marker = serde_json::json!({
+            "state": "source_complete",
+            "target_task_id": target_task_id,
+            "migration_id": migration_id,
+            "generation": generation,
+            "source_cluster": source_cluster,
+            "issued_at_ms": issued_at_ms,
+        });
+        let serialized = serde_json::to_vec(&marker)?;
+        let digest = format!("{:x}", sha2::Sha256::digest(&serialized));
+        self.task_store
+            .save_control_batch(&request_id, &digest, vec![(marker_key, serialized)], None)
+            .await?;
+        self.task_store.kv_store().flush_durable().await?;
+        Ok(accepted(
+            "Federated source completion durably recorded",
+            serde_json::json!({"target_task_id": target_task_id, "complete": true, "duplicate": false}),
         ))
     }
 
@@ -6249,6 +6370,102 @@ mod tests {
             last_seen_at_ms: 100,
             updated_at_ms: 100,
         }
+    }
+
+    #[tokio::test]
+    async fn federated_source_completion_waits_for_inbox_drain_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(RocksDbStore::open(dir.path()).unwrap());
+        let mut sm = MetaStateMachine::new(store.kv_store().clone());
+        let mut task = TaskMeta::new("target receiver".into(), "{}".into(), "{}".into());
+        task.metadata.insert(
+            crate::task::meta::EXECUTION_ROLE_METADATA_KEY.into(),
+            crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER.into(),
+        );
+        task.metadata.insert(
+            "_dataspool_federation_migration_id".into(),
+            "migration-eos".into(),
+        );
+        task.metadata
+            .insert("_dataspool_federation_generation".into(), "4".into());
+        task.metadata.insert(
+            "_dataspool_federation_source_cluster".into(),
+            "source-eos".into(),
+        );
+        let task_id = task.task_id.to_string();
+        store.save_task(&task).await.unwrap();
+        let batch_id = "batch-eos-gate";
+        store
+            .save_control_batch(
+                &format!("federated-inbox:{task_id}:{batch_id}"),
+                "digest",
+                vec![(
+                    format!("federated_inbox:{task_id}:{batch_id}"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "batch_id": batch_id,
+                        "source_count": 1,
+                        "records": [{"id":"doc-1"}]
+                    }))
+                    .unwrap(),
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+        let command = || Command::MarkFederatedSourceComplete {
+            target_task_id: task_id.clone(),
+            migration_id: "migration-eos".into(),
+            generation: 4,
+            source_cluster: "source-eos".into(),
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+            request_id: format!("federated-source-complete:{task_id}:4"),
+            actor: "federation:source-eos".into(),
+        };
+        let blocked = sm.apply_command(command()).await.unwrap();
+        assert!(
+            !blocked.success,
+            "source completion must wait for pending Inbox batches"
+        );
+        store
+            .save_control_batch(
+                &format!("federated-delivered:{task_id}:{batch_id}"),
+                "delivered-digest",
+                vec![(
+                    format!("federated_inbox_delivery:{task_id}:{batch_id}"),
+                    serde_json::to_vec(&serde_json::json!({"state":"delivered"})).unwrap(),
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(sm.apply_command(command()).await.unwrap().success);
+        let replay = sm.apply_command(command()).await.unwrap();
+        assert!(replay.success);
+        assert_eq!(replay.data.unwrap()["duplicate"], true);
+        assert!(store.is_federated_source_complete(&task_id).await.unwrap());
+        let late_batch = sm
+            .apply_command(Command::ReceiveFederatedBatch {
+                migration_id: "migration-eos".into(),
+                generation: 4,
+                target_task_id: task_id.clone(),
+                source_cluster: "source-eos".into(),
+                batch_id: "late-after-eos".into(),
+                records: vec![crate::pipeline::Record::with_id(
+                    "doc-late",
+                    "test",
+                    serde_json::json!({"late": true}),
+                )],
+                next_offset: crate::pipeline::OffsetValue::DocumentCount(2),
+                source_count: 1,
+                request_id: format!("federated-inbox:{task_id}:late-after-eos"),
+                actor: "federation:source-eos".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !late_batch.success,
+            "no new batch may enter after the source completion marker"
+        );
     }
 
     #[tokio::test]
