@@ -4221,10 +4221,18 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     assert_eq!(source_task.aggregate.docs_processed, 5);
     assert_eq!(source_shards.len(), 1);
     assert_eq!(source_shards[0].records_processed, 5);
-    assert_eq!(
-        source_shards[0].offset,
-        crate::pipeline::OffsetValue::DocumentCount(5)
-    );
+    match &source_shards[0].offset {
+        crate::pipeline::OffsetValue::Custom(offset) => {
+            assert_eq!(offset["driver"], "elasticsearch_scroll");
+            assert_eq!(offset["docs_read"], 5);
+            assert!(
+                offset["scroll_id"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            );
+        }
+        offset => panic!("Expected a persisted Elasticsearch scroll checkpoint, got {offset:?}"),
+    }
     assert!(
         target
             .task_store
