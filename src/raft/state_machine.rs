@@ -9333,7 +9333,8 @@ mod tests {
                 task_id: task_id.to_string(),
                 action: "pause".into(),
                 request_id: "graceful-pause-1".into(),
-                actor: "operator".into()
+                actor: "operator".into(),
+                issued_at_ms: now,
             })
             .await
             .unwrap()
@@ -9421,7 +9422,8 @@ mod tests {
                 task_id: task_id.to_string(),
                 action: "cancel".into(),
                 request_id: "cancel-inflight-1".into(),
-                actor: "operator".into()
+                actor: "operator".into(),
+                issued_at_ms: now,
             })
             .await
             .unwrap()
