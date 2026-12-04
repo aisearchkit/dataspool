@@ -6553,7 +6553,8 @@ mod tests {
             crate::pipeline::Record::with_id("doc-1", "test", serde_json::json!({"value": 1}));
         let record_two =
             crate::pipeline::Record::with_id("doc-2", "test", serde_json::json!({"value": 2}));
-        let command = |next_offset, records| {
+        let command = |next_offset: crate::pipeline::OffsetValue,
+                       records: Vec<crate::pipeline::Record>| {
             let source_count = records.len() as u64;
             Command::ReceiveFederatedBatch {
                 migration_id: "migration-replay".into(),
