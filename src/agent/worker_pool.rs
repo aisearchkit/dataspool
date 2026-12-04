@@ -810,6 +810,8 @@ async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
         })?;
     let mut sink = crate::drivers::factory::create_sink(&sink_config)?;
     let mut sink_connected = false;
+    let mut processed_records = shard.records_processed;
+    let mut processed_bytes = shard.bytes_processed;
 
     let result = async {
         loop {
@@ -867,6 +869,7 @@ async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
                     return Err(DatspoolError::Serialization(format!("Inbox batch {batch_id} has an invalid record count")));
                 }
                 let record_count = records.len();
+                let record_bytes = serde_json::to_vec(&records)?.len() as u64;
                 let fencing_version = lease.next_sink_version()?;
                 let write = sink.write_batch_fenced(
                     RecordBatch::from(records),
@@ -895,7 +898,30 @@ async fn run_target_receiver_shard<S: KvStore + Clone + 'static>(
                 if !response.success {
                     return Err(DatspoolError::Internal(format!("Raft rejected Delivered commit for batch {batch_id}: {}", response.message)));
                 }
-                tracing::info!(task_id = %task.task_id, %batch_id, records = record_count, fencing_token = lease.fencing_token, "TargetReceiver durably committed inbox delivery");
+                // Publish target-side progress only after the sink flush and the
+                // Raft Delivered commit. The immutable Inbox remains the recovery
+                // source if a crash lands between these two commits.
+                processed_records = processed_records.saturating_add(record_count as u64);
+                processed_bytes = processed_bytes.saturating_add(record_bytes);
+                let progress = raft.propose(crate::raft::Command::UpdateShardProgress {
+                    shard_id: lease.shard_id.to_string(),
+                    node_id: lease.node_id.to_string(),
+                    fencing_token: lease.fencing_token,
+                    issued_at_ms: chrono::Utc::now().timestamp_millis(),
+                    processed_records,
+                    processed_bytes,
+                    offset: serde_json::to_string(
+                        &crate::pipeline::OffsetValue::DocumentCount(processed_records),
+                    )?,
+                    batch_id: None,
+                }).await?;
+                if !progress.success {
+                    return Err(DatspoolError::Internal(format!(
+                        "Raft rejected TargetReceiver progress for delivered batch {batch_id}: {}",
+                        progress.message
+                    )));
+                }
+                tracing::info!(task_id = %task.task_id, %batch_id, records = record_count, processed_records, fencing_token = lease.fencing_token, "TargetReceiver durably committed inbox delivery and progress");
             }
         }
         Ok::<(), DatspoolError>(())

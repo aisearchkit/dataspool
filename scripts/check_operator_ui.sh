@@ -33,3 +33,12 @@ assert "api('/api/v1/session')" in source, 'trust rotation UI must resolve the a
 assert 'X-Dataspool-Actor' not in source, 'trust rotation UI must not submit a caller-selected audit identity'
 assert '/api/v1/federation/trust-rotations/' in source and '/recover' in source
 PY
+
+python3 - <<'PY'
+from pathlib import Path
+migration = Path('web/migrations.html').read_text()
+assert 'id="detail-report"' in migration, 'migration monitor must render an execution summary'
+assert 'openDetail(state.selected,false,true)' in migration, 'migration polling must refresh the selected audit timeline'
+assert 'does not independently verify Elasticsearch document IDs or contents' in migration, 'execution summary must distinguish task checkpoints from data parity verification'
+assert 'DATASPOOL_SECRET_' in migration, 'migration wizard must retain server-side secret-reference guidance'
+PY

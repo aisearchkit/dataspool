@@ -1522,6 +1522,13 @@ async fn run_six_member_child() {
             // once the terminal Revoked record is applied locally.
             if key.state == dataspool::archive_attestation::AuditorTrustKeyState::Revoked {
                 assert!(key.raft_log_index > 0);
+                let checkpoint = store.get_audit_archive_checkpoint(&cluster).await.unwrap();
+                assert!(
+                    checkpoint.is_some(),
+                    "{cluster} member {member} applied auditor revocation at Raft index {} but lost its archive checkpoint; checkpoints={:?}",
+                    key.raft_log_index,
+                    store.list_audit_archive_checkpoints().await.unwrap()
+                );
                 std::fs::write(
                     markers.join(format!("{cluster}.auditor-revoked-{member}-{process_id}")),
                     b"revoked-restored",
@@ -1637,7 +1644,10 @@ async fn run_six_member_child() {
                 .get_audit_archive_checkpoint(&cluster)
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap_or_else(|| panic!(
+                    "{cluster} leader member {member} lost its archive checkpoint after historical-attestation replay; checkpoints={:?}",
+                    store.list_audit_archive_checkpoints().await.unwrap()
+                ));
             let ack = node
                 .propose(Command::AcknowledgePeerAuditArchive {
                     source_cluster_id: cluster.clone(),
@@ -2843,6 +2853,13 @@ async fn run_six_member_child() {
                 );
                 node.trigger_snapshot_and_purge().await.expect(
                     "snapshot committed auditor revocation before stale snapshot injection",
+                );
+                let checkpoint_after_snapshot =
+                    store.get_audit_archive_checkpoint(&cluster).await.unwrap();
+                assert!(
+                    checkpoint_after_snapshot.is_some(),
+                    "{cluster} member {member} lost its archive checkpoint while snapshotting/purging the revocation; checkpoints={:?}",
+                    store.list_audit_archive_checkpoints().await.unwrap()
                 );
                 if node.is_current_leader().await {
                     let anchor = store.export_retirement_restore_anchor().await.unwrap();
