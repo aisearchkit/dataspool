@@ -3829,6 +3829,10 @@ async fn complete_remote_task_on_member(group: &TestRaftGroup, member: usize, ta
 #[tokio::test]
 #[ignore = "requires two live Elasticsearch clusters; run federation-live-es-e2e workflow"]
 async fn federated_live_elasticsearch_migration_runs_across_independent_clusters() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
     use crate::{
         agent::WorkerPool,
         storage::index::{TieredConfig, TieredIndexStore},
