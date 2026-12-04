@@ -39,6 +39,9 @@ from pathlib import Path
 migration = Path('web/migrations.html').read_text()
 assert 'id="detail-report"' in migration, 'migration monitor must render an execution summary'
 assert 'openDetail(state.selected,false,true)' in migration, 'migration polling must refresh the selected audit timeline'
-assert 'does not independently verify Elasticsearch document IDs or contents' in migration, 'execution summary must distinguish task checkpoints from data parity verification'
+assert 'Task checkpoints show execution progress, not data parity' in migration, 'execution summary must distinguish task checkpoints from data parity verification'
+assert 'id="verify-migration"' in migration and '/verify' in migration, 'migration monitor must expose the real source/target verification action'
+assert 'source_task_id: migration.source_task_id' in Path('src/admin/dlq.rs').read_text() or '"source_task_id": migration.source_task_id' in Path('src/admin/dlq.rs').read_text(), 'operator migration projection must expose the provisioned SourceProducer task ID'
+assert '/api/v1/tasks/${encodeURIComponent(m.source_task_id)}/shards' in migration, 'migration monitor must load SourceProducer shard checkpoints'
 assert 'DATASPOOL_SECRET_' in migration, 'migration wizard must retain server-side secret-reference guidance'
 PY

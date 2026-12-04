@@ -2704,6 +2704,7 @@ fn federated_migration_operator_projection(migration: FederatedMigration) -> ser
         "updated_at_ms": migration.updated_at_ms,
         "last_error": migration.last_error,
         "priority": migration.priority,
+        "source_task_id": migration.source_task_id,
         "remote_task_id": migration.remote_task_id,
         "remote_task_state": migration.remote_task_state,
         "remote_checkpoint": migration.remote_checkpoint,
@@ -4849,6 +4850,21 @@ mod tests {
             .unwrap();
         let created_json: serde_json::Value = serde_json::from_slice(&created_body).unwrap();
         assert_eq!(created_json["success"], true);
+        let progress = raft
+            .propose(Command::UpdateFederatedMigrationProgress {
+                migration_id: "migration-api-lifecycle".into(),
+                expected_generation: 0,
+                source_task_id: Some("source-producer-task-api".into()),
+                remote_task_id: Some("target-receiver-task-api".into()),
+                remote_task_state: Some("running".into()),
+                remote_checkpoint: Some(serde_json::json!({"total_shards": 1, "shards": []})),
+                at_ms: chrono::Utc::now().timestamp_millis(),
+                request_id: "api-lifecycle-progress".into(),
+                actor: "test-reconciler".into(),
+            })
+            .await
+            .unwrap();
+        assert!(progress.success, "{}", progress.message);
 
         let verify_before_completion = send_json(
             app.clone(),
@@ -4877,6 +4893,14 @@ mod tests {
         let list_json: serde_json::Value = serde_json::from_slice(&list_body).unwrap();
         assert_eq!(list_json["total"], 1);
         assert_eq!(list_json["migrations"][0]["state"], "planned");
+        assert_eq!(
+            list_json["migrations"][0]["source_task_id"],
+            "source-producer-task-api"
+        );
+        assert_eq!(
+            list_json["migrations"][0]["remote_task_id"],
+            "target-receiver-task-api"
+        );
         assert!(list_json["migrations"][0].get("source_config").is_none());
         assert!(list_json["migrations"][0].get("sink_config").is_none());
 
