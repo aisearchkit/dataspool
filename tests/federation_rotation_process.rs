@@ -1554,7 +1554,7 @@ async fn run_six_member_child() {
                     .get_control_request(&format!("auditor-checkpoint-{cluster}"))
                     .await
                     .unwrap();
-                let applied_log_index = node.metrics().borrow().last_applied.map(|log| log.index);
+                let applied_log_index = node.last_applied_log_index();
                 let local_cluster_is_registered_peer = store
                     .get_federated_cluster(&cluster)
                     .await
