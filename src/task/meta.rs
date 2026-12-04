@@ -191,8 +191,14 @@ impl TaskMeta {
 
     /// Update task state
     pub fn set_state(&mut self, new_state: TaskState) {
+        self.set_state_at(new_state, chrono::Utc::now());
+    }
+
+    /// Set task state using a timestamp carried by the committed Raft command.
+    pub fn set_state_at(&mut self, new_state: TaskState, at: chrono::DateTime<chrono::Utc>) {
         self.state = new_state;
-        self.updated_at = SystemTime::now();
+        self.updated_at = SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_millis(at.timestamp_millis().max(0) as u64);
     }
 
     /// Mark a shard as completed
@@ -222,11 +228,17 @@ impl TaskMeta {
 
     /// Set error and mark task as failed
     pub fn mark_failed(&mut self, error: String) {
+        self.mark_failed_at(error, chrono::Utc::now());
+    }
+
+    /// Mark a task failed with a timestamp carried by a committed command.
+    pub fn mark_failed_at(&mut self, error: String, at: chrono::DateTime<chrono::Utc>) {
         self.state = TaskState::Failed {
             error,
-            failed_at: chrono::Utc::now(),
+            failed_at: at,
         };
-        self.updated_at = SystemTime::now();
+        self.updated_at = SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_millis(at.timestamp_millis().max(0) as u64);
     }
 
     /// Start the task

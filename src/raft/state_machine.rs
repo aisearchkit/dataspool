@@ -509,22 +509,28 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 action,
                 request_id,
                 actor,
+                issued_at_ms,
             } => {
-                self.apply_control_task(task_id, action, request_id, actor)
+                self.apply_control_task(task_id, action, request_id, actor, issued_at_ms)
                     .await
             }
             Command::RetryTask {
                 task_id,
                 request_id,
                 actor,
-            } => self.apply_retry_task(task_id, request_id, actor).await,
+                issued_at_ms,
+            } => {
+                self.apply_retry_task(task_id, request_id, actor, issued_at_ms)
+                    .await
+            }
             Command::ControlNodeExecution {
                 node_id,
                 paused,
                 request_id,
                 actor,
+                issued_at_ms,
             } => {
-                self.apply_control_node(node_id, paused, request_id, actor)
+                self.apply_control_node(node_id, paused, request_id, actor, issued_at_ms)
                     .await
             }
             Command::UpsertFederatedCluster {
@@ -1087,6 +1093,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         let key = format!("federated_cluster:{}", cluster.cluster_id);
         let data = serde_json::to_value(&cluster)?;
         let audit = self.audit_event(
+            cluster.updated_at_ms,
             &actor,
             &request_id,
             "federated_cluster.upsert",
@@ -1147,6 +1154,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.updated_at_ms = last_seen_at_ms;
         let to = format!("{:?}", cluster.status).to_lowercase();
         let audit = self.audit_event(
+            last_seen_at_ms,
             &actor,
             &request_id,
             "federated_cluster.heartbeat",
@@ -1266,6 +1274,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.pending_rotation_grace_period_ms = Some(grace_period_ms);
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.certificate_rotation_staged",
@@ -1367,6 +1376,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.pending_rotation_grace_period_ms = None;
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.certificate_rotation_completed",
@@ -1488,6 +1498,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.trust_bundle_staged_at_ms = Some(at_ms);
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.ca_bundle_staged",
@@ -1594,6 +1605,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.trust_bundle_staged_at_ms = None;
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.ca_bundle_activated",
@@ -1718,6 +1730,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.previous_trust_bundle_expires_at_ms = None;
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.ca_bundle_retired",
@@ -1795,6 +1808,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.pending_rotation_grace_period_ms = None;
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.leaf_rotation_aborted",
@@ -1887,6 +1901,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.pending_rotation_grace_period_ms = None;
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.leaf_rotation_rolled_back",
@@ -1977,6 +1992,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         cluster.trust_bundle_staged_at_ms = None;
         cluster.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_cluster.ca_bundle_aborted",
@@ -2179,6 +2195,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         rotation.created_at_ms = at_ms;
         rotation.updated_at_ms = at_ms;
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federation.trust_rotation.create",
@@ -3592,6 +3609,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             }
         };
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             &format!("federation.trust_rotation.{event_action}"),
@@ -3726,6 +3744,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             return Ok(rejected("migration_id already exists"));
         }
         let audit = self.audit_event(
+            migration.created_at_ms,
             &actor,
             &request_id,
             "federated_migration.create",
@@ -3855,6 +3874,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             ));
         }
         let audit = self.audit_event(
+            operation.updated_at_ms,
             &actor,
             &request_id,
             "federated_remote_operation.transition",
@@ -3994,6 +4014,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         }
         migration.last_reconciled_at_ms = Some(at_ms);
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_migration.reconcile",
@@ -4102,6 +4123,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         }
         let to = format!("{:?}", migration.state).to_lowercase();
         let audit = self.audit_event(
+            at_ms,
             &actor,
             &request_id,
             "federated_migration.transition",
@@ -4124,6 +4146,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
 
     fn audit_event(
         &self,
+        occurred_at_ms: i64,
         actor: &str,
         request_id: &str,
         action: &str,
@@ -4146,7 +4169,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 resource_id: resource_id.to_string(),
                 from_state: from_state.to_string(),
                 to_state: to_state.to_string(),
-                occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+                occurred_at_ms,
                 outcome: "committed".into(),
                 details: None,
             }
@@ -4159,9 +4182,10 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         action: String,
         request_id: String,
         actor: String,
+        issued_at_ms: i64,
     ) -> Result<CommandResponse> {
-        if request_id.trim().is_empty() || request_id.len() > 128 {
-            return Ok(rejected("request_id must contain 1-128 characters"));
+        if request_id.trim().is_empty() || request_id.len() > 128 || issued_at_ms < 0 {
+            return Ok(rejected("request_id and a valid issued_at_ms are required"));
         }
         let request_payload = format!("task:{task_id}:{action}");
         if let Some(existing) = self.task_store.get_control_request(&request_id).await? {
@@ -4184,6 +4208,13 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             return Ok(rejected("Task not found"));
         };
         let previous_state = task_state_name(&task.state).to_string();
+        let occurred_at = if issued_at_ms > 0 {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(issued_at_ms).ok_or_else(
+                || DatspoolError::Configuration("invalid task control timestamp".into()),
+            )?
+        } else {
+            chrono::DateTime::<chrono::Utc>::from(task.updated_at)
+        };
         let next = match action.as_str() {
             "pause" => match &task.state {
                 crate::types::TaskState::Pending => crate::types::TaskState::Paused,
@@ -4214,7 +4245,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             "resume" => match &task.state {
                 crate::types::TaskState::Paused | crate::types::TaskState::Pausing => {
                     crate::types::TaskState::Running {
-                        started_at: task.started_at.unwrap_or_else(chrono::Utc::now),
+                        started_at: task.started_at.unwrap_or(occurred_at),
                         shard_count: task.shard_count,
                     }
                 }
@@ -4230,7 +4261,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 ) {
                     return Ok(rejected("Terminal tasks cannot be failed again"));
                 }
-                task.mark_failed("SLA execution budget exceeded".into());
+                task.mark_failed_at("SLA execution budget exceeded".into(), occurred_at);
                 task.state.clone()
             }
             "cancel" => match &task.state {
@@ -4240,12 +4271,12 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     return Ok(rejected("Terminal tasks cannot be cancelled"));
                 }
                 _ => crate::types::TaskState::Cancelled {
-                    cancelled_at: chrono::Utc::now(),
+                    cancelled_at: occurred_at,
                 },
             },
             _ => return Ok(rejected("Unsupported task action")),
         };
-        task.set_state(next);
+        task.set_state_at(next, occurred_at);
         let to_state = task_state_name(&task.state).to_string();
         self.task_store
             .save_control_batch(
@@ -4253,6 +4284,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 &request_payload,
                 vec![(format!("task:{}", task.task_id), serde_json::to_vec(&task)?)],
                 self.audit_event(
+                    occurred_at.timestamp_millis(),
                     &actor,
                     &request_id,
                     &format!("task.{action}"),
@@ -4273,8 +4305,9 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         task_id: String,
         request_id: String,
         actor: String,
+        issued_at_ms: i64,
     ) -> Result<CommandResponse> {
-        if request_id.trim().is_empty() || request_id.len() > 128 {
+        if request_id.trim().is_empty() || request_id.len() > 128 || issued_at_ms < 0 {
             return Ok(rejected("request_id must contain 1-128 characters"));
         }
         let request_payload = format!("task:{task_id}:retry");
@@ -4303,6 +4336,12 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         ) {
             return Ok(rejected("Cancelled or completed tasks cannot be retried"));
         }
+        let occurred_at = if issued_at_ms > 0 {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(issued_at_ms)
+                .ok_or_else(|| DatspoolError::Configuration("invalid retry timestamp".into()))?
+        } else {
+            chrono::DateTime::<chrono::Utc>::from(task.updated_at)
+        };
         let mut shards = self.task_store.list_task_shards(&id).await?;
         if let Some(limit) = task
             .metadata
@@ -4318,7 +4357,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         for shard in &mut shards {
             if matches!(shard.state, ShardState::Failed { .. }) {
                 shard.retry_count = shard.retry_count.saturating_add(1);
-                shard.set_state_at(ShardState::Pending, chrono::Utc::now());
+                shard.set_state_at(ShardState::Pending, occurred_at);
                 retried += 1;
             }
         }
@@ -4329,6 +4368,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     &request_payload,
                     Vec::new(),
                     self.audit_event(
+                        occurred_at.timestamp_millis(),
                         &actor,
                         &request_id,
                         "task.retry",
@@ -4344,10 +4384,10 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             ));
         }
         task.state = crate::types::TaskState::Running {
-            started_at: task.started_at.unwrap_or_else(chrono::Utc::now),
+            started_at: task.started_at.unwrap_or(occurred_at),
             shard_count: task.shard_count,
         };
-        task.refresh_from_shards(&shards, chrono::Utc::now());
+        task.refresh_from_shards(&shards, occurred_at);
         let mut records = Vec::with_capacity(shards.len() + 1);
         for shard in &shards {
             records.push((
@@ -4362,6 +4402,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 &request_payload,
                 records,
                 self.audit_event(
+                    occurred_at.timestamp_millis(),
                     &actor,
                     &request_id,
                     "task.retry",
@@ -4383,9 +4424,10 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         paused: bool,
         request_id: String,
         actor: String,
+        issued_at_ms: i64,
     ) -> Result<CommandResponse> {
-        if request_id.trim().is_empty() || request_id.len() > 128 {
-            return Ok(rejected("request_id must contain 1-128 characters"));
+        if request_id.trim().is_empty() || request_id.len() > 128 || issued_at_ms < 0 {
+            return Ok(rejected("request_id and a valid issued_at_ms are required"));
         }
         let request_payload = format!("node:{node_id}:paused={paused}");
         if let Some(existing) = self.task_store.get_control_request(&request_id).await? {
@@ -4421,6 +4463,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 &request_payload,
                 vec![(format!("node:{}", node.node_id), serde_json::to_vec(&node)?)],
                 self.audit_event(
+                    issued_at_ms,
                     &actor,
                     &request_id,
                     if paused { "node.pause" } else { "node.resume" },
@@ -4582,24 +4625,14 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
         } else {
             shards.push(shard.clone());
         }
-        task.refresh_from_shards(
-            &shards,
-            chrono::DateTime::from_timestamp_millis(
-                shard
-                    .updated_at
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64,
-            )
-            .unwrap_or_else(chrono::Utc::now),
-        );
+        let occurred_at = chrono::DateTime::<chrono::Utc>::from(shard.updated_at);
+        task.refresh_from_shards(&shards, occurred_at);
         if matches!(task.state, crate::types::TaskState::Pausing)
             && !shards
                 .iter()
                 .any(|candidate| matches!(candidate.state, ShardState::Running { .. }))
         {
-            task.set_state(crate::types::TaskState::Paused);
+            task.set_state_at(crate::types::TaskState::Paused, occurred_at);
         }
         let next_state = task_state_name(&task.state).to_string();
         let audit = if previous_state != next_state {
@@ -4612,7 +4645,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                     resource_id: task.task_id.to_string(),
                     from_state: previous_state,
                     to_state: next_state,
-                    occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+                    occurred_at_ms: occurred_at.timestamp_millis(),
                     outcome: "committed".into(),
                     details: None,
                 })
@@ -4730,7 +4763,10 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 committed_shards.push(incoming);
             }
         }
-        task.refresh_from_shards(&committed_shards, chrono::Utc::now());
+        task.refresh_from_shards(
+            &committed_shards,
+            chrono::DateTime::<chrono::Utc>::from(task.created_at),
+        );
         let to_state = task_state_name(&task.state).to_string();
         let mut records = Vec::with_capacity(committed_shards.len() * 2 + 1);
         records.push((format!("task:{}", task.task_id), serde_json::to_vec(&task)?));
@@ -4750,6 +4786,7 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 &request_payload,
                 records,
                 self.audit_event(
+                    chrono::DateTime::<chrono::Utc>::from(task.created_at).timestamp_millis(),
                     &actor,
                     &request_id,
                     "task.create",
@@ -5062,6 +5099,21 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
                 "Batch is not authorized for this TargetReceiver migration generation",
             ));
         }
+        // Cursor tokens (notably Elasticsearch scroll IDs) are session-scoped
+        // and change when a producer reopens its source after losing an ACK.
+        // Idempotency is therefore bound to the immutable batch content and
+        // identity, not to the ephemeral next cursor. The producer checkpoints
+        // the cursor from its current read after receiving this durable ACK.
+        let digest_payload = serde_json::to_vec(&serde_json::json!({
+            "migration_id": migration_id,
+            "generation": generation,
+            "target_task_id": target_task_id,
+            "source_cluster": source_cluster,
+            "batch_id": batch_id,
+            "records": records,
+            "source_count": source_count,
+        }))?;
+        let digest = format!("{:x}", sha2::Sha256::digest(&digest_payload));
         let payload = serde_json::to_vec(&serde_json::json!({
             "migration_id": migration_id,
             "generation": generation,
@@ -5072,7 +5124,6 @@ impl<S: KvStore + Clone> MetaStateMachine<S> {
             "next_offset": next_offset,
             "source_count": source_count,
         }))?;
-        let digest = format!("{:x}", sha2::Sha256::digest(&payload));
         let inbox_request_id = format!("federated-inbox:{target_task_id}:{batch_id}");
         if let Some(existing) = self
             .task_store
@@ -6465,6 +6516,79 @@ mod tests {
         assert!(
             !late_batch.success,
             "no new batch may enter after the source completion marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn federated_batch_replay_accepts_new_ephemeral_cursor_but_rejects_changed_records() {
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(RocksDbStore::open(dir.path()).unwrap());
+        let mut sm = MetaStateMachine::new(store.kv_store().clone());
+        let mut task = TaskMeta::new("target receiver".into(), "{}".into(), "{}".into());
+        task.metadata.insert(
+            crate::task::meta::EXECUTION_ROLE_METADATA_KEY.into(),
+            crate::task::meta::EXECUTION_ROLE_TARGET_RECEIVER.into(),
+        );
+        task.metadata.insert(
+            "_dataspool_federation_migration_id".into(),
+            "migration-replay".into(),
+        );
+        task.metadata
+            .insert("_dataspool_federation_generation".into(), "3".into());
+        task.metadata.insert(
+            "_dataspool_federation_source_cluster".into(),
+            "source-replay".into(),
+        );
+        let task_id = task.task_id.to_string();
+        store.save_task(&task).await.unwrap();
+
+        let record =
+            crate::pipeline::Record::with_id("doc-1", "test", serde_json::json!({"value": 1}));
+        let command = |next_offset, records| Command::ReceiveFederatedBatch {
+            migration_id: "migration-replay".into(),
+            generation: 3,
+            target_task_id: task_id.clone(),
+            source_cluster: "source-replay".into(),
+            batch_id: "batch-replay-1".into(),
+            records,
+            next_offset,
+            source_count: 1,
+            request_id: format!("federated-inbox:{task_id}:batch-replay-1"),
+            actor: "federation:source-replay".into(),
+        };
+        let first = sm
+            .apply_command(command(
+                crate::pipeline::OffsetValue::Custom(serde_json::json!({"scroll_id":"first"})),
+                vec![record.clone()],
+            ))
+            .await
+            .unwrap();
+        assert!(first.success, "{}", first.message);
+
+        let replay = sm
+            .apply_command(command(
+                crate::pipeline::OffsetValue::Custom(serde_json::json!({"scroll_id":"reopened"})),
+                vec![record.clone()],
+            ))
+            .await
+            .unwrap();
+        assert!(replay.success, "{}", replay.message);
+        assert_eq!(replay.data.unwrap()["duplicate"], true);
+
+        let changed = sm
+            .apply_command(command(
+                crate::pipeline::OffsetValue::Custom(serde_json::json!({"scroll_id":"third"})),
+                vec![crate::pipeline::Record::with_id(
+                    "doc-1",
+                    "test",
+                    serde_json::json!({"value": 2}),
+                )],
+            ))
+            .await
+            .unwrap();
+        assert!(
+            !changed.success,
+            "a changed batch body must not reuse an existing batch ID"
         );
     }
 
@@ -10322,6 +10446,7 @@ mod tests {
                     action: "pause".into(),
                     request_id: "audit-pause-1".into(),
                     actor: "alice".into(),
+                    issued_at_ms: chrono::Utc::now().timestamp_millis(),
                 },
                 78
             )
@@ -10504,6 +10629,7 @@ mod tests {
             action: "pause".into(),
             request_id: "pause-1".into(),
             actor: "test".into(),
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         assert!(sm.apply_command(pause.clone()).await.unwrap().success);
         assert!(sm.apply_command(pause).await.unwrap().success);
@@ -10530,6 +10656,7 @@ mod tests {
             action: "resume".into(),
             request_id: "resume-1".into(),
             actor: "test".into(),
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         assert!(sm.apply_command(resume).await.unwrap().success);
         assert!(matches!(
@@ -10542,6 +10669,7 @@ mod tests {
             action: "cancel".into(),
             request_id: "cancel-1".into(),
             actor: "test".into(),
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         assert!(sm.apply_command(cancel.clone()).await.unwrap().success);
         assert!(sm.apply_command(cancel).await.unwrap().success);
@@ -10554,6 +10682,7 @@ mod tests {
             action: "resume".into(),
             request_id: "cancel-1".into(),
             actor: "test".into(),
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         assert!(!sm.apply_command(conflicting).await.unwrap().success);
     }
@@ -10677,6 +10806,7 @@ mod tests {
             task_id: task_id.to_string(),
             request_id: "retry-1".into(),
             actor: "test".into(),
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         let result = sm.apply_command(retry.clone()).await.unwrap();
         assert!(result.success, "{}", result.message);

@@ -76,6 +76,8 @@ pub enum Command {
         action: String,
         request_id: String,
         actor: String,
+        #[serde(default)]
+        issued_at_ms: i64,
     },
 
     /// Requeue failed shards without resetting their durable checkpoints.
@@ -83,6 +85,8 @@ pub enum Command {
         task_id: String,
         request_id: String,
         actor: String,
+        #[serde(default)]
+        issued_at_ms: i64,
     },
 
     /// Pause or resume new shard claims on a worker node.
@@ -91,6 +95,8 @@ pub enum Command {
         paused: bool,
         request_id: String,
         actor: String,
+        #[serde(default)]
+        issued_at_ms: i64,
     },
 
     /// Delete a task (soft delete - mark as archived)

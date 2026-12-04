@@ -4176,6 +4176,8 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         .unwrap()
         .into_iter()
         .filter(|event| event.resource_id == source_task_id.to_string())
+        .rev()
+        .take(30)
         .map(|event| {
             (
                 event.log_index,

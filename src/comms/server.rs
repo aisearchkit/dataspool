@@ -656,6 +656,7 @@ async fn control_task(
             action: action.to_string(),
             request_id: req.request_id,
             actor,
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
         })
         .await
         .map_err(raft_status)?;
@@ -942,6 +943,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                 task_id: task_id.to_string(),
                 request_id: req.request_id,
                 actor,
+                issued_at_ms: chrono::Utc::now().timestamp_millis(),
             })
             .await
             .map_err(raft_status)?;
@@ -973,6 +975,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                 paused: req.paused,
                 request_id: req.request_id,
                 actor,
+                issued_at_ms: chrono::Utc::now().timestamp_millis(),
             })
             .await
             .map_err(raft_status)?;
@@ -2361,6 +2364,7 @@ impl task::task_service_server::TaskService for Arc<RwLock<TaskServiceImpl>> {
                     action: "cancel".into(),
                     request_id: format!("{}:cancel", req.request_id),
                     actor: "federation-compensation".into(),
+                    issued_at_ms: chrono::Utc::now().timestamp_millis(),
                 })
                 .await
                 .map_err(raft_status)?;

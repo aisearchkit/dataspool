@@ -208,6 +208,7 @@ impl<S: KvStore + Clone + 'static> ShardClaimer<S> {
                 action: action.into(),
                 request_id,
                 actor: "sla-enforcer".into(),
+                issued_at_ms: chrono::Utc::now().timestamp_millis(),
             })
             .await?;
         if !response.success {
