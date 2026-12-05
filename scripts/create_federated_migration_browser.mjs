@@ -110,7 +110,19 @@ try {
     await delay(150);
   }
   if (!created) throw new Error(`Migration wizard did not commit ${migrationId}: ${await evaluate("document.querySelector('#message').textContent")}`);
+
+  await evaluate(`(()=>{window.confirm=()=>true;const row=document.querySelector('[data-view="${migrationId}"]').closest('tr');const start=row?.querySelector('[data-action="preparing"]');if(!start)throw new Error('Planned migration did not expose the Start action');start.click();return true})()`);
+  let started = false;
+  for (let i = 0; i < 120; i++) {
+    started = await evaluate(`document.querySelector('[data-view="${migrationId}"]')?.closest('tr')?.querySelector('.state.preparing')!==null`);
+    if (started) break;
+    const message = await evaluate("document.querySelector('#message').textContent");
+    if (message.startsWith('Operation rejected:')) throw new Error(message);
+    await delay(150);
+  }
+  if (!started) throw new Error(`The live migration Start action did not commit Preparing: ${await evaluate("document.querySelector('#message').textContent")}`);
   console.log(`PASS: Chrome created ${migrationId} through the live migration wizard and authenticated Raft API`);
+  console.log('PASS: Start action committed the Planned → Preparing transition through the live operator API');
   console.log(`PASS: source=${sourceCluster}/${sourceIndex}, target=${targetCluster}/${targetIndex}, task_id=${taskId}`);
 } finally {
   socket?.close();

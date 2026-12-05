@@ -4020,7 +4020,7 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         .await
         .unwrap()
         .expect("browser-created migration must be committed to source Raft");
-    assert_eq!(persisted_plan.state, MigrationState::Planned);
+    assert_eq!(persisted_plan.state, MigrationState::Preparing);
     assert_eq!(persisted_plan.task_id, logical_task_id);
     assert_eq!(persisted_plan.source_cluster, "federation-live-es-source");
     assert_eq!(persisted_plan.target_cluster, "federation-live-es-target");
@@ -4034,11 +4034,8 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     assert_eq!(persisted_sink_config["index"], target_index);
     assert_eq!(persisted_sink_config["batch_size"], 2);
 
-    // Planned -> Preparing -> provisioned on the independent target cluster.
-    tokio::time::timeout(Duration::from_secs(20), orchestrator.reconcile_once())
-        .await
-        .expect("initial federation planning stalled")
-        .unwrap();
+    // The browser already committed Planned -> Preparing. Reconciliation now
+    // provisions the independent TargetReceiver from that committed state.
     tokio::time::timeout(Duration::from_secs(20), orchestrator.reconcile_once())
         .await
         .expect("target task provisioning stalled")
