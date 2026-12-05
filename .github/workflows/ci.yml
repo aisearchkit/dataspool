@@ -85,6 +85,7 @@ jobs:
         run: |
           node --check scripts/create_federated_migration_browser.mjs
           node --check scripts/verify_federated_migration_browser.mjs
+          node --check scripts/lifecycle_federated_migration_browser.mjs
       - name: Smoke-test federated migration monitor in Chrome
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}

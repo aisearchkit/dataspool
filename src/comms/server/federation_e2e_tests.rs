@@ -870,6 +870,12 @@ async fn independent_raft_clusters_recover_from_partition_lost_acks_and_source_c
         .unwrap();
     assert_eq!(persisted.state, MigrationState::Running);
     let remote_task_id = persisted.remote_task_id.clone().unwrap();
+    let source_task_id: crate::types::TaskId = persisted
+        .source_task_id
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert_eq!(target.task_store.list_tasks().await.unwrap().len(), 1);
 
     // A manual pause is a bilateral operation: the source state transition
@@ -890,6 +896,13 @@ async fn independent_raft_clusters_recover_from_partition_lost_acks_and_source_c
     assert!(paused.success, "{}", paused.message);
     orchestrator.reconcile_once().await.unwrap();
     let remote_task = target.task_store.list_tasks().await.unwrap().remove(0);
+    let source_task = source
+        .task_store
+        .get_task(&source_task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source_task.state, crate::types::TaskState::Paused);
     assert_eq!(remote_task.state, crate::types::TaskState::Paused);
     assert_eq!(
         source
@@ -921,6 +934,16 @@ async fn independent_raft_clusters_recover_from_partition_lost_acks_and_source_c
     let remote_task = target.task_store.list_tasks().await.unwrap().remove(0);
     assert!(matches!(
         remote_task.state,
+        crate::types::TaskState::Running { .. }
+    ));
+    let source_task = source
+        .task_store
+        .get_task(&source_task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        source_task.state,
         crate::types::TaskState::Running { .. }
     ));
     persisted = source
@@ -3975,6 +3998,17 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     let api_server = tokio::spawn(async move {
         axum::serve(api_listener, api_router).await.unwrap();
     });
+    let target_api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_api_address = target_api_listener.local_addr().unwrap();
+    let target_api_router = crate::DlqApi::new(target.task_store.clone(), api_token)
+        .unwrap()
+        .with_raft(Arc::new(target.node().clone()))
+        .router();
+    let target_api_server = tokio::spawn(async move {
+        axum::serve(target_api_listener, target_api_router)
+            .await
+            .unwrap();
+    });
 
     let cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let orchestrator = crate::federation::orchestrator::FederatedOrchestrator::new(
@@ -3992,7 +4026,7 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     let create_result = tokio::time::timeout(
         Duration::from_secs(120),
         tokio::process::Command::new("node")
-            .arg(create_script)
+            .arg(&create_script)
             .arg(format!("http://{api_address}"))
             .arg(api_token)
             .arg(&migration_id)
@@ -4339,6 +4373,80 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         crate::types::TaskState::Completed { .. }
     ));
 
+    // Run a second, independently provisioned migration through the real
+    // browser lifecycle controls. No WorkerPool is attached to this lifecycle
+    // fixture, so checkpoints are stable while the two Raft task stores exercise
+    // pause/resume/retry/cancel and generation fencing deterministically.
+    let lifecycle_migration_id = format!("live-lifecycle-{}", uuid::Uuid::new_v4());
+    let lifecycle_task_id = format!("logical-{lifecycle_migration_id}");
+    let lifecycle_stop = ShutdownToken::new();
+    let lifecycle_stop_task = lifecycle_stop.clone();
+    let lifecycle_orchestrator = orchestrator.clone();
+    let lifecycle_runner = tokio::spawn(async move {
+        lifecycle_orchestrator
+            .run_until_cancelled(lifecycle_stop_task)
+            .await;
+    });
+    let lifecycle_create = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("node")
+            .arg(&create_script)
+            .arg(format!("http://{api_address}"))
+            .arg(api_token)
+            .arg(&lifecycle_migration_id)
+            .arg("federation-live-es-source")
+            .arg("federation-live-es-target")
+            .arg(&source_es)
+            .arg(&target_es)
+            .arg(&source_index)
+            .arg(&target_index)
+            .arg(&lifecycle_task_id)
+            .output(),
+    )
+    .await
+    .expect("lifecycle migration creation browser E2E exceeded its execution limit")
+    .expect("start lifecycle migration creation browser E2E");
+    assert!(
+        lifecycle_create.status.success(),
+        "lifecycle migration creation failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&lifecycle_create.stdout),
+        String::from_utf8_lossy(&lifecycle_create.stderr)
+    );
+    let lifecycle_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts/lifecycle_federated_migration_browser.mjs");
+    let lifecycle_result = tokio::time::timeout(
+        Duration::from_secs(180),
+        tokio::process::Command::new("node")
+            .arg(lifecycle_script)
+            .arg(format!("http://{api_address}"))
+            .arg(api_token)
+            .arg(format!("http://{target_api_address}"))
+            .arg(api_token)
+            .arg(&lifecycle_migration_id)
+            .output(),
+    )
+    .await
+    .expect("migration lifecycle browser E2E exceeded its execution limit")
+    .expect("start migration lifecycle browser E2E");
+    lifecycle_stop.cancel();
+    lifecycle_runner
+        .await
+        .expect("federated lifecycle reconciler task panicked");
+    assert!(
+        lifecycle_result.status.success(),
+        "migration lifecycle browser E2E failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&lifecycle_result.stdout),
+        String::from_utf8_lossy(&lifecycle_result.stderr)
+    );
+    let lifecycle_final = source
+        .task_store
+        .get_federated_migration(&lifecycle_migration_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lifecycle_final.state, MigrationState::Cancelled);
+    assert_eq!(lifecycle_final.generation, 1);
+
     // Exercise the actual operator monitor and independent data verification
     // against the live API, Elasticsearch indexes, and committed task state.
     let browser_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4373,6 +4481,8 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     );
     api_server.abort();
     let _ = api_server.await;
+    target_api_server.abort();
+    let _ = target_api_server.await;
 
     target_shutdown.cancel();
     let _ = target_server.await;

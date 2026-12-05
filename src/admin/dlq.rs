@@ -735,6 +735,7 @@ async fn list_operator_task_shards<S: KvStore + Clone>(
                 "records_processed": shard.records_processed,
                 "bytes_processed": shard.bytes_processed,
                 "retry_count": shard.retry_count,
+                "checkpoint_digest": format!("{:x}", sha2::Sha256::digest(serde_json::to_vec(&shard.offset).unwrap_or_default())),
                 "updated_at_ms": shard.updated_at.duration_since(std::time::UNIX_EPOCH).ok().map(|duration| duration.as_millis() as u64),
             })).collect();
             let total = shards.len();

@@ -129,6 +129,8 @@ impl FederatedOrchestrator {
             }
             MigrationState::Preparing => {
                 if let Some(remote_task_id) = migration.remote_task_id.as_deref() {
+                    self.control_source_task(&migration, "resume", "resume-source")
+                        .await?;
                     let mut peer = self.connect_target(&migration.target_cluster).await?;
                     let request_id = format!(
                         "federation:{}:g{}:resume",
@@ -166,6 +168,8 @@ impl FederatedOrchestrator {
     }
 
     async fn pause_remote_task(&self, migration: &FederatedMigration) -> crate::Result<()> {
+        self.control_source_task(migration, "pause", "pause-source")
+            .await?;
         let Some(remote_task_id) = migration.remote_task_id.as_deref() else {
             // A migration paused before target provisioning has no remote side effect.
             return Ok(());
@@ -831,10 +835,67 @@ impl FederatedOrchestrator {
         Ok(())
     }
 
+    async fn control_source_task(
+        &self,
+        migration: &FederatedMigration,
+        action: &str,
+        suffix: &str,
+    ) -> crate::Result<()> {
+        let Some(source_task_id) = migration.source_task_id.as_deref() else {
+            return Ok(());
+        };
+        let task_id: crate::types::TaskId = source_task_id.parse().map_err(|error| {
+            crate::DatspoolError::Internal(format!("Invalid SourceProducer task ID: {error}"))
+        })?;
+        let Some(task) = self.store.get_task(&task_id).await? else {
+            return Ok(());
+        };
+        use crate::types::TaskState;
+        let should_control = match action {
+            "pause" => matches!(
+                task.state,
+                TaskState::Pending | TaskState::Running { .. } | TaskState::Pausing
+            ),
+            "resume" => matches!(task.state, TaskState::Paused | TaskState::Pausing),
+            "cancel" => !matches!(
+                task.state,
+                TaskState::Completed { .. }
+                    | TaskState::Failed { .. }
+                    | TaskState::Cancelled { .. }
+            ),
+            _ => false,
+        };
+        if !should_control {
+            return Ok(());
+        }
+        let response = self
+            .raft
+            .propose(Command::ControlTask {
+                task_id: task_id.to_string(),
+                action: action.to_string(),
+                request_id: format!(
+                    "federation:{}:g{}:{}",
+                    migration.migration_id, migration.generation, suffix
+                ),
+                actor: "federation-orchestrator".into(),
+                issued_at_ms: chrono::Utc::now().timestamp_millis(),
+            })
+            .await?;
+        if !response.success {
+            return Err(crate::DatspoolError::Internal(format!(
+                "SourceProducer {action} rejected: {}",
+                response.message
+            )));
+        }
+        Ok(())
+    }
+
     async fn compensate_terminal_migration(
         &self,
         migration: &FederatedMigration,
     ) -> crate::Result<()> {
+        self.control_source_task(migration, "cancel", "cancel-source")
+            .await?;
         let remote_task_id = migration
             .remote_task_id
             .clone()

@@ -19,6 +19,7 @@ on:
       - 'src/types.rs'
       - 'web/migrations.html'
       - 'scripts/verify_federated_migration_browser.mjs'
+      - 'scripts/lifecycle_federated_migration_browser.mjs'
       - '.github/workflows/federation-live-es-e2e.yml'
   pull_request:
     branches: [ main, develop ]
@@ -38,6 +39,7 @@ on:
       - 'src/types.rs'
       - 'web/migrations.html'
       - 'scripts/verify_federated_migration_browser.mjs'
+      - 'scripts/lifecycle_federated_migration_browser.mjs'
       - '.github/workflows/federation-live-es-e2e.yml'
   schedule:
     - cron: '41 4 * * *'
