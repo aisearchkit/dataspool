@@ -653,7 +653,10 @@ async fn run_source_producer_shard<S: KvStore + Clone + 'static>(
             ))
         })?;
     let mut source = crate::drivers::factory::create_source(&source_config)?;
-    source.connect().await?;
+    tokio::select! {
+        _ = cancellation.cancelled() => return Ok(()),
+        result = source.connect() => result?,
+    }
     let continuous = source.is_continuous();
     let mut offset = shard.offset.clone();
     let mut processed_records = shard.records_processed;

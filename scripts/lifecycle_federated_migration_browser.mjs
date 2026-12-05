@@ -25,6 +25,19 @@ async function task(base, token, taskId) {
   const result = await get(base, token, '/api/v1/tasks');
   return result.tasks?.find(item => item.task_id === taskId) || null;
 }
+async function shards(base, token, taskId) {
+  if (!taskId) return [];
+  const result = await get(base, token, `/api/v1/tasks/${encodeURIComponent(taskId)}/shards`);
+  return result.shards || [];
+}
+async function hasActiveLease(base, token, taskId) {
+  const values = await shards(base, token, taskId);
+  return values.length > 0 && values.every(shard => shard.lease_id && shard.lease_expires_at);
+}
+async function hasReleasedLease(base, token, taskId) {
+  const values = await shards(base, token, taskId);
+  return values.length > 0 && values.every(shard => shard.lease_id == null && shard.lease_expires_at == null);
+}
 const stateName = value => typeof value === 'string' ? value.toLowerCase()
   : value && typeof value === 'object' ? Object.keys(value)[0]?.toLowerCase() : 'unknown';
 async function waitFor(label, predicate, timeout = 30000) {
@@ -94,7 +107,9 @@ try {
   const taskState = async (base, token, taskId) => stateName((await task(base, token, taskId))?.state);
   const initial = await waitFor('initial Running migration', async () => {
     const value = await migration();
-    return value.state === 'running' && value.source_task_id && value.remote_task_id ? value : false;
+    return value.state === 'running' && value.source_task_id && value.remote_task_id
+      && await hasActiveLease(sourceBase, sourceToken, value.source_task_id)
+      && await hasActiveLease(targetBase, targetToken, value.remote_task_id) ? value : false;
   });
   const initialGeneration = initial.generation;
   const originalSourceId = initial.source_task_id;
@@ -105,7 +120,9 @@ try {
     const value = await migration();
     return value.state === 'paused'
       && await taskState(sourceBase, sourceToken, originalSourceId) === 'paused'
-      && await taskState(targetBase, targetToken, originalTargetId) === 'paused' ? value : false;
+      && await taskState(targetBase, targetToken, originalTargetId) === 'paused'
+      && await hasReleasedLease(sourceBase, sourceToken, originalSourceId)
+      && await hasReleasedLease(targetBase, targetToken, originalTargetId) ? value : false;
   });
   const sourceCheckpointBefore = await get(sourceBase, sourceToken, `/api/v1/tasks/${originalSourceId}/shards`);
   const checkpointSignature = value => JSON.stringify((value.shards || []).map(shard => ({
@@ -128,7 +145,9 @@ try {
     const value = await migration();
     return value.state === 'running'
       && await taskState(sourceBase, sourceToken, originalSourceId) === 'running'
-      && await taskState(targetBase, targetToken, originalTargetId) === 'running' ? value : false;
+      && await taskState(targetBase, targetToken, originalTargetId) === 'running'
+      && await hasActiveLease(sourceBase, sourceToken, originalSourceId)
+      && await hasActiveLease(targetBase, targetToken, originalTargetId) ? value : false;
   });
   const sourceCheckpointAfter = await get(sourceBase, sourceToken, `/api/v1/tasks/${originalSourceId}/shards`);
   const targetCheckpointAfter = targetCheckpointSignature((await migration()).remote_checkpoint);
@@ -148,7 +167,9 @@ try {
     const value = await migration();
     return value.state === 'failed'
       && await taskState(sourceBase, sourceToken, originalSourceId) === 'cancelled'
-      && await taskState(targetBase, targetToken, originalTargetId) === 'cancelled' ? value : false;
+      && await taskState(targetBase, targetToken, originalTargetId) === 'cancelled'
+      && await hasReleasedLease(sourceBase, sourceToken, originalSourceId)
+      && await hasReleasedLease(targetBase, targetToken, originalTargetId) ? value : false;
   });
   await inspect();
   await clickAction('preparing');
@@ -156,7 +177,9 @@ try {
     const value = await migration();
     return value.generation === initialGeneration + 1 && value.state === 'running'
       && value.source_task_id && value.remote_task_id
-      && value.source_task_id !== originalSourceId && value.remote_task_id !== originalTargetId ? value : false;
+      && value.source_task_id !== originalSourceId && value.remote_task_id !== originalTargetId
+      && await hasActiveLease(sourceBase, sourceToken, value.source_task_id)
+      && await hasActiveLease(targetBase, targetToken, value.remote_task_id) ? value : false;
   }, 45000);
   if (retried.remote_checkpoint != null) throw new Error('Retry retained the previous generation Target checkpoint');
   const stale = await fetch(`${sourceBase}/api/v1/federation/migrations/${encodeURIComponent(migrationId)}/transition`, {
@@ -166,7 +189,9 @@ try {
   });
   if (stale.status !== 409) throw new Error(`Stale generation was not fenced (expected HTTP 409, got ${stale.status})`);
   if (await taskState(sourceBase, sourceToken, originalSourceId) !== 'cancelled'
-      || await taskState(targetBase, targetToken, originalTargetId) !== 'cancelled') {
+      || await taskState(targetBase, targetToken, originalTargetId) !== 'cancelled'
+      || !(await hasReleasedLease(sourceBase, sourceToken, originalSourceId))
+      || !(await hasReleasedLease(targetBase, targetToken, originalTargetId))) {
     throw new Error('Retry did not leave the previous generation tasks terminal');
   }
 
@@ -176,14 +201,16 @@ try {
     const value = await migration();
     return value.state === 'cancelled'
       && await taskState(sourceBase, sourceToken, retried.source_task_id) === 'cancelled'
-      && await taskState(targetBase, targetToken, retried.remote_task_id) === 'cancelled' ? value : false;
+      && await taskState(targetBase, targetToken, retried.remote_task_id) === 'cancelled'
+      && await hasReleasedLease(sourceBase, sourceToken, retried.source_task_id)
+      && await hasReleasedLease(targetBase, targetToken, retried.remote_task_id) ? value : false;
   });
-  console.log('PASS: Chrome triggered Pause and Resume; both independent Raft task stores reported Paused/Running');
+  console.log('PASS: Chrome triggered Pause and Resume while both real WorkerPools held shard leases; both Raft task stores reported Paused/Running');
   console.log('PASS: Source checkpoint digests and Target durable checkpoint contents remained stable across Pause/Resume');
   console.log('PASS: failed-generation compensation cancelled both tasks before browser-triggered Retry');
   console.log(`PASS: Retry advanced generation ${initialGeneration} → ${retried.generation}, replaced both task IDs, and cleared the old checkpoint`);
   console.log('PASS: stale-generation mutation was rejected with HTTP 409');
-  console.log('PASS: Chrome-triggered Cancel stopped SourceProducer and TargetReceiver in their independent task stores');
+  console.log('PASS: Chrome-triggered Cancel stopped both active WorkerPools and released both generation-2 shard leases');
 } finally {
   socket?.close();
   chrome.kill('SIGTERM');

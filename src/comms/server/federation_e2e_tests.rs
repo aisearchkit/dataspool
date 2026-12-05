@@ -594,9 +594,17 @@ impl TcpFaultProxy {
     }
 
     async fn start_with_tls_host(backend: String, tls_host: &str) -> Self {
+        Self::start_with_scheme(backend, "https", tls_host).await
+    }
+
+    async fn start_http(backend: String) -> Self {
+        Self::start_with_scheme(backend, "http", "127.0.0.1").await
+    }
+
+    async fn start_with_scheme(backend: String, scheme: &str, host: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!(
-            "https://{tls_host}:{}",
+            "{scheme}://{host}:{}",
             listener.local_addr().unwrap().port()
         );
         let blocked = Arc::new(AtomicBool::new(false));
@@ -4373,10 +4381,11 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         crate::types::TaskState::Completed { .. }
     ));
 
-    // Run a second, independently provisioned migration through the real
-    // browser lifecycle controls. No WorkerPool is attached to this lifecycle
-    // fixture, so checkpoints are stable while the two Raft task stores exercise
-    // pause/resume/retry/cancel and generation fencing deterministically.
+    // Run a second migration with real SourceProducer and TargetReceiver pools.
+    // The HTTP proxy delays upstream connection establishment to create a
+    // deterministic in-flight lease window for browser lifecycle operations.
+    let lifecycle_source_proxy = TcpFaultProxy::start_http(source_es.clone()).await;
+    lifecycle_source_proxy.set_delay(Duration::from_secs(12));
     let lifecycle_migration_id = format!("live-lifecycle-{}", uuid::Uuid::new_v4());
     let lifecycle_task_id = format!("logical-{lifecycle_migration_id}");
     let lifecycle_stop = ShutdownToken::new();
@@ -4396,7 +4405,7 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
             .arg(&lifecycle_migration_id)
             .arg("federation-live-es-source")
             .arg("federation-live-es-target")
-            .arg(&source_es)
+            .arg(&lifecycle_source_proxy.endpoint)
             .arg(&target_es)
             .arg(&source_index)
             .arg(&target_index)
@@ -4412,6 +4421,52 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         String::from_utf8_lossy(&lifecycle_create.stdout),
         String::from_utf8_lossy(&lifecycle_create.stderr)
     );
+    let lifecycle_target_index_store = Arc::new(tokio::sync::RwLock::new(TieredIndexStore::new(
+        TieredConfig::default(),
+        Arc::new(target.store.clone()),
+    )));
+    let mut lifecycle_target_worker = WorkerPool::new(
+        "federation-live-es-lifecycle-target-worker".into(),
+        1,
+        target.task_store.clone(),
+        lifecycle_target_index_store,
+        Arc::new(target.node().clone()),
+    )
+    .unwrap();
+    let lifecycle_target_shutdown = ShutdownToken::new();
+    let lifecycle_target_stop = lifecycle_target_shutdown.clone();
+    let lifecycle_target_worker_task = tokio::spawn(async move {
+        lifecycle_target_worker
+            .run_until_cancelled(lifecycle_target_stop)
+            .await
+            .unwrap();
+    });
+    let lifecycle_source_index_store = Arc::new(tokio::sync::RwLock::new(TieredIndexStore::new(
+        TieredConfig::default(),
+        Arc::new(source.store.clone()),
+    )));
+    let mut lifecycle_source_worker = WorkerPool::new(
+        "federation-live-es-lifecycle-source-worker".into(),
+        1,
+        source.task_store.clone(),
+        lifecycle_source_index_store,
+        Arc::new(source.node().clone()),
+    )
+    .unwrap()
+    .with_federation_transport(
+        "federation-live-es-source".into(),
+        cert_dir.join("federation-test-ca.pem"),
+        cert_dir.join("federation-test-client.pem"),
+        cert_dir.join("federation-test-client.key.pem"),
+    );
+    let lifecycle_source_shutdown = ShutdownToken::new();
+    let lifecycle_source_stop = lifecycle_source_shutdown.clone();
+    let lifecycle_source_worker_task = tokio::spawn(async move {
+        lifecycle_source_worker
+            .run_until_cancelled(lifecycle_source_stop)
+            .await
+            .unwrap();
+    });
     let lifecycle_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts/lifecycle_federated_migration_browser.mjs");
     let lifecycle_result = tokio::time::timeout(
@@ -4432,6 +4487,16 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
     lifecycle_runner
         .await
         .expect("federated lifecycle reconciler task panicked");
+    lifecycle_source_shutdown.cancel();
+    lifecycle_target_shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(20), lifecycle_source_worker_task)
+        .await
+        .expect("lifecycle SourceProducer WorkerPool shutdown timed out")
+        .expect("lifecycle SourceProducer WorkerPool panicked");
+    tokio::time::timeout(Duration::from_secs(20), lifecycle_target_worker_task)
+        .await
+        .expect("lifecycle TargetReceiver WorkerPool shutdown timed out")
+        .expect("lifecycle TargetReceiver WorkerPool panicked");
     assert!(
         lifecycle_result.status.success(),
         "migration lifecycle browser E2E failed; stdout={} stderr={}",
