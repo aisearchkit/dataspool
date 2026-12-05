@@ -103,9 +103,28 @@ try {
   })()`);
   const checks = JSON.parse(assertions);
   if (Object.values(checks).some(value => !value)) throw new Error(`Live browser verification report is incomplete: ${assertions}`);
+  const exportReady = await evaluate("!document.querySelector('#export-report').disabled");
+  if (!exportReady) throw new Error('Successful live verification did not enable report export');
+  await evaluate(`(()=>{window.__reportFilename=null;window.__reportBlobPromise=null;URL.createObjectURL=blob=>{window.__reportBlobPromise=blob.text();return 'blob:live-report-test';};URL.revokeObjectURL=()=>{};HTMLAnchorElement.prototype.click=function(){window.__reportFilename=this.download;};document.querySelector('#export-report').click();return true})()`);
+  const exported = JSON.parse(await evaluate("window.__reportBlobPromise.then(text=>JSON.stringify({text,filename:window.__reportFilename}))"));
+  const report = JSON.parse(exported.text);
+  if (!exported.filename?.includes(migrationId) || report.schema_version !== 1
+      || report.migration.migration_id !== migrationId
+      || report.migration.source_task_id !== sourceTaskId
+      || report.migration.target_task_id !== targetTaskId
+      || report.verification.status !== 'consistent'
+      || report.verification.report.source.document_count !== 5
+      || report.verification.report.target.document_count !== 5
+      || report.verification.report.id_set_matches !== true
+      || report.verification.report.content_matches !== true
+      || report.security.credential_values_included !== false
+      || report.security.secret_references_included !== false) {
+    throw new Error(`Exported live migration report does not match the independently verified Elasticsearch result: ${exported.text}`);
+  }
   console.log(`PASS: Chrome authenticated against live Dataspool API and inspected ${migrationId}`);
   console.log(`PASS: SourceProducer and TargetReceiver checkpoints were rendered for ${sourceIndex} → ${targetIndex}`);
   console.log('PASS: browser-triggered full Elasticsearch verification matched document count, ID set and content');
+  console.log('PASS: exported report records both task IDs, five verified documents, matching IDs/content, and excludes credentials');
 } finally {
   socket?.close();
   chrome.kill('SIGTERM');

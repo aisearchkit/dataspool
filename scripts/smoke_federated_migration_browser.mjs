@@ -193,6 +193,22 @@ try {
   if (!verified || verificationRequests !== 1 || !verificationAuthorized || verificationPageSize !== 1000) {
     throw new Error(`Data verification UI did not complete correctly (rendered=${verified}, requests=${verificationRequests}, auth=${verificationAuthorized}, pageSize=${verificationPageSize})`);
   }
+  const exportReady = await evaluate("!document.querySelector('#export-report').disabled");
+  if (!exportReady) throw new Error('A completed verification did not enable migration report export');
+  await evaluate(`(()=>{window.__reportFilename=null;window.__reportBlobPromise=null;URL.createObjectURL=blob=>{window.__reportBlobPromise=blob.text();return 'blob:report-test';};URL.revokeObjectURL=()=>{};HTMLAnchorElement.prototype.click=function(){window.__reportFilename=this.download;};document.querySelector('#export-report').click();return true})()`);
+  const exported = JSON.parse(await evaluate("window.__reportBlobPromise.then(text=>JSON.stringify({text,filename:window.__reportFilename}))"));
+  const exportedReport = JSON.parse(exported.text);
+  if (!exported.filename?.endsWith('-g4.json') || exportedReport.schema_version !== 1
+      || exportedReport.migration.migration_id !== migration.migration_id
+      || exportedReport.execution.source.docs_processed !== 3
+      || exportedReport.execution.target.processed_records !== 3
+      || exportedReport.verification.status !== 'consistent'
+      || exportedReport.verification.report.count_matches !== true
+      || !Array.isArray(exportedReport.audit.events)
+      || exportedReport.security.credential_values_included !== false
+      || exportedReport.security.secret_references_included !== false) {
+    throw new Error(`Exported migration report omitted authoritative execution, verification or security data: ${exported.text}`);
+  }
 
   await evaluate("document.querySelector('#new-migration').click();true");
   const wizard = {
@@ -242,6 +258,7 @@ try {
   }
   console.log('PASS: Chrome authenticated and rendered SourceProducer and TargetReceiver checkpoints');
   console.log('PASS: completed migration exposed the verification action and displayed count, ID-set and content checks');
+  console.log('PASS: exported JSON report contains bilateral execution, audit, verification and credential-exclusion metadata');
   console.log('PASS: migration wizard ran preflight, displayed mapping/settings differences, and committed the selected clusters');
   console.log('PASS: wizard persisted credential references only; no password or API key material entered the migration request');
 } finally {

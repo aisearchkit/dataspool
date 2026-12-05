@@ -41,6 +41,8 @@ assert 'id="detail-report"' in migration, 'migration monitor must render an exec
 assert 'openDetail(state.selected,false,true)' in migration, 'migration polling must refresh the selected audit timeline'
 assert 'Task checkpoints show execution progress, not data parity' in migration, 'execution summary must distinguish task checkpoints from data parity verification'
 assert 'id="verify-migration"' in migration and '/verify' in migration, 'migration monitor must expose the real source/target verification action'
+assert 'id="export-report"' in migration and 'function exportMigrationReport()' in migration, 'migration monitor must export a machine-readable execution and verification report'
+assert 'credential_values_included:false' in migration and 'secret_references_included:false' in migration, 'migration report must explicitly exclude credential material and secret references'
 assert 'source_task_id: migration.source_task_id' in Path('src/admin/dlq.rs').read_text() or '"source_task_id": migration.source_task_id' in Path('src/admin/dlq.rs').read_text(), 'operator migration projection must expose the provisioned SourceProducer task ID'
 assert '/api/v1/tasks/${encodeURIComponent(m.source_task_id)}/shards' in migration, 'migration monitor must load SourceProducer shard checkpoints'
 assert 'DATASPOOL_SECRET_' in migration, 'migration wizard must retain server-side secret-reference guidance'
