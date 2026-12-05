@@ -12,6 +12,10 @@ const targetTaskId = '550e8400-e29b-41d4-a716-446655440001';
 let verificationRequests = 0;
 let verificationAuthorized = false;
 let verificationPageSize = 0;
+let preflightRequests = 0;
+let migrationCreateRequests = 0;
+let preflightPayload;
+let migrationCreatePayload;
 const html = await readFile(new URL('../web/migrations.html', import.meta.url));
 const migration = {
   migration_id: 'browser-migration-001', task_name: 'browser-migration',
@@ -30,6 +34,7 @@ const migration = {
     shards: [{ shard_id: 'target-shard-0', state: 'completed', assigned_node: 'target-node', processed_records: 3, processed_bytes: 300, fencing_token: 2 }],
   },
 };
+const migrations = [migration];
 const sourceTask = {
   task_id: sourceTaskId, name: 'browser-source-producer',
   state: { Completed: { finished_at: '2026-12-05T00:00:00Z', stats: { docs_processed: 3, bytes_processed: 300, duration_ms: 100 } } },
@@ -56,17 +61,41 @@ const server = createServer(async (request, response) => {
   let result;
   if (request.method === 'GET' && url.pathname === '/api/v1/federation/clusters') {
     result = send({ total: 2, clusters: [
-      { cluster_id: 'source-cluster', endpoint: 'https://source.example.test:9443', version: '3.0.0', capabilities: ['task-provisioning'], status: 'healthy', last_seen_at_ms: 1_800_000_000_000 },
-      { cluster_id: 'target-cluster', endpoint: 'https://target.example.test:9443', version: '3.0.0', capabilities: ['task-provisioning'], status: 'healthy', last_seen_at_ms: 1_800_000_000_000 },
+      { cluster_id: 'source-cluster', endpoint: 'https://source.example.test:9443', version: '3.0.0', capabilities: ['task-provisioning', 'distributed-commit'], status: 'healthy', last_seen_at_ms: 1_800_000_000_000 },
+      { cluster_id: 'target-cluster', endpoint: 'https://target.example.test:9443', version: '3.0.0', capabilities: ['task-provisioning', 'distributed-commit'], status: 'healthy', last_seen_at_ms: 1_800_000_000_000 },
     ] });
   } else if (request.method === 'GET' && url.pathname === '/api/v1/federation/migrations') {
-    result = send({ total: 1, migrations: [migration] });
+    result = send({ total: migrations.length, migrations });
   } else if (request.method === 'GET' && url.pathname === '/api/v1/tasks') {
     result = send({ total: 1, tasks: [sourceTask] });
   } else if (request.method === 'GET' && url.pathname === `/api/v1/tasks/${sourceTaskId}/shards`) {
     result = send({ total: 1, shards: [{ shard_id: 'source-shard-0', state: { Completed: { docs_processed: 3 } }, records_processed: 3, bytes_processed: 300, retry_count: 0 }] });
   } else if (request.method === 'GET' && url.pathname === '/api/v1/audit/page') {
     result = send({ events: [], next_before_log_index: null, sha256: 'fixture-audit-digest' });
+  } else if (request.method === 'POST' && url.pathname === '/api/v1/federation/migrations/preflight') {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    preflightPayload = JSON.parse(body || '{}');
+    preflightRequests += 1;
+    result = send({
+      ready: true,
+      source: { connected: true, cluster_name: 'source-es', version: '7.17.0', index: 'orders-source', index_exists: true, read_permission: true, errors: [] },
+      target: { connected: true, cluster_name: 'target-es', version: '8.17.0', index: 'orders-target', index_exists: true, read_permission: true, write_permission: true, create_index_permission: false, errors: [] },
+      mapping_differences: [{ path: 'properties.customer_id.type', source: 'keyword', target: 'text', kind: 'different' }],
+      settings_differences: [{ path: 'number_of_replicas', source: '1', target: '0', kind: 'different' }],
+    });
+  } else if (request.method === 'POST' && url.pathname === '/api/v1/federation/migrations') {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    migrationCreatePayload = JSON.parse(body || '{}');
+    migrationCreateRequests += 1;
+    migrations.push({
+      ...migrationCreatePayload,
+      state: 'planned', generation: 0, created_at_ms: Date.now(), updated_at_ms: Date.now(),
+      source_task_id: null, remote_task_id: null, remote_task_state: null,
+      remote_checkpoint: {}, verification_supported: true,
+    });
+    result = send({ success: true, message: 'migration committed' });
   } else if (request.method === 'POST' && url.pathname === `/api/v1/federation/migrations/${migration.migration_id}/verify`) {
     let body = '';
     for await (const chunk of request) body += chunk;
@@ -164,8 +193,57 @@ try {
   if (!verified || verificationRequests !== 1 || !verificationAuthorized || verificationPageSize !== 1000) {
     throw new Error(`Data verification UI did not complete correctly (rendered=${verified}, requests=${verificationRequests}, auth=${verificationAuthorized}, pageSize=${verificationPageSize})`);
   }
+
+  await evaluate("document.querySelector('#new-migration').click();true");
+  const wizard = {
+    migrationId: 'browser-wizard-002', taskName: 'browser-wizard-copy', taskId: '550e8400-e29b-41d4-a716-446655440099',
+    sourceUrl: 'https://source.example.test:9200', targetUrl: 'https://target.example.test:9200',
+    sourceIndex: 'orders-source', targetIndex: 'orders-target',
+  };
+  await evaluate(`(()=>{
+    const values=${JSON.stringify(wizard)};
+    const set=(id,value)=>{const element=document.querySelector('#'+id);element.value=value;element.dispatchEvent(new Event('input',{bubbles:true}));element.dispatchEvent(new Event('change',{bubbles:true}));};
+    set('migration-id',values.migrationId);set('task-name',values.taskName);set('task-id',values.taskId);
+    set('source-cluster','source-cluster');set('target-cluster','target-cluster');
+    set('source-url',values.sourceUrl);set('target-url',values.targetUrl);
+    set('source-index',values.sourceIndex);set('target-index',values.targetIndex);
+    set('source-batch','2');set('target-batch','2');
+    set('source-credential-ref','ES_SOURCE_PASSWORD');set('source-username','elastic');
+    set('target-credential-ref','ES_TARGET_API_KEY');set('capabilities','task-provisioning,distributed-commit');
+    document.querySelector('#force-scroll').checked=true;
+    return true;
+  })()`);
+  await evaluate("document.querySelector('#run-preflight').click();true");
+  let preflightReady = false;
+  for (let i = 0; i < 100; i++) {
+    preflightReady = await evaluate("document.querySelector('#preflight-result').textContent.includes('Connectivity and access checks passed') && document.querySelector('#preflight-result').textContent.includes('properties.customer_id.type') && document.querySelector('#preflight-result').textContent.includes('number_of_replicas')");
+    if (preflightReady) break;
+    await delay(100);
+  }
+  if (!preflightReady || preflightRequests !== 1) throw new Error(`Migration wizard preflight did not render real endpoint and schema results (ready=${preflightReady}, requests=${preflightRequests})`);
+  await evaluate("document.querySelector('#submit-create').click();true");
+  let created = false;
+  for (let i = 0; i < 100; i++) {
+    created = await evaluate(`document.querySelector('#create-modal').classList.contains('visible')===false && !!document.querySelector('[data-view="${wizard.migrationId}"]')`);
+    if (created) break;
+    await delay(100);
+  }
+  const sourceConfig = JSON.parse(migrationCreatePayload?.source_config || '{}');
+  const targetConfig = JSON.parse(migrationCreatePayload?.sink_config || '{}');
+  const safeCredentials = sourceConfig.credential_ref === 'ES_SOURCE_PASSWORD' && sourceConfig.username === 'elastic'
+    && targetConfig.credential_ref === 'ES_TARGET_API_KEY'
+    && !('password' in sourceConfig) && !('api_key' in sourceConfig)
+    && !('password' in targetConfig) && !('api_key' in targetConfig);
+  if (!created || migrationCreateRequests !== 1 || !safeCredentials
+      || migrationCreatePayload?.source_cluster !== 'source-cluster'
+      || migrationCreatePayload?.target_cluster !== 'target-cluster'
+      || migrationCreatePayload?.task_id !== wizard.taskId) {
+    throw new Error(`Migration wizard did not commit the expected safe request (created=${created}, requests=${migrationCreateRequests}, safeCredentials=${safeCredentials}, payload=${JSON.stringify(migrationCreatePayload)})`);
+  }
   console.log('PASS: Chrome authenticated and rendered SourceProducer and TargetReceiver checkpoints');
   console.log('PASS: completed migration exposed the verification action and displayed count, ID-set and content checks');
+  console.log('PASS: migration wizard ran preflight, displayed mapping/settings differences, and committed the selected clusters');
+  console.log('PASS: wizard persisted credential references only; no password or API key material entered the migration request');
 } finally {
   socket?.close();
   chrome.kill('SIGTERM');
