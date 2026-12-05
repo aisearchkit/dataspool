@@ -3963,6 +3963,19 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         .register_peer("federation-live-es-source", "https://127.0.0.1:1".into())
         .await;
 
+    // The browser wizard creates the migration through the authenticated operator
+    // API; the orchestrator and workers below consume the Raft-committed plan.
+    let api_token = "live-federation-browser-token-0123456789";
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_address = api_listener.local_addr().unwrap();
+    let api_router = crate::DlqApi::new(source.task_store.clone(), api_token)
+        .unwrap()
+        .with_raft(Arc::new(source.node().clone()))
+        .router();
+    let api_server = tokio::spawn(async move {
+        axum::serve(api_listener, api_router).await.unwrap();
+    });
+
     let cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let orchestrator = crate::federation::orchestrator::FederatedOrchestrator::new(
         source.task_store.clone(),
@@ -3972,70 +3985,54 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         cert_dir.join("federation-test-client.pem"),
         cert_dir.join("federation-test-client.key.pem"),
     );
-    let source_config = serde_json::json!({
-        "type": "document",
-        "urls": [source_es],
-        "index": source_index,
-        "batch_size": 2,
-        "force_scroll": true,
-        "verify_ssl": false
-    })
-    .to_string();
-    let sink_config = serde_json::json!({
-        "type": "document",
-        "urls": [target_es],
-        "index": target_index,
-        "batch_size": 2,
-        "verify_ssl": false
-    })
-    .to_string();
-    let now = chrono::Utc::now().timestamp_millis();
     let migration_id = format!("live-es-{}", uuid::Uuid::new_v4());
-    let migration = FederatedMigration {
-        migration_id: migration_id.clone(),
-        source_cluster: "federation-live-es-source".into(),
-        target_cluster: "federation-live-es-target".into(),
-        task_id: format!("logical-{migration_id}"),
-        required_capabilities: BTreeSet::from([
-            "task-provisioning".into(),
-            "distributed-commit".into(),
-        ]),
-        state: MigrationState::Planned,
-        generation: 0,
-        created_at_ms: now,
-        updated_at_ms: now,
-        last_error: None,
-        task_name: "live-elasticsearch-federation".into(),
-        source_config,
-        sink_config,
-        transform_config: None,
-        sharding_strategy: None,
-        priority: 1,
-        tags: HashMap::new(),
-        source_task_id: None,
-        remote_task_id: None,
-        remote_task_state: None,
-        remote_checkpoint: None,
-        last_reconciled_at_ms: None,
-        deadline_at_ms: Some(now + 180_000),
-        execution_budget_ms: Some(180_000),
-        retry_budget: Some(2),
-        timeout_policy: MigrationTimeoutPolicy::Fail,
-    };
-    let created = source
-        .node()
-        .propose(Command::CreateFederatedMigration {
-            migration: Box::new(migration),
-            request_id: format!("create:{migration_id}"),
-            actor: "live-es-e2e".into(),
-        })
-        .await
-        .unwrap();
+    let logical_task_id = format!("logical-{migration_id}");
+    let create_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts/create_federated_migration_browser.mjs");
+    let create_result = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("node")
+            .arg(create_script)
+            .arg(format!("http://{api_address}"))
+            .arg(api_token)
+            .arg(&migration_id)
+            .arg("federation-live-es-source")
+            .arg("federation-live-es-target")
+            .arg(&source_es)
+            .arg(&target_es)
+            .arg(&source_index)
+            .arg(&target_index)
+            .arg(&logical_task_id)
+            .output(),
+    )
+    .await
+    .expect("live migration creation browser E2E exceeded its execution limit")
+    .expect("start live migration creation browser E2E");
     assert!(
-        created.success,
-        "create federated migration: {}",
-        created.message
+        create_result.status.success(),
+        "live migration creation browser E2E failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&create_result.stdout),
+        String::from_utf8_lossy(&create_result.stderr)
     );
+    let persisted_plan = source
+        .task_store
+        .get_federated_migration(&migration_id)
+        .await
+        .unwrap()
+        .expect("browser-created migration must be committed to source Raft");
+    assert_eq!(persisted_plan.state, MigrationState::Planned);
+    assert_eq!(persisted_plan.task_id, logical_task_id);
+    assert_eq!(persisted_plan.source_cluster, "federation-live-es-source");
+    assert_eq!(persisted_plan.target_cluster, "federation-live-es-target");
+    let persisted_source_config: serde_json::Value =
+        serde_json::from_str(&persisted_plan.source_config).unwrap();
+    let persisted_sink_config: serde_json::Value =
+        serde_json::from_str(&persisted_plan.sink_config).unwrap();
+    assert_eq!(persisted_source_config["index"], source_index);
+    assert_eq!(persisted_source_config["batch_size"], 2);
+    assert_eq!(persisted_source_config["force_scroll"], true);
+    assert_eq!(persisted_sink_config["index"], target_index);
+    assert_eq!(persisted_sink_config["batch_size"], 2);
 
     // Planned -> Preparing -> provisioned on the independent target cluster.
     tokio::time::timeout(Duration::from_secs(20), orchestrator.reconcile_once())
@@ -4079,7 +4076,6 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         TieredConfig::default(),
         Arc::new(source.store.clone()),
     )));
-    let cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut source_worker = WorkerPool::new(
         "federation-live-es-source-worker".into(),
         1,
@@ -4346,18 +4342,8 @@ async fn federated_live_elasticsearch_migration_runs_across_independent_clusters
         crate::types::TaskState::Completed { .. }
     ));
 
-    // Exercise the actual operator page against the live API, the two real
-    // Elasticsearch indexes, and the independently committed bilateral task state.
-    let api_token = "live-federation-browser-token-0123456789";
-    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api_address = api_listener.local_addr().unwrap();
-    let api_router = crate::DlqApi::new(source.task_store.clone(), api_token)
-        .unwrap()
-        .with_raft(Arc::new(source.node().clone()))
-        .router();
-    let api_server = tokio::spawn(async move {
-        axum::serve(api_listener, api_router).await.unwrap();
-    });
+    // Exercise the actual operator monitor and independent data verification
+    // against the live API, Elasticsearch indexes, and committed task state.
     let browser_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts/verify_federated_migration_browser.mjs");
     let browser_result = tokio::time::timeout(
