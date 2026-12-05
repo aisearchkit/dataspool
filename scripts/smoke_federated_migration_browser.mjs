@@ -157,7 +157,7 @@ try {
   await evaluate('window.confirm=()=>true;document.querySelector(\'#verify-migration\').click();true');
   let verified = false;
   for (let i = 0; i < 100; i++) {
-    verified = await evaluate("document.querySelector('#detail-verification').textContent.includes('CONSISTENT') && document.querySelector('#detail-verification').textContent.includes('Document content')");
+    verified = await evaluate("(()=>{const root=document.querySelector('#detail-verification');return root.querySelector('[data-verification-state=\"consistent\"]')!==null&&['document-count','document-id-set','document-content'].every(key=>root.querySelector('[data-verification-check=\"'+key+'\"]')?.dataset.result==='passed')})()");
     if (verified) break;
     await delay(100);
   }

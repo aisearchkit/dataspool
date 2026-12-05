@@ -89,13 +89,18 @@ try {
     await delay(200);
   }
   if (!result?.includes('CONSISTENT')) throw new Error(`Live data verification did not pass: ${result}`);
-  const assertions = await evaluate(`JSON.stringify({
-    sourceIndex: document.querySelector('#detail-verification').innerText.includes(${JSON.stringify(sourceIndex)}),
-    targetIndex: document.querySelector('#detail-verification').innerText.includes(${JSON.stringify(targetIndex)}),
-    count: document.querySelector('#detail-verification').innerText.includes('5'),
-    ids: document.querySelector('#detail-verification').innerText.includes('Document ID set') && document.querySelector('#detail-verification').innerText.includes('completed'),
-    content: document.querySelector('#detail-verification').innerText.includes('Document content')
-  })`);
+  const assertions = await evaluate(`(()=>{
+    const root=document.querySelector('#detail-verification');
+    const result=key=>root.querySelector('[data-verification-check="'+key+'"]')?.dataset.result==='passed';
+    return JSON.stringify({
+      sourceIndex: root.innerText.includes(${JSON.stringify(sourceIndex)}),
+      targetIndex: root.innerText.includes(${JSON.stringify(targetIndex)}),
+      count: root.innerText.includes('5') && result('document-count'),
+      ids: result('document-id-set'),
+      content: result('document-content'),
+      consistent: root.querySelector('[data-verification-state="consistent"]')!==null
+    });
+  })()`);
   const checks = JSON.parse(assertions);
   if (Object.values(checks).some(value => !value)) throw new Error(`Live browser verification report is incomplete: ${assertions}`);
   console.log(`PASS: Chrome authenticated against live Dataspool API and inspected ${migrationId}`);

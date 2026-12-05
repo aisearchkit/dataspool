@@ -71,8 +71,12 @@
     if(previous.error){$('detail-verification').innerHTML=`<div class="error-box">Verification failed: ${esc(previous.error)}</div>`;return;}
     const report=previous.report;
     const consistent=report.is_consistent===true;
-    const checks=[['Document count',report.count_matches],['Document ID set',report.id_set_matches],['Document content',report.content_matches]];
-    $('detail-verification').innerHTML=`<div class="subpanel" style="margin-top:12px"><div class="section-head"><strong>Verification result</strong><span class="spacer"></span><span class="state ${consistent?'completed':'failed'}">${consistent?'CONSISTENT':'MISMATCH'}</span></div><div class="detail-grid"><div>${kv('Source index',esc(report.source.index))}${kv('Source documents',Number(report.source.document_count).toLocaleString())}</div><div>${kv('Target index',esc(report.target.index))}${kv('Target documents',Number(report.target.document_count).toLocaleString())}</div></div><div class="table-wrap"><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>${checks.map(([label,ok])=>`<tr><td>${label}</td><td>${statePill(ok?'completed':'failed')}</td></tr>`).join('')}</tbody></table></div><div class="sub">Checked ${esc(time(previous.checkedAt))} · full index scan · report retained in this browser session only</div></div>`;
+    const checks=[
+      ['document-count','Document count',report.count_matches],
+      ['document-id-set','Document ID set',report.id_set_matches],
+      ['document-content','Document content',report.content_matches],
+    ];
+    $('detail-verification').innerHTML=`<div class="subpanel" style="margin-top:12px"><div class="section-head"><strong>Verification result</strong><span class="spacer"></span><span class="state ${consistent?'completed':'failed'}" data-verification-state="${consistent?'consistent':'mismatch'}">${consistent?'CONSISTENT':'MISMATCH'}</span></div><div class="detail-grid"><div>${kv('Source index',esc(report.source.index))}${kv('Source documents',Number(report.source.document_count).toLocaleString())}</div><div>${kv('Target index',esc(report.target.index))}${kv('Target documents',Number(report.target.document_count).toLocaleString())}</div></div><div class="table-wrap"><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>${checks.map(([key,label,ok])=>`<tr data-verification-check="${key}" data-result="${ok?'passed':'failed'}"><td>${label}</td><td>${statePill(ok?'completed':'failed')}</td></tr>`).join('')}</tbody></table></div><div class="sub">Checked ${esc(time(previous.checkedAt))} · full index scan · report retained in this browser session only</div></div>`;
   }
   async function openDetail(migrationId,scroll=true,refreshTimeline=scroll){
     const m=state.migrations.find(x=>x.migration_id===migrationId);if(!m)return;state.selected=migrationId;
