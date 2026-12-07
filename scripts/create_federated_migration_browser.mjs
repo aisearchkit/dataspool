@@ -114,7 +114,10 @@ try {
   if (!preflightRendered) throw new Error(`Live Elasticsearch preflight did not render both endpoint, index and schema checks: ${await evaluate("document.querySelector('#preflight-result').innerText")}`);
   const preflightSafety = await evaluate("!document.querySelector('#preflight-result').innerText.includes('DATASPOOL_SECRET_') && ['source-credential-ref','target-credential-ref','source-username','target-username'].every(id=>document.querySelector('#'+id).value==='')");
   if (!preflightSafety) throw new Error('Preflight exposed or retained credential material');
-  await evaluate("document.querySelector('#submit-create').click();true");
+  await evaluate("document.querySelector('#source-batch').value='3';document.querySelector('#submit-create').click();true");
+  const stalePreflightBlocked = await evaluate("document.querySelector('#create-modal').classList.contains('visible') && document.querySelector('#message').textContent.includes('Configuration changed after preflight')");
+  if (!stalePreflightBlocked) throw new Error('Wizard allowed migration creation after the preflighted execution configuration changed');
+  await evaluate("document.querySelector('#source-batch').value='2';document.querySelector('#submit-create').click();true");
   let created = false;
   for (let i = 0; i < 120; i++) {
     created = await evaluate(`document.querySelector('#create-modal').classList.contains('visible')===false && !!document.querySelector('[data-view="${migrationId}"]')`);
@@ -137,6 +140,7 @@ try {
   if (!started) throw new Error(`The live migration Start action did not commit Preparing: ${await evaluate("document.querySelector('#message').textContent")}`);
   console.log(`PASS: Chrome created ${migrationId} through the live migration wizard and authenticated Raft API`);
   console.log('PASS: live browser preflight inspected both Elasticsearch endpoints, indexes, mappings and settings');
+  console.log('PASS: migration creation rejected stale preflight after an execution setting changed');
   console.log('PASS: a fresh wizard cleared credential references and usernames before preflight');
   console.log('PASS: Start action committed the Planned → Preparing transition through the live operator API');
   console.log(`PASS: source=${sourceCluster}/${sourceIndex}, target=${targetCluster}/${targetIndex}, task_id=${taskId}`);
