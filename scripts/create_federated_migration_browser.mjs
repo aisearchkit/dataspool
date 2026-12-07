@@ -81,6 +81,8 @@ try {
     await delay(100);
   }
   if (!modalOpen) throw new Error('Migration wizard did not open');
+  const credentialFieldsReset = await evaluate("['source-credential-ref','target-credential-ref','source-username','target-username'].every(id=>document.querySelector('#'+id).value==='')");
+  if (!credentialFieldsReset) throw new Error('A newly opened migration wizard retained credential metadata from an earlier draft');
   await evaluate(`(()=>{
     const set=(id,value)=>{const element=document.querySelector('#'+id);element.value=value;element.dispatchEvent(new Event('input',{bubbles:true}));element.dispatchEvent(new Event('change',{bubbles:true}));};
     set('migration-id',${JSON.stringify(migrationId)});
@@ -100,6 +102,18 @@ try {
     document.querySelector('#force-scroll').checked=true;
     return true;
   })()`);
+  await evaluate("document.querySelector('#run-preflight').click();true");
+  let preflightRendered = false;
+  for (let i = 0; i < 240; i++) {
+    preflightRendered = await evaluate(`(()=>{const text=document.querySelector('#preflight-result').innerText;return text.includes('SOURCE')&&text.includes('TARGET')&&text.includes('Connected')&&(text.match(/Index exists/g)||[]).length===2&&text.includes('Mapping differences')&&text.includes('Settings differences')})()`);
+    if (preflightRendered) break;
+    const message = await evaluate("document.querySelector('#message').textContent");
+    if (message.startsWith('Preflight failed:')) throw new Error(message);
+    await delay(150);
+  }
+  if (!preflightRendered) throw new Error(`Live Elasticsearch preflight did not render both endpoint, index and schema checks: ${await evaluate("document.querySelector('#preflight-result').innerText")}`);
+  const preflightSafety = await evaluate("!document.querySelector('#preflight-result').innerText.includes('DATASPOOL_SECRET_') && ['source-credential-ref','target-credential-ref','source-username','target-username'].every(id=>document.querySelector('#'+id).value==='')");
+  if (!preflightSafety) throw new Error('Preflight exposed or retained credential material');
   await evaluate("document.querySelector('#submit-create').click();true");
   let created = false;
   for (let i = 0; i < 120; i++) {
@@ -122,6 +136,8 @@ try {
   }
   if (!started) throw new Error(`The live migration Start action did not commit Preparing: ${await evaluate("document.querySelector('#message').textContent")}`);
   console.log(`PASS: Chrome created ${migrationId} through the live migration wizard and authenticated Raft API`);
+  console.log('PASS: live browser preflight inspected both Elasticsearch endpoints, indexes, mappings and settings');
+  console.log('PASS: a fresh wizard cleared credential references and usernames before preflight');
   console.log('PASS: Start action committed the Planned → Preparing transition through the live operator API');
   console.log(`PASS: source=${sourceCluster}/${sourceIndex}, target=${targetCluster}/${targetIndex}, task_id=${taskId}`);
 } finally {
