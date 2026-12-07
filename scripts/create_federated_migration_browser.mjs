@@ -126,7 +126,7 @@ try {
     if (message.startsWith('Preflight failed:')) throw new Error(message);
     await delay(150);
   }
-  if (!refreshedPreflight) throw new Error('Wizard did not refresh preflight after the execution configuration was changed');
+  if (!refreshedPreflight) throw new Error(`Wizard did not refresh preflight after the execution configuration was changed: message=${await evaluate("document.querySelector('#message').textContent")}; result=${await evaluate("document.querySelector('#preflight-result').innerText")}`);
   await evaluate("document.querySelector('#submit-create').click();true");
   let created = false;
   for (let i = 0; i < 120; i++) {
