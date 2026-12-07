@@ -120,14 +120,15 @@ try {
   await evaluate("document.querySelector('#source-batch').value='2';document.querySelector('#run-preflight').click();true");
   let refreshedPreflight = false;
   for (let i = 0; i < 240; i++) {
-    refreshedPreflight = await evaluate("document.querySelector('#preflight-result').innerText.includes('Connectivity and access checks passed')");
+    refreshedPreflight = await evaluate("document.querySelector('#preflight-result').innerText.includes('Preflight ·') && document.querySelector('#preflight-result').innerText.includes('SOURCE') && document.querySelector('#preflight-result').innerText.includes('TARGET')");
     if (refreshedPreflight) break;
     const message = await evaluate("document.querySelector('#message').textContent");
     if (message.startsWith('Preflight failed:')) throw new Error(message);
     await delay(150);
   }
   if (!refreshedPreflight) throw new Error(`Wizard did not refresh preflight after the execution configuration was changed: message=${await evaluate("document.querySelector('#message').textContent")}; result=${await evaluate("document.querySelector('#preflight-result').innerText")}`);
-  await evaluate("document.querySelector('#submit-create').click();true");
+  const preflightAcknowledged = await evaluate("(()=>{window.__preflightOverrideMessage='';window.confirm=message=>{window.__preflightOverrideMessage=message;return true;};document.querySelector('#submit-create').click();return window.__preflightOverrideMessage.includes('could not confirm all required access checks');})()");
+  if (!preflightAcknowledged) throw new Error('Wizard did not require explicit acknowledgement for unconfirmed preflight permissions');
   let created = false;
   for (let i = 0; i < 120; i++) {
     created = await evaluate(`document.querySelector('#create-modal').classList.contains('visible')===false && !!document.querySelector('[data-view="${migrationId}"]')`);
@@ -151,7 +152,7 @@ try {
   console.log(`PASS: Chrome created ${migrationId} through the live migration wizard and authenticated Raft API`);
   console.log('PASS: live browser preflight inspected both Elasticsearch endpoints, indexes, mappings and settings');
   console.log('PASS: migration creation rejected stale preflight after an execution setting changed');
-  console.log('PASS: wizard required and accepted a fresh preflight before creating the restored configuration');
+  console.log('PASS: wizard required a fresh preflight and explicit acknowledgement for unconfirmed target permissions');
   console.log('PASS: a fresh wizard cleared credential references and usernames before preflight');
   console.log('PASS: Start action committed the Planned → Preparing transition through the live operator API');
   console.log(`PASS: source=${sourceCluster}/${sourceIndex}, target=${targetCluster}/${targetIndex}, task_id=${taskId}`);
