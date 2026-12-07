@@ -171,6 +171,8 @@ try {
       && await hasReleasedLease(sourceBase, sourceToken, originalSourceId)
       && await hasReleasedLease(targetBase, targetToken, originalTargetId) ? value : false;
   });
+  await evaluate("document.querySelector('#refresh').click();true");
+  await waitFor('failed generation rendered in Migration Monitor', async () => evaluate(`(()=>{const row=Array.from(document.querySelectorAll('[data-view]')).find(node=>node.dataset.view===${JSON.stringify(migrationId)})?.closest('tr');return row?.querySelector('.state.failed')!==null})()`));
   await inspect();
   await clickAction('preparing');
   const retried = await waitFor('Retry provisioning a new generation', async () => {
